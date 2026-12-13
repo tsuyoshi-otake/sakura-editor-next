@@ -10226,11 +10226,11 @@
         "src/test/cpp/tests1/markdown/MarkdownPreviewSurfaceAdapterTest.cpp": "sha256:a5169445cf5feb5183c30d31389bcefe17cc920b5894d79453d22969219489c5",
         "src/test/cpp/tests1/remote/RemoteConnectionDialogTest.cpp": "sha256:a1d866ca012d97c2d7353e14543fe491b4248649436d25e4d78d29dda88da62e",
         "src/test/cpp/tests1/remote/RemoteDevelopmentTest.cpp": "sha256:6f70e008c100d613ed2aee6ade162b673be1ac131163f52de81516227632b9f6",
-        "src/test/cpp/tests1/remote/RemoteEditorTest.cpp": "sha256:631591fc8c19527a9179a29829a0483d34b74a14380fc0d83db293807c9b5336",
+        "src/test/cpp/tests1/remote/RemoteEditorTest.cpp": "sha256:62d1d248c4bec995c52b5ddc7f824dc6c781383432c68c20e14752f9f867fabc",
         "src/test/cpp/tests1/remote/RemoteExplorerLiveTest.cpp": "sha256:f093af870a17d8db29aba453789a9b630dd52e9767e22db32fc377880ff158ed",
         "src/test/cpp/tests1/remote/RemoteFileFixture.h": "sha256:c7b10c090b57b5982360fb673d58e77de0d806a7e4740476326d5e2d79eea76b",
         "src/test/cpp/tests1/remote/RemoteMarkdownLiveTest.cpp": "sha256:095f6e3bb0c7e45f8c25dbe640857e07bfe05e47d03254af394b59265e67e4d7",
-        "src/test/cpp/tests1/remote/RemoteRecoveryTest.cpp": "sha256:6cad3ca008b8ba5d999c35311332533f871d736f234afb478365aae551e59ab8",
+        "src/test/cpp/tests1/remote/RemoteRecoveryTest.cpp": "sha256:554632953f2df12089719ee31842ea8dbf18616a2b8a9ba52905241673a50710",
         "src/test/cpp/tests1/remote/RemoteSaveAsDialogTest.cpp": "sha256:3aa394088be16fb095145e637fd9e48fc0115b5b4e2833f326c98695401476fd",
         "src/test/cpp/tests1/remote/RemoteScmTest.cpp": "sha256:8869edb7e5769301c90f09d9f95f48db88b7cf648dcbb5736c879efc76c45ab3",
         "src/test/cpp/tests1/remote/RemoteSessionTest.cpp": "sha256:8264c2775c3b73af164f34cb53b511d5c9e32f94d4f1a32c2b8de96f74b391c8",
@@ -10251,8 +10251,8 @@
         "src/test/cpp/tests1/workbench/GitSourceControlTest.cpp": "sha256:e1e7494c293cb528d11ab8952ffb62b1a0477d1f11a39907e75b1f20fa6ec576",
         "src/test/cpp/tests1/workbench/ProjectsTest.cpp": "sha256:4d31531754c2f1d9ce6444b85f93296661d16793572890f8dbf8d13b1d3ddfda",
         "src/test/cpp/tests1/workbench/RecentlyOpenedWorkspaceServiceTest.cpp": "sha256:de1da9f9efb43f82385121ccb69942f279515a6749b1f013cdde6d32c37d6034",
-        "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp": "sha256:df291d06af53dd1d0f2ad669446c2eab6a6e80c5d417e675f36ffed4553e6c39",
-        "src/test/cpp/tests1/workbench/SenpReadonlyEditorControllerTest.cpp": "sha256:5ecb6da8effbe5fc743c1eefcb04871581bbee05a707be4104d48237689f8b4c",
+        "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp": "sha256:17ff6adcebba7dd734bfbe9764f445996079b3379621baca834f1968b69d2404",
+        "src/test/cpp/tests1/workbench/SenpReadonlyEditorControllerTest.cpp": "sha256:f7ddb80a26d10e556f65ef216016def40b6135081ab6599713508b25a59fcfe5",
         "src/test/cpp/tests1/workbench/TaskProblemCollectorTest.cpp": "sha256:bca7008379a8ec7b7c6f8a8b8fcbd86307209af32ca3e26c76dd727e607fa248",
         "src/test/cpp/tests1/workbench/TaskTerminalSessionFactoryTest.cpp": "sha256:f401155d48a68af85091727b14d96ad84cb7fc8d8dba01657f1e7f15afa0dd04",
         "src/test/cpp/tests1/workbench/WorkbenchCommandRegistryTest.cpp": "sha256:363586ece2d2ac8501f0d7dce39474ec345965f17e8380fbac8d0f86b13d7391"
@@ -10380,42 +10380,42 @@
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 745,
+          "line": 747,
           "path": "src/test/cpp/tests1/remote/RemoteEditorTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 3,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 749,
+          "line": 751,
           "path": "src/test/cpp/tests1/remote/RemoteEditorTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 760,
+          "line": 762,
           "path": "src/test/cpp/tests1/remote/RemoteEditorTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 763,
+          "line": 765,
           "path": "src/test/cpp/tests1/remote/RemoteEditorTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 74,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 760,
+          "line": 762,
           "path": "src/test/cpp/tests1/remote/RemoteEditorTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 38,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 791,
+          "line": 793,
           "path": "src/test/cpp/tests1/remote/RemoteEditorTest.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -10723,56 +10723,56 @@
         {
           "column": 5,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 260,
+          "line": 272,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 5,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 261,
+          "line": 273,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 44,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 270,
+          "line": 282,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 11,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 638,
+          "line": 650,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 11,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 639,
+          "line": 651,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 11,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 640,
+          "line": 652,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 11,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 703,
+          "line": 715,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 86,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 320,
+          "line": 332,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -10849,7 +10849,7 @@
         {
           "column": 8,
           "evidence_sha256": "sha256:77c4d449500e4e6299e1620ec0fdd756cb01d5fa3952da8d2707f035c67cea97",
-          "line": 749,
+          "line": 751,
           "path": "src/test/cpp/tests1/remote/RemoteEditorTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
@@ -10947,7 +10947,7 @@
         {
           "column": 8,
           "evidence_sha256": "sha256:a4317a1e2019060e6805775e0cf59a09e0b752a8938b86c4ea3a1d2b0ab7b401",
-          "line": 33,
+          "line": 34,
           "path": "src/test/cpp/tests1/remote/RemoteRecoveryTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
@@ -11290,77 +11290,77 @@
         {
           "column": 49,
           "evidence_sha256": "sha256:99bd5e88e433568dad1d3f18f6f3d085718bc6167f68d36418fc865ecd0d94ce",
-          "line": 208,
+          "line": 220,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 24,
           "evidence_sha256": "sha256:3dd72943a4ef85c105003e289c9b5a6933379fec4ac32638dcc94df38089a329",
-          "line": 209,
+          "line": 221,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 32,
           "evidence_sha256": "sha256:49dac7dd245d5aa52ca9ca2a481cfb56ba643b3a158dd788eeed90119398e24a",
-          "line": 210,
+          "line": 222,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 26,
           "evidence_sha256": "sha256:ad3c14aed6686b438063d32221c61b932d030c2087975655c7c597bea24bc5bc",
-          "line": 247,
+          "line": 259,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 31,
           "evidence_sha256": "sha256:a3bacee991dc50ef87d2cad0caeeb6efa393c704a86925b1b648c85dc3ead01e",
-          "line": 248,
+          "line": 260,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 50,
           "evidence_sha256": "sha256:1cda585984d3b7b87af1afbe17adb35b33fd42c2bb0444814edaece7940106ec",
-          "line": 250,
+          "line": 262,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 18,
           "evidence_sha256": "sha256:cf10d5de1cf0610e13d9b5fe14fbed88c06368ec03555d1244a83f90ac5ac854",
-          "line": 254,
+          "line": 266,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 32,
           "evidence_sha256": "sha256:aaf93595f7fbfdbc939d187879d374a96e719b86ac99e1be9b7f1ec5490c8a71",
-          "line": 256,
+          "line": 268,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 36,
           "evidence_sha256": "sha256:d50997edb497e75ce8ce912a2db7366e23ca85a44510efd81a883ff0fe47aaa8",
-          "line": 257,
+          "line": 269,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 33,
           "evidence_sha256": "sha256:f7e07e1bbd6726b4b40bd19ceda5b7e76990fd46a7d289127d2ce580b933bec6",
-          "line": 258,
+          "line": 270,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 45,
           "evidence_sha256": "sha256:f788dd745183a040c39eea0ce7c1ac3e9e7de08312404a579dbd2fd3501824b7",
-          "line": 259,
+          "line": 271,
           "path": "src/test/cpp/tests1/workbench/SearchWorkbenchToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         },

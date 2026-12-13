@@ -98,6 +98,9 @@
     <ClInclude Include="..\src\test\cpp\tests1\Utf16Phase8Benchmark.h">
       <Filter>Test Files</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\test\cpp\tests1\FixtureTree.h">
+      <Filter>Test Files</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\test\cpp\tests1\ScopedLanguageSelection.h">
       <Filter>Test Files</Filter>
     </ClInclude>

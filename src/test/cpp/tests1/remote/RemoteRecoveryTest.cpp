@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "pch.h"
+#include "../FixtureTree.h"
 
 #include "remote/editor/RemoteRecovery.h"
 
@@ -143,8 +144,7 @@ protected:
 		store.reset();
 		lease.reset();
 		if (profile.empty()) return;
-		std::error_code error;
-		fs::remove_all(Extended(profile), error);
+		const auto error = fixture_tree::Remove(Extended(profile));
 		EXPECT_FALSE(error) << error.message();
 	}
 
@@ -180,11 +180,14 @@ protected:
 	fs::path RecordPath() const
 	{
 		fs::path record;
-		for (const auto& file : fs::recursive_directory_iterator(Extended(profile))) {
-			if (file.path().extension() != L".bin") continue;
-			EXPECT_TRUE(record.empty());
-			record = file.path();
-		}
+		const auto error = fixture_tree::Visit(Extended(profile), [&](const fs::path& file, DWORD attributes) {
+			if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) && file.extension() == L".bin") {
+				EXPECT_TRUE(record.empty());
+				record = file;
+			}
+			return std::error_code{};
+		});
+		EXPECT_FALSE(error) << error.message();
 		return record;
 	}
 

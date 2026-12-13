@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "../FixtureTree.h"
 
 #include <gtest/gtest.h>
 
@@ -840,8 +841,7 @@ protected:
 	void TearDown() override
 	{
 		if (m_root.empty()) return;
-		std::error_code error;
-		std::filesystem::remove_all(m_root, error);
+		const auto error = fixture_tree::Remove(m_root);
 		EXPECT_FALSE(error) << error.message();
 	}
 

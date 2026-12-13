@@ -484,6 +484,7 @@
   <ItemGroup>
     <ClInclude Include="..\src\test\resources\pch.h" />
     <ClInclude Include="..\src\test\cpp\tests1\Utf16Phase8Benchmark.h" />
+    <ClInclude Include="..\src\test\cpp\tests1\FixtureTree.h" />
     <ClInclude Include="..\src\test\cpp\tests1\ScopedLanguageSelection.h" />
     <ClInclude Include="..\src\test\cpp\tests1\remote\RemoteTransferFixture.h" />
     <ClInclude Include="..\src\test\cpp\tests1\remote\RemoteFileFixture.h" />

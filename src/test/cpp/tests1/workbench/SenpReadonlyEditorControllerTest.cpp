@@ -1,6 +1,7 @@
 /*! @file */
 /* Copyright (C) 2026, Sakura Editor Organization. SPDX-License-Identifier: Zlib */
 #include "pch.h"
+#include "../FixtureTree.h"
 #include <gtest/gtest.h>
 #include "workbench/editor/SenpReadonlyEditorController.h"
 #include "workbench/editor/CDiffSurface.h"
@@ -307,8 +308,7 @@ TEST_F(SenpReadonlyEditorControllerTest, GitBlobReadsUseCommittedAndStagedBytesE
 	struct Cleanup final {
 		const std::filesystem::path& directory;
 		~Cleanup() {
-			std::error_code error;
-			std::filesystem::remove_all(directory, error);
+			const auto error = fixture_tree::Remove(directory);
 			EXPECT_FALSE(error) << error.message();
 		}
 	} cleanup{ root };

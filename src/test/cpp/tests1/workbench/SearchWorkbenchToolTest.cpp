@@ -188,8 +188,20 @@ protected:
         root = name;
         Write(std::string(600, 'a') + "needle\r\n");
     }
+    static void WaitForSearchRetirement() {
+        const auto deadline = ::GetTickCount64() + 10000;
+        auto& retirement = workbench::WorkerRetirementService::Instance();
+        while (retirement.ReservedOrPendingCount() != 0 && ::GetTickCount64() < deadline) {
+            ::Sleep(10);
+        }
+        EXPECT_EQ(0u, retirement.ReservedOrPendingCount());
+    }
     void TearDown() override {
-        EXPECT_TRUE(::DeleteFileW((root / L"input.txt").c_str()));
+        if (root.empty()) return;
+        // Closing the view hands off its worker. The last local read can
+        // still hold input.txt after a switch to a remote search target.
+        WaitForSearchRetirement();
+        EXPECT_TRUE(::DeleteFileW((root / L"input.txt").c_str())) << ::GetLastError();
         EXPECT_TRUE(::RemoveDirectoryW(root.c_str()));
     }
     void Write(const std::string& content) {
@@ -856,12 +868,7 @@ TEST_F(SearchRequestSafetyTest, ClearingQueryRejectsAlreadyPostedCompletion)
         EXPECT_EQ(0, ::SendMessageW(originalList, LB_GETCOUNT, 0, 0));
     }
     tool.Close();
-    const ULONGLONG retiredDeadline = ::GetTickCount64() + 10000;
-    auto& retirement = workbench::WorkerRetirementService::Instance();
-    while (retirement.ReservedOrPendingCount() != 0 && ::GetTickCount64() < retiredDeadline) {
-        ::MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_POSTMESSAGE, 0);
-    }
-    EXPECT_EQ(0u, retirement.ReservedOrPendingCount());
+    WaitForSearchRetirement();
     }
 }
 TEST_F(SearchRequestSafetyTest, SeededPreviewWindowsPreserveSourceCoordinatesAndHitText)
@@ -959,12 +966,7 @@ TEST_F(SearchRequestSafetyTest, NativeReplaceAllPreservesFilesAfterQueryInvalida
         EXPECT_EQ(std::string("\xef\xbb\xbf") + (scenario == 7 ? "CHANGED\r\n" : scenario == 0 ? "changed\r\n" : "needle\r\n"), bytes);
         file.close();
         tool.Close();
-        const auto retiredDeadline = ::GetTickCount64() + 10000;
-        auto& retirement = workbench::WorkerRetirementService::Instance();
-        while (retirement.ReservedOrPendingCount() != 0 && ::GetTickCount64() < retiredDeadline) {
-            ::MsgWaitForMultipleObjectsEx(0, nullptr, 10, QS_POSTMESSAGE, 0);
-        }
-        EXPECT_EQ(0u, retirement.ReservedOrPendingCount());
+        WaitForSearchRetirement();
     }
 }
 

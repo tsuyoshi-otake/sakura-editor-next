@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Zlib
  */
 #include "pch.h"
+#include "../FixtureTree.h"
 #include "outline/CFuncInfo.h"
 #include "RemoteFileFixture.h"
 
@@ -71,8 +72,7 @@ protected:
 		RemoteFileFixture::TearDown();
 		TearDownEditor();
 		if (!profile.empty()) {
-			std::error_code error;
-			fs::remove_all(DiskPath(profile), error);
+			const auto error = fixture_tree::Remove(DiskPath(profile));
 			EXPECT_FALSE(error) << error.message();
 		}
 	}
@@ -123,9 +123,11 @@ protected:
 	std::vector<fs::path> Records() const
 	{
 		std::vector<fs::path> records;
-		for (const auto& file : fs::recursive_directory_iterator(DiskPath(profile))) {
-			if (file.path().extension() == L".bin") records.push_back(file.path());
-		}
+		const auto error = fixture_tree::Visit(DiskPath(profile), [&](const fs::path& file, DWORD attributes) {
+			if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) && file.extension() == L".bin") records.push_back(file);
+			return std::error_code{};
+		});
+		EXPECT_FALSE(error) << error.message();
 		return records;
 	}
 
