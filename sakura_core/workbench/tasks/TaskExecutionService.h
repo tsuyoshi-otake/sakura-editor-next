@@ -9,7 +9,7 @@
 
 #pragma once
 
-#include "terminal/session/TerminalSession.h"
+#include "terminal/runtime/TerminalRuntimeTypes.h"
 #include "workbench/tasks/TaskConfigurationCatalog.h"
 
 #include <cstddef>
@@ -31,6 +31,16 @@ struct TaskExecutionOperation final {
 	std::optional<std::uint64_t> expectedRevision;
 };
 
+//! Exact accepted Linux folder and live connection epoch. Never compare
+//! authorities or POSIX paths using Windows or generic URI case folding.
+struct TaskRemoteScope final {
+	platform::uri::Uri folderUri;
+	std::uint64_t generation{};
+
+	[[nodiscard]] bool IsValid() const noexcept;
+	[[nodiscard]] bool Matches(const TaskRemoteScope& other) const noexcept;
+};
+
 /*! 
 	@brief A launch description passed to the host-owned terminal policy.
 
@@ -45,6 +55,10 @@ struct TaskTerminalLaunchRequest final {
 	terminal::TerminalLaunchOptions terminalLaunchOptions;
 	std::wstring shellCommand;
 	std::vector<std::wstring> shellArguments;
+	//! A workspace-derived executable path is data, never a shell script fragment.
+	bool shellCommandIsPath{};
+	//! Absent for local tasks. A bound remote task must never enter a local factory.
+	std::optional<TaskRemoteScope> remoteScope;
 };
 
 enum class ETaskSessionExitKind : std::uint8_t {
@@ -63,8 +77,8 @@ struct TaskExecutionSessionCallbacks final {
 	//! May arrive synchronously from Start or asynchronously from a host worker,
 	//! but only after the host process and its worker callbacks are quiescent.
 	std::function<void(TaskSessionExit)> exited;
-	//! Drained raw process output for this session, in arrival order. The span
-	//! borrows the draining call's storage; an observer must copy what it keeps.
+	//! Raw process output for this session, in arrival order. The span
+	//! borrows the callback's storage; an observer must copy what it keeps.
 	//! Optional: sessions without an observer still drain for the terminal UI.
 	std::function<void(std::span<const std::uint8_t>)> output;
 };
@@ -73,6 +87,8 @@ struct TaskExecutionSessionStartResult final {
 	bool succeeded{};
 	std::uint32_t errorCode{};
 	std::wstring diagnostic;
+	//! Only a runtime-backed session can be projected by the native panel.
+	terminal::TerminalInstanceId terminalInstanceId;
 
 	[[nodiscard]] static TaskExecutionSessionStartResult Success() noexcept { return { true, 0, {} }; }
 	[[nodiscard]] static TaskExecutionSessionStartResult Failure(std::uint32_t errorCode, std::wstring diagnostic)
@@ -217,6 +233,7 @@ struct TaskExecutionOperationResult final {
 	std::optional<std::uint64_t> runId;
 	std::uint32_t errorCode{};
 	std::wstring diagnostic;
+	terminal::TerminalInstanceId terminalInstanceId;
 
 	[[nodiscard]] bool Succeeded() const noexcept
 	{

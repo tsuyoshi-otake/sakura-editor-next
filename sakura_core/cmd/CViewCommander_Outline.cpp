@@ -46,13 +46,18 @@ BOOL CViewCommander::Command_FUNCLIST(
 	//アウトラインプラグイン内でのEditor.Outline呼び出しによる再入を禁止する
 	if( bIsProcessing )return FALSE;
 
+	const auto resolved = GetDocument()->m_cDocType.ResolveOutlineType(nOutlineType);
+	if( !resolved ) return FALSE;
+	nOutlineType = *resolved;
 	bIsProcessing = true;
 
 	// 自プロセスが前面にいるかどうか調べる
 	DWORD dwPid1, dwPid2;
 	dwPid1 = ::GetCurrentProcessId();
 	::GetWindowThreadProcessId( ::GetForegroundWindow(), &dwPid2 );
-	bool bForeground = (dwPid1 == dwPid2);
+	// A background resource switch must not move typing into the Outline.
+	const bool remoteDocument = GetDocument()->IsRemoteDocument();
+	const bool bForeground = dwPid1 == dwPid2 && !(remoteDocument && nAction == SHOW_RELOAD);
 
 //	if( bCheckOnly ){
 //		return TRUE;
@@ -62,15 +67,6 @@ BOOL CViewCommander::Command_FUNCLIST(
 	std::wstring sTitleOverride;				//プラグインによるダイアログタイトル上書き
 
 	//	2001.12.03 hor & 2002.3.13 YAZAKI
-	if( nOutlineType == OUTLINE_DEFAULT ){
-		/* タイプ別に設定されたアウトライン解析方法 */
-		nOutlineType = m_pCommanderView->m_pTypeData->m_eDefaultOutline;
-		// C/C++はファイル名(拡張子)により追加判定する
-		if( nOutlineType == OUTLINE_C_CPP ){
-			nOutlineType = GetCLangOutlineType( GetDocument()->m_cDocFile.GetFilePath() );
-		}
-	}
-
 	// The workbench host owns visibility and lifetime.  Legacy outline commands keep
 	// their parsing semantics, but must not destroy or float the hosted child dialog.
 	if( GetEditWindow()->m_cDlgFuncList.IsWorkbenchMode() ){
@@ -202,9 +198,14 @@ BOOL CViewCommander::Command_FUNCLIST(
 	case OUTLINE_XML:		GetDocument()->m_cDocOutline.MakeTopicList_html(&cFuncInfoArr, true);break;		// 2014.12.25 Moca
 	case OUTLINE_FILETREE:	/* 特に何もしない*/ ;break;	// 2013.12.08 Moca
 	case OUTLINE_TEXT:
-		//	fall though
+		[[fallthrough]];
 		//	ここには何も入れてはいけない 2007.02.28 genta 注意書き
 	default:
+		if( remoteDocument ){
+			// ResolveOutlineType permits only the built-in text parser here.
+			GetDocument()->m_cDocOutline.MakeTopicList_txt( &cFuncInfoArr );
+			break;
+		}
 		//プラグインから検索する
 		{
 			CPlug::Array plugs;

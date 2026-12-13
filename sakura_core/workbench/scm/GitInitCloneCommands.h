@@ -453,6 +453,8 @@ enum class EGitScmWelcomeWorkspaceState : std::uint8_t {
 	EmptyWorkbench,
 	//! Git's executable could not be resolved, so Git actions cannot run.
 	MissingGit,
+	//! Remote provider not ready. Never offer local initialization or clone.
+	RemoteUnavailable,
 };
 
 //! A welcome action is either a real command or a link to the troubleshooting

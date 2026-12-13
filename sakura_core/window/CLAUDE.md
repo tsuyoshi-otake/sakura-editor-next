@@ -600,11 +600,12 @@ wiring.
   `status.editor.eol`, `status.editor.encoding`, `status.editor.inputMode`,
   `status.editor.zoom`, and `status.notifications`.
 - The leftmost entry is VS Code's remote host indicator (`status.host`,
-  `$(remote)`, command `workbench.action.remote.showMenu`). Sakura paints that
-  affordance for layout parity, but Remote Development is not a supported
-  authority here: activating it fails closed with an explicit status message
-  rather than simulating SSH/WSL/container windows. SCM `statusBarCommands`
-  remain the next left-aligned items.
+  `$(remote)`, command `workbench.action.remote.showMenu`). Both that entry
+  and the command palette reach `CEditWnd_Remote.cpp`. The initial connection
+  requires an empty local window. Keep the offline authority after transport
+  loss, reject implicit local operations and recheck the complete saved binding
+  before exposing reconnect results. SCM `statusBarCommands` follow the host.
+  See [remote contracts and gaps](../remote/CLAUDE.md) for #318.
 - The native status bar must not use `SBARS_SIZEGRIP`. VS Code anchors its
   rightmost item directly to the status-bar client edge; reserving a legacy
   resize-grip width leaves the notifications icon visibly too far left.
@@ -735,6 +736,15 @@ would remove a Sakura capability, but it no longer paints legacy 3D edges from
 `COLOR_3DFACE`/`COLOR_3DSHADOW`. `OnPaint` fills the client with the active
 theme's `canvas` and draws one centred 1px `border` grip, which is the same seam
 colour the workbench sashes use. Its drag behaviour is unchanged.
+
+## Status bar text and owner drawing
+
+The status bar uses `accent` as its background. The host indicator, text,
+icons and owner-drawn REC share `CMainStatusBar::GetTextColor`, the
+`highlightText` foreground. Save and restore the painter's DC around
+`WM_DRAWITEM` so a part cannot change the colour of following items.
+Verify on Light with an open document. REC, insert mode, zoom and the
+notification bell should use the same foreground as the line number.
 
 ## The status bar must not be WS_EX_COMPOSITED (2026-08-20, #226)
 

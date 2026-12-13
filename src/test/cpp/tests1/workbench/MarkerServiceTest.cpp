@@ -74,6 +74,28 @@ TEST(MarkerService, ReplacesOneStableResourceAndDeletesItWithAnEmptyReplace)
 	EXPECT_TRUE(service.Snapshot().resources.empty());
 }
 
+TEST(MarkerService, LinuxDriveLikeNamesAndRemoteAliasesRemainExactAcrossReplaceQueryAndDelete)
+{
+	MarkerService service;
+	const auto upper = Resource(L"vscode-remote://ssh-remote+Builder/C:/File");
+	const auto lower = Resource(L"vscode-remote://ssh-remote+Builder/c:/File");
+	const auto alias = Resource(L"vscode-remote://ssh-remote+builder/C:/File");
+	ASSERT_TRUE(service.Replace(ReplaceRequest(Collection(), upper, { Marker(1, "upper") })).Succeeded());
+	ASSERT_TRUE(service.Replace(ReplaceRequest(Collection(), lower, { Marker(2, "lower") })).Succeeded());
+	ASSERT_TRUE(service.Replace(ReplaceRequest(Collection(), alias, { Marker(3, "alias") })).Succeeded());
+	ASSERT_EQ(3U, service.Snapshot().resources.size());
+	const auto matched = service.Snapshot({ .resource = lower });
+	ASSERT_EQ(1U, matched.resources.size());
+	EXPECT_EQ("lower", matched.resources.front().markers.front().message);
+	ASSERT_TRUE(service.Delete({ Collection(), upper, std::nullopt }).Succeeded());
+	EXPECT_TRUE(service.Snapshot({ .resource = upper }).resources.empty());
+	ASSERT_EQ(2U, service.Snapshot().resources.size());
+	ASSERT_TRUE(service.Replace(ReplaceRequest(Collection(), lower, {})).Succeeded());
+	const auto remaining = service.Snapshot();
+	ASSERT_EQ(1U, remaining.resources.size());
+	EXPECT_EQ(alias.ToString(), remaining.resources.front().resource.ToString());
+}
+
 TEST(MarkerService, KeepsCollectionsSeparateAcrossOwnersAndGenerations)
 {
 	MarkerService service;

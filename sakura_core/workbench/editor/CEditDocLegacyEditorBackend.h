@@ -41,6 +41,7 @@ public:
 private:
 	enum class EPreparedInputKind : unsigned char {
 		File,
+		Remote,
 		Untitled,
 	};
 

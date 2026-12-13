@@ -85,11 +85,13 @@ public:
 		[[nodiscard]] bool operator==(const RepositoryStatusbarState&) const noexcept = default;
 	};
 	void SetRepositoryStatus(RepositoryStatusbarState state);
+	void SetRemoteHost(std::wstring label);
 	[[nodiscard]] bool IsStatusbarEntryVisible(std::string_view id, bool providerVisible = true) const noexcept;
 	[[nodiscard]] int ReservedRightWidth() const noexcept;
 	[[nodiscard]] static std::string_view LegacyEntryIdForPart(int part) noexcept;
 	void InstallPaletteSubclass() noexcept;
-	[[nodiscard]] COLORREF GetTextColor() const noexcept { return m_palette.primaryText.ToColorRef(); }
+	//! The owner-drawn REC part shares the accent background with text and icons.
+	[[nodiscard]] COLORREF GetTextColor() const noexcept { return m_palette.highlightText.ToColorRef(); }
 private:
 	//! 書体名と字高の組に対して 1 個だけ作るアイコン描画用フォント
 	struct IconFont {
@@ -146,6 +148,7 @@ private:
 	workbench::statusbar::StatusbarViewSnapshot m_statusbarViewSnapshot;
 	ProblemsStatusbarState m_problemsStatus;
 	RepositoryStatusbarState m_repositoryStatus;
+	std::wstring m_remoteHost;
 	std::vector<StatusbarTooltipTool> m_statusbarTooltipTools;
 	std::size_t m_notificationPendingCount = 0;
 	std::size_t m_notificationUnreadCount = 0;

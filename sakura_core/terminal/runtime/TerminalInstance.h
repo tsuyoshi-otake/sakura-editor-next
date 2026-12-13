@@ -90,6 +90,10 @@ public:
 	[[nodiscard]] SakuraTerminalInputAdapter* InputAdapter() noexcept;
 
 	[[nodiscard]] TerminalInstanceDrainResult DrainOutput();
+	//! Transfer the task parser from its detached consumer to exactly one
+	//! UI projection. Release only after unbinding all borrowed model views.
+	[[nodiscard]] bool AttachTaskProjection() noexcept;
+	void DetachTaskProjection() noexcept;
 	//! True while the session still holds output this instance has not fed to
 	//! its parser. Output availability is published as an edge that a session
 	//! raises once and re-arms only on a drain, so an owner that binds its
@@ -101,6 +105,9 @@ public:
 		TerminalInputSource source = TerminalInputSource::Interactive);
 	[[nodiscard]] TerminalQueueInputResult FlushPendingProtocolInput();
 	[[nodiscard]] bool HasPendingProtocolInput() const noexcept;
+	//! Includes the session writer's in-flight chunk until the backend
+	//! accepts it. Inspect immediately before dispatching out-of-band input.
+	[[nodiscard]] bool HasQueuedInput() const noexcept;
 	[[nodiscard]] bool ProtocolInputRejected() const noexcept;
 	[[nodiscard]] TerminalInstanceResizeResult Resize(TerminalSize size);
 	void RecordViewportDiagnostic(const TerminalViewportDiagnosticSnapshot& snapshot) noexcept;

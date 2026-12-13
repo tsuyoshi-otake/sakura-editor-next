@@ -14,6 +14,8 @@
 */
 #pragma once
 
+#include "remote/terminal/RemoteTransfer.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -24,6 +26,17 @@
 #include <Windows.h>
 
 namespace terminal {
+
+//! The file paste channel never doubles as a text/VT input channel. A
+//! Capturing event reserves the pane binding before any worker starts.
+enum class TerminalRemotePasteStatus { Capturing, Ready, Failed, TooLarge, Busy, Cancelled };
+
+struct TerminalRemotePaste {
+	TerminalRemotePasteStatus status = TerminalRemotePasteStatus::Failed;
+	std::uint64_t captureId{};
+	std::uint64_t inputRevision{};
+	remote::RemoteTransferRequest request;
+};
 
 //! Cap on retained paste PNGs under `%TEMP%\\sakura-editor\\terminal-paste\\`.
 inline constexpr std::size_t kMaxRetainedTerminalPasteImages = 32;

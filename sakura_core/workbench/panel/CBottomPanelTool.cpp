@@ -7,12 +7,14 @@
 #include "StdAfx.h"
 #include "workbench/panel/CBottomPanelTool.h"
 #include "CSelectLang.h"
+#include "debug/window/DebugWorkbenchTool.h"
 #include "workbench/controls/COverlayScrollbar.h"
 #include "workbench/explorer/ExplorerFileIcon.h"
 #include "workbench/icons/CSetiFont.h"
 #include "workbench/icons/SetiFileIcon.h"
 #include "workbench/icons/SetiIconPainter.h"
 #include "workbench/output/OutputServiceTypes.h"
+#include "workbench/ports/CPortsTool.h"
 #include "workbench/rendering/CGdiBackBuffer.h"
 #include "workbench/viewcontainer/CViewContainerPages.h"
 #include "workbench/viewcontainer/ViewPaneChrome.h"
@@ -23,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cwctype>
+#include <exception>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -34,6 +37,8 @@ constexpr wchar_t kWindowClass[] = L"SakuraBottomPanel";
 constexpr UINT_PTR kTerminalButton = 100;
 constexpr UINT_PTR kProblemsButton = 101;
 constexpr UINT_PTR kOutputButton = 102;
+constexpr UINT_PTR kDebugConsoleButton = 103;
+constexpr UINT_PTR kPortsButton = 104;
 constexpr UINT_PTR kProblemsTree = 105;
 constexpr UINT_PTR kOutputSelector = 106;
 constexpr UINT_PTR kOutputText = 107;
@@ -82,7 +87,8 @@ constexpr int kOutputTextLeftMarginDip = 20;
 
 bool IsPanelTabId(UINT_PTR id) noexcept
 {
-	return id == kTerminalButton || id == kProblemsButton || id == kOutputButton;
+	return id == kTerminalButton || id == kProblemsButton || id == kOutputButton
+		|| id == kDebugConsoleButton || id == kPortsButton;
 }
 
 bool IsPanelActionId(UINT_PTR id) noexcept
@@ -124,6 +130,8 @@ std::string_view ContainerIdForButtonId(UINT_PTR id) noexcept
 	switch (id) {
 	case kProblemsButton: return containerIds::Problems;
 	case kOutputButton: return containerIds::Output;
+	case kDebugConsoleButton: return containerIds::DebugConsole;
+	case kPortsButton: return containerIds::Ports;
 	case kTerminalButton: return containerIds::Terminal;
 	default: return {};
 	}
@@ -134,6 +142,8 @@ std::optional<std::string_view> ContainerIdForTab(const BottomPanelTab tab) noex
 	switch (tab) {
 	case BottomPanelTab::Problems: return containerIds::Problems;
 	case BottomPanelTab::Output: return containerIds::Output;
+	case BottomPanelTab::DebugConsole: return containerIds::DebugConsole;
+	case BottomPanelTab::Ports: return containerIds::Ports;
 	case BottomPanelTab::Terminal: return containerIds::Terminal;
 	}
 	return std::nullopt;
@@ -143,16 +153,9 @@ std::optional<BottomPanelTab> TabForContainerId(const std::string_view container
 {
 	if (containerId == containerIds::Problems) return BottomPanelTab::Problems;
 	if (containerId == containerIds::Output) return BottomPanelTab::Output;
+	if (containerId == containerIds::DebugConsole) return BottomPanelTab::DebugConsole;
+	if (containerId == containerIds::Ports) return BottomPanelTab::Ports;
 	if (containerId == containerIds::Terminal) return BottomPanelTab::Terminal;
-	return std::nullopt;
-}
-
-std::optional<std::string_view> CanonicalSupportedContainerId(
-	const std::string_view containerId) noexcept
-{
-	if (containerId == containerIds::Problems) return containerIds::Problems;
-	if (containerId == containerIds::Output) return containerIds::Output;
-	if (containerId == containerIds::Terminal) return containerIds::Terminal;
 	return std::nullopt;
 }
 
@@ -301,11 +304,16 @@ struct CBottomPanelTool::Impl {
 	}
 
 	std::unique_ptr<terminal::CTerminalTool> terminal;
+	debug::window::DebugWorkbenchTool* console = nullptr;
+	ports::CPortsTool* portsTool = nullptr;
+	bool portsAvailable = false;
 	std::shared_ptr<viewcontainer::IViewContainerPageHostService> sharedPages;
 	HWND window = nullptr;
 	HWND terminalButton = nullptr;
 	HWND problemsButton = nullptr;
 	HWND outputButton = nullptr;
+	HWND debugConsoleButton = nullptr;
+	HWND portsButton = nullptr;
 	HWND problemsTree = nullptr;
 	HWND problemsFilterEdit = nullptr;
 	HWND problemsFilterBadge = nullptr;
@@ -585,13 +593,21 @@ struct CBottomPanelTool::Impl {
 	[[nodiscard]] bool IsActivePageAttached() const noexcept
 	{
 		if (!attachedContainerId || *attachedContainerId != activeContainerId) return false;
+		if (activeContainerId == containerIds::Ports && !HasPorts()) return false;
 		return !IsSharedPage(activeContainerId) || OwnsSharedPage(activeContainerId);
 	}
 
 	void DeactivatePage(const std::string_view containerId) noexcept
 	{
 		if (containerId == containerIds::Terminal) terminal->Deactivate();
+		else if (containerId == containerIds::DebugConsole && console) console->Deactivate();
+		else if (containerId == containerIds::Ports && portsTool) portsTool->Deactivate();
 		else if (IsSharedPage(containerId)) sharedPages->DeactivatePage(containerId);
+	}
+
+	[[nodiscard]] bool HasPorts() const noexcept
+	{
+		return portsAvailable && portsTool && portsTool->IsConnected();
 	}
 
 	[[nodiscard]] bool IsSharedPage(const std::string_view containerId) const noexcept
@@ -603,8 +619,24 @@ struct CBottomPanelTool::Impl {
 
 	[[nodiscard]] bool SupportsContainer(const std::string_view containerId) const noexcept
 	{
-		return CanonicalSupportedContainerId(containerId).has_value()
-			|| IsSharedPage(containerId);
+		const auto support = ClassifyBottomPanelContainer(containerId, console != nullptr, HasPorts());
+		return support == EBottomPanelContainerSupport::Supported
+			|| (support == EBottomPanelContainerSupport::Invalid && IsSharedPage(containerId));
+	}
+
+	[[nodiscard]] bool PrepareAuxiliaryPage() noexcept
+	{
+		try {
+			if (activeContainerId == containerIds::DebugConsole) {
+				return console && window && (console->GetHwnd() || console->Create(window));
+			}
+			if (activeContainerId == containerIds::Ports) {
+				return HasPorts() && window && (portsTool->GetHwnd() || portsTool->Create(window));
+			}
+			return true;
+		} catch (const std::exception&) {
+			return false;
+		}
 	}
 
 	[[nodiscard]] bool OwnsSharedPage(const std::string_view containerId) const noexcept
@@ -653,6 +685,10 @@ struct CBottomPanelTool::Impl {
 			activeContainerId == containerIds::Problems, 0);
 		::SendMessageW(outputButton, BM_SETSTATE,
 			activeContainerId == containerIds::Output, 0);
+		if (debugConsoleButton) ::SendMessageW(debugConsoleButton, BM_SETSTATE,
+			activeContainerId == containerIds::DebugConsole, 0);
+		if (portsButton) ::SendMessageW(portsButton, BM_SETSTATE,
+			activeContainerId == containerIds::Ports, 0);
 		LayoutChildren();
 		if (window) ::InvalidateRect(window, nullptr, FALSE);
 		return true;
@@ -662,6 +698,7 @@ struct CBottomPanelTool::Impl {
 	{
 		if (closed) return EBottomPanelPageAttachStatus::Closed;
 		if (IsActivePageAttached()) return EBottomPanelPageAttachStatus::AlreadyAttached;
+		if (!PrepareAuxiliaryPage()) return EBottomPanelPageAttachStatus::Failed;
 		std::optional<std::string> previous;
 		try {
 			previous = attachedContainerId;
@@ -751,7 +788,7 @@ struct CBottomPanelTool::Impl {
 			int height{};
 			bool visible = true;
 		};
-		std::array<Placement, 24> placements{};
+		std::array<Placement, 28> placements{};
 		std::size_t placementCount = 0;
 		const auto place = [&placements, &placementCount](HWND child, int left, int top, int childWidth,
 			int childHeight, bool visible = true) {
@@ -777,9 +814,20 @@ struct CBottomPanelTool::Impl {
 		// Keep the terminal actions in the same physical row as the view-container
 		// tabs. The toolbar gets a bounded trailing region; the tabs retain a compact
 		// intrinsic width and leave the middle as intentional breathing room.
-		constexpr std::array desiredTabWidthsDip{ 82, 70, 78 };
-		constexpr int desiredTabWidthDipTotal = 230;
-		const int minimumTabArea = std::min(commonActionLeft, Scale(250, dpi));
+		// VS Code's panel order is Problems, Output, Debug Console, Terminal,
+		// Ports. A missing service reserves neither a tab nor an empty gap.
+		const std::array tabButtons{
+			problemsButton, outputButton, debugConsoleButton, terminalButton, portsButton,
+		};
+		const std::array desiredTabWidthsDip{ 82, 70, console ? 148 : 0, 78, HasPorts() ? 70 : 0 };
+		int desiredTabWidthTotal = 0;
+		int remainingTabs = 0;
+		for (const int desired : desiredTabWidthsDip) {
+			if (!desired) continue;
+			desiredTabWidthTotal += Scale(desired, dpi);
+			++remainingTabs;
+		}
+		const int minimumTabArea = std::min(commonActionLeft, desiredTabWidthTotal + Scale(20, dpi));
 		// The Output view title needs its filter, selector and actions at their
 		// upstream sizes (#422); a 260 DIP region left the filter about 70 DIP.
 		const int desiredToolbarWidth = outputActivePage
@@ -788,7 +836,8 @@ struct CBottomPanelTool::Impl {
 		const int toolbarWidth = std::min(desiredToolbarWidth,
 			std::max(0, commonActionLeft - minimumTabArea));
 		const int toolbarLeft = std::max(0, commonActionLeft - toolbarWidth);
-		terminalHeaderBounds = toolbarWidth > 0 && headerHeight > 0
+		terminalHeaderBounds = IsActivePageAttached() && activeContainerId == containerIds::Terminal
+			&& toolbarWidth > 0 && headerHeight > 0
 			? RECT{ toolbarLeft, 0, commonActionLeft, headerHeight } : RECT{};
 		// VS Code's view-title area: the Problems view's filter widget and
 		// Collapse All action share the same physical row as the tabs, using the
@@ -799,17 +848,15 @@ struct CBottomPanelTool::Impl {
 		// lock toggle, and the `...` menu, in upstream's ViewTitle order.
 		outputHeaderBounds = RECT{ toolbarLeft, 0, commonActionLeft, headerHeight };
 
-		// VS Code's Panel view-container order, matching desiredTabWidthsDip.
-		const std::array tabButtons{
-			problemsButton, outputButton, terminalButton,
-		};
-		const int compactTabArea = std::min(toolbarLeft, Scale(desiredTabWidthDipTotal, dpi));
-		int remainingWidth = compactTabArea;
-		int remainingTabs = static_cast<int>(tabButtons.size());
+		int remainingWidth = std::min(toolbarLeft, desiredTabWidthTotal);
 		int tabLeft = 0;
 		for (std::size_t index = 0; index < tabButtons.size(); ++index) {
+			if (!desiredTabWidthsDip[index]) {
+				place(tabButtons[index], 0, 0, 0, 0, false);
+				continue;
+			}
 			const int desired = Scale(desiredTabWidthsDip[index], dpi);
-			const int tabWidth = toolbarLeft >= Scale(desiredTabWidthDipTotal, dpi)
+			const int tabWidth = toolbarLeft >= desiredTabWidthTotal
 				? desired
 				: remainingTabs > 0 ? remainingWidth / remainingTabs : 0;
 			place(tabButtons[index], tabLeft, 0, std::max(0, tabWidth), headerHeight);
@@ -820,6 +867,10 @@ struct CBottomPanelTool::Impl {
 
 		const auto pageLayout = CalculateBottomPanelPageLayout(width, vertical);
 		const RECT content = pageLayout.wrapperBounds;
+		const bool showConsole = IsActivePageAttached() && activeContainerId == containerIds::DebugConsole;
+		const bool showPorts = IsActivePageAttached() && activeContainerId == containerIds::Ports;
+		if (console && !showConsole) console->SetVisible(false);
+		if (portsTool && !showPorts) place(portsTool->GetHwnd(), 0, vertical.contentTop, width, vertical.contentHeight, false);
 		if (sharedPages && sharedPages->IsUsable()) {
 			for (const auto& containerId : sharedPages->PageIds()) {
 				if (sharedPages->AttachedHost(containerId) != window) continue;
@@ -1007,6 +1058,12 @@ struct CBottomPanelTool::Impl {
 		}
 		if (IsActivePageAttached() && activeContainerId == containerIds::Terminal) {
 			terminal->Layout(content, dpi);
+		} else if (showConsole) {
+			console->Layout(content, dpi);
+			console->SetVisible(true);
+		} else if (showPorts) {
+			portsTool->Layout(content, dpi);
+			::ShowWindow(portsTool->GetHwnd(), SW_SHOWNA);
 		} else if (IsActivePageAttached() && IsSharedPage(activeContainerId)) {
 			sharedPages->LayoutPageProjection(activeContainerId,
 				pageLayout.wrapperBounds, pageLayout.contentBounds, dpi);
@@ -2090,6 +2147,8 @@ void CBottomPanelTool::Layout(const RECT& contentRect, unsigned int dpi)
 		m_impl->ApplyFont(m_impl->terminalButton);
 		m_impl->ApplyFont(m_impl->problemsButton);
 		m_impl->ApplyFont(m_impl->outputButton);
+		m_impl->ApplyFont(m_impl->debugConsoleButton);
+		m_impl->ApplyFont(m_impl->portsButton);
 		m_impl->ApplyFont(m_impl->problemsTree);
 		m_impl->ApplyFont(m_impl->problemsFilterEdit);
 		m_impl->ApplyFont(m_impl->problemsFilterBadge);
@@ -2118,6 +2177,8 @@ void CBottomPanelTool::Activate()
 	if (m_impl->activeContainerId == containerIds::Terminal) m_impl->terminal->Activate();
 	else if (m_impl->activeContainerId == containerIds::Problems) ::SetFocus(m_impl->problemsTree);
 	else if (m_impl->activeContainerId == containerIds::Output) ::SetFocus(m_impl->outputText);
+	else if (m_impl->activeContainerId == containerIds::DebugConsole) m_impl->console->Activate();
+	else if (m_impl->activeContainerId == containerIds::Ports) m_impl->portsTool->Activate();
 	else if (m_impl->IsSharedPage(m_impl->activeContainerId)) {
 		m_impl->sharedPages->ActivatePage(m_impl->activeContainerId);
 	}
@@ -2136,6 +2197,8 @@ bool CBottomPanelTool::PreTranslateMessage(MSG& message)
 	if (m_impl->activeContainerId == containerIds::Terminal) {
 		return m_impl->terminal->PreTranslateMessage(message);
 	}
+	if (m_impl->activeContainerId == containerIds::DebugConsole) return m_impl->console->PreTranslateMessage(message);
+	if (m_impl->activeContainerId == containerIds::Ports) return m_impl->portsTool->PreTranslateMessage(message);
 	if (m_impl->activeContainerId == containerIds::Problems
 		&& message.message == WM_KEYDOWN) {
 		const HWND focus = ::GetFocus();
@@ -2219,6 +2282,10 @@ void CBottomPanelTool::Close()
 	m_impl->panelActions = {};
 	m_impl->terminal->SetPanelHeaderHost(nullptr);
 	m_impl->terminal->Close();
+	if (m_impl->console && m_impl->console->GetHwnd()) m_impl->console->Close();
+	if (m_impl->portsTool && m_impl->portsTool->GetHwnd()) m_impl->portsTool->Close();
+	m_impl->console = nullptr;
+	m_impl->portsTool = nullptr;
 	m_impl->problemsScrollbar.Destroy();
 	if (m_impl->window) ::DestroyWindow(m_impl->window);
 	m_impl->window = nullptr;
@@ -2233,12 +2300,36 @@ terminal::CTerminalTool* CBottomPanelTool::Terminal() noexcept
 	return m_impl ? m_impl->terminal.get() : nullptr;
 }
 
+void CBottomPanelTool::SetAuxiliaryTools(debug::window::DebugWorkbenchTool* console, ports::CPortsTool* portsTool)
+{
+	if (!m_impl || m_impl->closed || m_impl->window) return;
+	m_impl->console = console;
+	m_impl->portsTool = portsTool;
+	if (console) console->SetPalette(m_impl->palette);
+	if (portsTool) portsTool->SetPalette(m_impl->palette);
+}
+
+void CBottomPanelTool::SetPortsAvailable(bool available)
+{
+	if (!m_impl || m_impl->closed) return;
+	const bool connected = available && m_impl->portsTool && m_impl->portsTool->IsConnected();
+	if (connected == m_impl->portsAvailable) return;
+	m_impl->portsAvailable = connected;
+	if (!m_impl->portsAvailable && m_impl->attachedContainerId == containerIds::Ports) {
+		(void)m_impl->DetachActivePage();
+		return;
+	}
+	m_impl->LayoutChildren();
+}
+
 void CBottomPanelTool::SetPalette(const theme::ThemePalette& palette)
 {
 	if (!m_impl) return;
 	m_impl->palette = palette;
 	m_impl->RecreateBrushes();
 	m_impl->terminal->SetPalette(palette);
+	if (m_impl->console) m_impl->console->SetPalette(palette);
+	if (m_impl->portsTool) m_impl->portsTool->SetPalette(palette);
 	m_impl->ApplyControlPalette();
 	if (m_impl->window) ::InvalidateRect(m_impl->window, nullptr, FALSE);
 }
@@ -2338,6 +2429,9 @@ void CBottomPanelTool::RefreshStrings()
 	if (!m_impl || m_impl->closed) return;
 	if (m_impl->terminalButton) ::SetWindowTextW(m_impl->terminalButton, LS(STR_WORKBENCH_PANEL_TERMINAL));
 	if (m_impl->outputButton) ::SetWindowTextW(m_impl->outputButton, LS(STR_WORKBENCH_PANEL_OUTPUT));
+	if (m_impl->debugConsoleButton) ::SetWindowTextW(m_impl->debugConsoleButton, LS(STR_WORKBENCH_PANEL_DEBUG_CONSOLE));
+	if (m_impl->portsButton) ::SetWindowTextW(m_impl->portsButton, LS(STR_WORKBENCH_PANEL_PORTS));
+	if (m_impl->console) m_impl->console->RefreshStrings();
 	if (m_impl->problemsFilterEdit) {
 		::SendMessageW(m_impl->problemsFilterEdit, EM_SETCUEBANNER, TRUE,
 			reinterpret_cast<LPARAM>(LS(STR_WORKBENCH_PANEL_PROBLEMS_FILTER_PLACEHOLDER)));
@@ -2473,6 +2567,16 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(kProblemsButton), instance, nullptr);
 		impl.outputButton = ::CreateWindowExW(0, L"BUTTON", LS(STR_WORKBENCH_PANEL_OUTPUT), tabStyle,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(kOutputButton), instance, nullptr);
+		if (impl.console) {
+			impl.debugConsoleButton = ::CreateWindowExW(0, L"BUTTON", LS(STR_WORKBENCH_PANEL_DEBUG_CONSOLE), tabStyle,
+				0, 0, 0, 0, window, reinterpret_cast<HMENU>(kDebugConsoleButton), instance, nullptr);
+			if (!impl.debugConsoleButton) return -1;
+		}
+		if (impl.portsTool) {
+			impl.portsButton = ::CreateWindowExW(0, L"BUTTON", LS(STR_WORKBENCH_PANEL_PORTS), tabStyle & ~WS_VISIBLE,
+				0, 0, 0, 0, window, reinterpret_cast<HMENU>(kPortsButton), instance, nullptr);
+			if (!impl.portsButton) return -1;
+		}
 		const DWORD actionStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW;
 		impl.maximizeButton = ::CreateWindowExW(0, L"BUTTON", L"", actionStyle,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(kPanelMaximizeButton), instance, nullptr);
@@ -2480,7 +2584,9 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(kPanelCloseButton), instance, nullptr);
 		impl.problemsTree = ::CreateWindowExW(0, WC_TREEVIEWW, L"",
 			WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS
-				| TVS_HASBUTTONS | TVS_SHOWSELALWAYS | TVS_NOHSCROLL | TVS_NONEVENHEIGHT,
+				// The owner-drawn rows have no native text label. Hit testing
+				// only that label misses the entire visible diagnostic.
+				| TVS_FULLROWSELECT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS | TVS_NOHSCROLL | TVS_NONEVENHEIGHT,
 			0, 0, 0, 0, window, reinterpret_cast<HMENU>(kProblemsTree), instance, nullptr);
 		if (impl.problemsTree) {
 			::SendMessageW(impl.problemsTree, TVM_SETEXTENDEDSTYLE,
@@ -2608,6 +2714,8 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 		case kTerminalButton: (void)self->RequestContainerSelection(containerIds::Terminal); return 0;
 		case kProblemsButton: (void)self->RequestContainerSelection(containerIds::Problems); return 0;
 		case kOutputButton: (void)self->RequestContainerSelection(containerIds::Output); return 0;
+		case kDebugConsoleButton: (void)self->RequestContainerSelection(containerIds::DebugConsole); return 0;
+		case kPortsButton: (void)self->RequestContainerSelection(containerIds::Ports); return 0;
 		case kPanelMaximizeButton:
 			if (HIWORD(wParam) == BN_CLICKED && impl.panelActions.toggleMaximize) {
 				impl.panelActions.toggleMaximize();

@@ -23,7 +23,6 @@
 
 namespace terminal {
 
-class SakuraTerminalInputAdapter;
 class TerminalModel;
 
 //! Resolves the launch profile without giving the runtime authority access to
@@ -48,6 +47,9 @@ struct TerminalRuntimeServiceDependencies final {
 	//! Exact profile/editor/bridge identity shared by every target published by
 	//! this process runtime. Per-instance fields are overwritten by the runtime.
 	TerminalTargetCoordinate coordinateBase;
+	//! Optional per-instance task transport. With this binding a Task request
+	//! must supply a complete launch and bypasses interactive/local policies.
+	std::function<std::unique_ptr<CTerminalSession>(TerminalInstanceId, TerminalSessionCallbacks)> createTaskSession;
 };
 
 //! Concrete HWND-free authority for terminal instances and their logical
@@ -70,6 +72,7 @@ public:
 	CTerminalRuntimeService(const CTerminalRuntimeService&) = delete;
 	CTerminalRuntimeService& operator=(const CTerminalRuntimeService&) = delete;
 
+	[[nodiscard]] bool HasDedicatedTaskSessionFactory() const noexcept;
 	TerminalCreateResult CreateInstance(const TerminalCreateRequest&) override;
 	TerminalTopologyResult CreateSession(const TerminalSessionCreateRequest&) override;
 	TerminalTopologyResult CreateTerminalWindow(const TerminalWindowCreateRequest&) override;
@@ -99,9 +102,11 @@ public:
 	TerminalRuntimeCloseResult WaitForClose(
 		std::chrono::steady_clock::time_point absoluteDeadline) noexcept override;
 
-	//! Projection adapters use these borrowed views only on the serialized
-	//! runtime/UI executor. The service retains ownership for their entire
-	//! lifetime, including while a projection is hidden.
+	//! Pin the instance while a renderer borrows its model and input. Removing
+	//! the pane blocks new projections. Existing ones stay valid until unbound.
+	[[nodiscard]] std::shared_ptr<TerminalInstance> AcquireProjection(TerminalInstanceId) noexcept;
+	//! Short-lived views on the serialized UI executor are valid until topology
+	//! removal, including while hidden or after natural shell exit.
 	[[nodiscard]] TerminalInstance* Instance(TerminalInstanceId) noexcept;
 	[[nodiscard]] const TerminalInstance* Instance(TerminalInstanceId) const noexcept;
 	void BeginCloseInstance(
@@ -112,8 +117,6 @@ public:
 		std::chrono::steady_clock::time_point absoluteDeadline) noexcept;
 	[[nodiscard]] TerminalModel* Model(TerminalInstanceId) noexcept;
 	[[nodiscard]] const TerminalModel* Model(TerminalInstanceId) const noexcept;
-	[[nodiscard]] SakuraTerminalInputAdapter* InputAdapter(TerminalInstanceId) noexcept;
-	[[nodiscard]] const SakuraTerminalInputAdapter* InputAdapter(TerminalInstanceId) const noexcept;
 	[[nodiscard]] TerminalRuntimeGeneration RuntimeGeneration() const noexcept;
 	[[nodiscard]] std::optional<runtime::topology::TerminalCollectionSnapshot> CollectionSnapshot() const;
 

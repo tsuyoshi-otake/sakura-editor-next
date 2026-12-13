@@ -574,11 +574,11 @@ void CViewContainerHost::LayoutChildren()
 		invalidateHeaderChange();
 		return;
 	}
-	if (m_page == pageIds::Extensions) {
+	if (m_page == pageIds::Extensions || m_page == pageIds::RunAndDebug) {
 		m_pages->LayoutPage(m_page, client);
-		if (auto* view = m_pages->Extensions()) view->Layout(client, m_dpi);
-		m_pages->SetPageVisible(pageIds::Extensions, true);
-		m_pages->NotifyPageLayout(pageIds::Extensions);
+		m_pages->LayoutPageContent(m_page, client, m_dpi);
+		m_pages->SetPageVisible(m_page, true);
+		m_pages->NotifyPageLayout(m_page);
 		m_outlineHeader = {};
 		invalidateHeaderChange();
 		return;

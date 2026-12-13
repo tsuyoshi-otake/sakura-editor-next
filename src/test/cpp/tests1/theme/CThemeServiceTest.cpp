@@ -10,6 +10,7 @@
 #include "theme/CThemeService.h"
 #include "types/CTypeSupport.h"
 #include "view/figures/CFigureStrategy.h"
+#include "window/EditorTestSuite.hpp"
 
 namespace theme {
 namespace {
@@ -122,6 +123,25 @@ TEST(CThemeService, LightPaletteMatchesWorkbenchTokensExactly)
 		CThemeService::PaletteFor(ThemeMode::Dark).listDropBackground);
 	EXPECT_EQ((ThemeColor{ 0x53, 0x59, 0x5D, 0x80 }),
 		CThemeService::PaletteFor(ThemeMode::Dark).terminalDropBackground);
+}
+
+class StatusBarThemeTest : public ::testing::Test, public ::window::EditorTestSuite {
+protected:
+	void SetUp() override { ASSERT_NO_FATAL_FAILURE(SetUpEditor()); }
+	void TearDown() override { TearDownEditor(); }
+};
+
+TEST_F(StatusBarThemeTest, OwnerDrawnStatusTextUsesTheForegroundForTheAccentBackground)
+{
+	auto& bar = pcEditWnd->m_cStatusBar;
+	for (const auto mode : { ThemeMode::Light, ThemeMode::Dark }) {
+		auto palette = CThemeService::PaletteFor(mode);
+		bar.SetPalette(palette);
+		EXPECT_EQ(palette.highlightText.ToColorRef(), bar.GetTextColor());
+		palette.highlightText = { 0xDA, 0xF2, 0xFF };
+		bar.SetPalette(palette);
+		EXPECT_EQ(palette.highlightText.ToColorRef(), bar.GetTextColor());
+	}
 }
 
 TEST(CThemeService, EditorWhitespaceRolesUseTheVsCodeTokenOverTheEditorCanvas)

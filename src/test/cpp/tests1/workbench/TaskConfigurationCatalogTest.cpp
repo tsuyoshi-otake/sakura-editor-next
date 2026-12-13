@@ -80,9 +80,119 @@ TEST(TaskConfigurationCatalog, EnumeratesRunnableVscodeTasksWithBoundedMetadata)
 	EXPECT_TRUE(*task.presentation->clear);
 	ASSERT_TRUE(task.sourceUri);
 	EXPECT_EQ(resource.ToString(), task.sourceUri->ToString());
+	ASSERT_TRUE(task.folderUri);
+	EXPECT_EQ(folder.ToString(), task.folderUri->ToString());
 	EXPECT_EQ(4U, task.generation);
 	EXPECT_EQ(7U, task.revision);
 	EXPECT_TRUE(task.IsRunnable());
+}
+
+TEST(TaskConfigurationCatalog, WindowsLaunchOverridesReplaceArgumentsAndMergeEnvironmentByName)
+{
+	CWorkspaceArtifactDocumentService artifacts;
+	CTaskConfigurationCatalog catalog;
+	const auto folder = ParseUri(L"file:///C:/Work/engine");
+	const auto resource = ParseUri(L"file:///C:/Work/engine/.vscode/tasks.json");
+	ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::Folder, resource, 1, 1, R"json({
+		"version":"2.0.0",
+		"tasks":[{
+			"label":"build", "type":"process", "command":"base", "args":["base"],
+			"options":{"cwd":"base", "env":{"KEEP":"ok", "CHANGE":"base"}},
+			"windows":{"command":"win", "args":["", "win"],
+				"options":{"cwd":"win", "env":{"CHANGE":"win", "EMPTY":""}}}
+		}]
+	})json", folder)).Succeeded());
+	ASSERT_TRUE(catalog.Apply(artifacts.Tasks(folder)).Succeeded());
+	const auto snapshot = catalog.Snapshot();
+	ASSERT_EQ(1U, snapshot.definitions.size());
+	const auto& definition = snapshot.definitions.front();
+	EXPECT_EQ(L"win", definition.command);
+	EXPECT_EQ((std::vector<std::wstring>{ L"", L"win" }), definition.arguments);
+	EXPECT_EQ(L"win", definition.workingDirectory.value_or(L""));
+	EXPECT_EQ(L"ok", definition.environment.at(L"KEEP"));
+	EXPECT_EQ(L"win", definition.environment.at(L"CHANGE"));
+	EXPECT_EQ(L"", definition.environment.at(L"EMPTY"));
+}
+
+TEST(TaskConfigurationCatalog, LinuxTaskOverridesAndGlobalDefaultsUseTheExecutionTarget)
+{
+	using workbench::tasks::ETaskExecutionPlatform;
+	CWorkspaceArtifactDocumentService artifacts;
+	CTaskConfigurationCatalog catalog;
+	const auto folder = ParseUri(L"vscode-remote://wsl+Fixture/Work");
+	const auto source = ParseUri(L"vscode-remote://wsl+Fixture/Work/.vscode/tasks.json");
+	ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::Folder, source, 5, 1, R"json({
+		"version":"2.0.0",
+		"type":"process", "command":"base", "args":["prefix"],
+		"problemMatcher":"$gcc",
+		"options":{"cwd":"base","env":{"PATH":"global","KEEP":"yes"}},
+		"linux":{"command":"make","args":["-j2"],"options":{"cwd":"source","env":{"Path":"mixed"}}},
+		"windows":{"command":"must-not-run"},
+		"tasks":[
+			{"label":"build","args":["goal"]},
+			{"label":"check","command":"custom","args":["actual"],"options":{"env":{"A":"base","a":"keep"}},
+			 "windows":false, "linux":{"type":"shell","args":[],"options":{"env":{"A":"override"}},"problemMatcher":[]}},
+			{"label":"extension","type":"custom","linux":{"type":"process","command":"unsafe"}}
+		]
+	})json", folder)).Succeeded());
+	EXPECT_EQ(ETaskConfigurationCatalogStatus::Unsupported, catalog.Apply(artifacts.Tasks(folder)).status);
+	ASSERT_TRUE(catalog.Apply(artifacts.Tasks(folder), ETaskExecutionPlatform::Linux).Succeeded());
+	const auto snapshot = catalog.Snapshot();
+	ASSERT_EQ(3u, snapshot.definitions.size());
+	const auto& build = snapshot.definitions[0];
+	EXPECT_TRUE(build.IsRunnable());
+	EXPECT_EQ(ETaskExecutionKind::Process, build.executionKind);
+	EXPECT_EQ(L"make", build.command);
+	EXPECT_EQ((std::vector<std::wstring>{ L"-j2", L"goal" }), build.arguments);
+	EXPECT_EQ(L"source", build.workingDirectory.value_or(L""));
+	EXPECT_EQ(L"global", build.environment.at(L"PATH"));
+	EXPECT_EQ(L"mixed", build.environment.at(L"Path"));
+	EXPECT_EQ(L"yes", build.environment.at(L"KEEP"));
+	EXPECT_EQ((std::vector<std::wstring>{ L"$gcc" }), build.problemMatchers);
+	const auto& check = snapshot.definitions[1];
+	EXPECT_EQ(L"custom", check.command);
+	EXPECT_EQ(ETaskExecutionKind::Shell, check.executionKind);
+	EXPECT_TRUE(check.arguments.empty());
+	EXPECT_TRUE(check.problemMatchers.empty());
+	EXPECT_EQ(2u, check.environment.size());
+	EXPECT_EQ(L"override", check.environment.at(L"A"));
+	EXPECT_EQ(L"keep", check.environment.at(L"a"));
+	EXPECT_FALSE(snapshot.definitions[2].IsRunnable());
+}
+
+TEST(TaskConfigurationCatalog, LinuxLaunchCannotUseAnUnsupportedShellOrMalformedTarget)
+{
+	using workbench::tasks::ETaskExecutionPlatform;
+	CWorkspaceArtifactDocumentService artifacts;
+	CTaskConfigurationCatalog catalog;
+	const auto folder = ParseUri(L"vscode-remote://ssh-remote+Fixture/root");
+	const auto source = ParseUri(L"vscode-remote://ssh-remote+Fixture/root/.vscode/tasks.json");
+	std::uint64_t revision = 0;
+	for (const auto* field : { R"("linux":false)", R"("linux":{"command":false})",
+		R"("linux":{"args":[{}]})", R"("linux":{"options":{"env":{"BAD":true}}})",
+		R"("linux":{"options":{"shell":{"executable":"other"}}})",
+		R"("options":{"profile":"Windows"})", R"("runOptions":{"runOn":"folderOpen"})" }) {
+		const auto body = std::string(R"({"tasks":[{"label":"task","command":"fallback",)") + field + "}]}";
+		ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::Folder, source, 1, ++revision, body, folder)).Succeeded());
+		EXPECT_FALSE(catalog.Apply(artifacts.Tasks(folder), ETaskExecutionPlatform::Linux).Succeeded());
+		EXPECT_TRUE(catalog.Snapshot().definitions.empty());
+	}
+}
+
+TEST(TaskConfigurationCatalog, RejectsMalformedOverridesWithoutFallingBackToTheBaseCommand)
+{
+	CWorkspaceArtifactDocumentService artifacts;
+	CTaskConfigurationCatalog catalog;
+	const auto folder = ParseUri(L"file:///C:/Work/engine");
+	const auto resource = ParseUri(L"file:///C:/Work/engine/.vscode/tasks.json");
+	std::uint64_t revision = 0;
+	for (const auto* invalid : { R"("windows":false)", R"("windows":{"args":42})",
+		R"("options":{"env":{"BAD=NAME":"value"}})", R"("windows":{"options":{"env":{"BAD":true}}})" }) {
+		const auto json = std::string(R"({"version":"2.0.0","tasks":[{"label":"bad","command":"base",)") + invalid + "}]}";
+		ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::Folder, resource, 1, ++revision, json, folder)).Succeeded());
+		EXPECT_EQ(ETaskConfigurationCatalogStatus::InvalidSchema, catalog.Apply(artifacts.Tasks(folder)).status);
+		EXPECT_TRUE(catalog.Snapshot().definitions.empty());
+	}
 }
 
 TEST(TaskConfigurationCatalog, EnumeratesWorkspaceTasksAndAcceptsFolderPrecedenceSelection)
@@ -108,6 +218,7 @@ TEST(TaskConfigurationCatalog, EnumeratesWorkspaceTasksAndAcceptsFolderPrecedenc
 	EXPECT_EQ(ETaskConfigurationCatalogStatus::Applied, catalog.Apply(artifacts.Tasks(tools)).status);
 	ASSERT_EQ(1U, catalog.Snapshot().definitions.size());
 	EXPECT_EQ(L"workspace", catalog.Snapshot().definitions.front().label);
+	EXPECT_FALSE(catalog.Snapshot().definitions.front().folderUri);
 	EXPECT_EQ(workspace.ToString(), catalog.Snapshot().sourceUri->ToString());
 }
 

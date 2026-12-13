@@ -116,4 +116,22 @@ private:
 	return rows;
 }
 
+//! Linux has no shell reveal, Win32 clipboard URI or Recycle Bin provider.
+//! Offer only commands for which the active projection has a complete handler.
+[[nodiscard]] inline std::vector<ExplorerContextMenuRow> BuildRemoteExplorerContextMenuRows(
+	EExplorerResourceKind kind, bool create, bool rename, bool remove)
+{
+	std::vector<ExplorerContextMenuRow> rows;
+	if (create && kind != EExplorerResourceKind::File) {
+		rows.push_back(ExplorerContextMenuRow::Command(commands::kExplorerNewFileCommandId));
+		rows.push_back(ExplorerContextMenuRow::Command(commands::kExplorerNewFolderCommandId));
+	}
+	if (kind != EExplorerResourceKind::WorkspaceRoot && (rename || remove)) {
+		if (!rows.empty()) rows.push_back(ExplorerContextMenuRow::Separator());
+		if (rename) rows.push_back(ExplorerContextMenuRow::Command(commands::kRenameFileCommandId));
+		if (remove) rows.push_back(ExplorerContextMenuRow::Command(commands::kDeleteFileCommandId));
+	}
+	return rows;
+}
+
 } // namespace workbench::explorer

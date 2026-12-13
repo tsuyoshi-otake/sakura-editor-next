@@ -2,6 +2,7 @@
 #include "pch.h"
 
 #include "markdown/MarkdownParser.h"
+#include "markdown/MarkdownMath.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -245,6 +246,61 @@ TEST(MarkdownParser, PreservesLiteralHtmlInsideMarkdownCodeBeforeSanitizingRawHt
 	EXPECT_EQ(L"safe", document.blocks[2].text);
 }
 
+math::Metrics MeasureMath(std::wstring_view text, int font)
+{
+	const int em = math::kFontSizes.at(font);
+	return { em * static_cast<int>(text.size()) / 2, em, em / 4 };
+}
+
+TEST(MarkdownMath, LaysOutBothScriptsFractionsAndRootsAgainstOneBaseline)
+{
+	const auto scripts = math::Typeset(L"x_i^2", false, MeasureMath);
+	ASSERT_TRUE(scripts);
+	ASSERT_EQ(3u, scripts->glyphs.size());
+	EXPECT_EQ(scripts->glyphs[1].x, scripts->glyphs[2].x);
+	EXPECT_GT(scripts->glyphs[1].baseline, scripts->glyphs[0].baseline);
+	EXPECT_LT(scripts->glyphs[2].baseline, scripts->glyphs[0].baseline);
+	const auto equation = math::Typeset(LR"(\frac{\alpha+1}{\sqrt{x^2+y^2}})", true, MeasureMath);
+	ASSERT_TRUE(equation);
+	ASSERT_GE(equation->strokes.size(), 5u);
+	ASSERT_GE(equation->glyphs.size(), 8u);
+	EXPECT_EQ(L"\u03b1", equation->glyphs.front().text);
+	EXPECT_LT(equation->glyphs.front().baseline, equation->strokes.front().y1);
+	EXPECT_GT(equation->glyphs[3].baseline, equation->strokes.front().y1);
+	for (const auto& glyph : equation->glyphs) {
+		EXPECT_LE(0, glyph.x);
+		EXPECT_LT(glyph.x, equation->width);
+		EXPECT_LE(-equation->ascent, glyph.baseline);
+		EXPECT_LT(glyph.baseline, equation->descent);
+	}
+}
+
+TEST(MarkdownMath, RejectsUnsupportedCommandsImbalanceAndExcessWorkWithoutPartialResults)
+{
+	for (const auto* text : { L"", L"x^", L"x_2_3", L"{y", L"}", L"\\frac{a}", L"\\sqrt[3]{b}",
+		L"\\input{secret}", L"\\href{file:///a}{a}", L"\\write18{cmd}", L"\\def\\foo{hi}", L"x%comment" })
+		EXPECT_FALSE(math::Typeset(text, true, MeasureMath)) << text;
+	EXPECT_FALSE(math::Typeset(std::wstring(1025, L'x'), false, MeasureMath));
+	EXPECT_FALSE(math::Typeset(std::wstring(300, L'x'), false, MeasureMath));
+	EXPECT_FALSE(math::Typeset(std::wstring(30, L'{') + L"x" + std::wstring(30, L'}'), false, MeasureMath));
+}
+
+TEST(MarkdownMath, DistinguishesInlineDisplayCodeEscapesAndOpenDelimiters)
+{
+	const auto doc = ParseMarkdown(L"Cost \\$3. \x60$x$\x60 and $a^2+b^2=c^2$\n\n"
+		L"$$\\frac{1}{2}$$\n\n$$\n\\sum_{i=1}^n i\n$$\n\n$$\nunfinished");
+	ASSERT_EQ(4u, doc.blocks.size());
+	const auto* span = FindInline(doc.blocks[0], InlineKind::Math);
+	ASSERT_NE(nullptr, span);
+	EXPECT_EQ(1u, CountInline(doc.blocks[0], InlineKind::Math));
+	EXPECT_EQ(L"a^2+b^2=c^2", doc.blocks[0].text.substr(span->start, span->length));
+	for (int i : { 1, 2 }) {
+		EXPECT_EQ(BlockKind::Math, doc.blocks[i].kind);
+		EXPECT_TRUE(math::Typeset(doc.blocks[i].text, true, MeasureMath));
+	}
+	EXPECT_EQ(NativeFallbackKind::UnsupportedSyntax, doc.blocks.back().fallbackKind);
+}
+
 TEST(MarkdownParser, ResolvesOnlyLocalResourcesInsideTheApprovedRoot)
 {
 	const auto document = ParseMarkdown(
@@ -278,6 +334,66 @@ TEST(MarkdownParser, ResolvesOnlyLocalResourcesInsideTheApprovedRoot)
 	EXPECT_EQ(ResourceDisposition::Fragment, links.inlineSpans[0].resource->disposition);
 	EXPECT_EQ(ResourceDisposition::UnsafeSchemeBlocked, links.inlineSpans[1].resource->disposition);
 	EXPECT_EQ(ResourceDisposition::UnsafeSchemeBlocked, links.inlineSpans[2].resource->disposition);
+}
+
+TEST(MarkdownParser, RemoteDocumentResolvesPosixResourcesOnceWithoutWindowsFallback)
+{
+	ParseOptions options{ L"C:\\workspace\\readme.md", L"C:\\workspace" };
+	options.remoteDocumentPath = L"docs/A%20B/README.md";
+	const auto document = ParseMarkdown(
+		L"![case](./A.png) ![other](a.png) ![parent](../%E5%90%8D%20%23.png?v=1)\n\n"
+		L"[root](/assets/next.md) [encoded](%252e%252e/file.md) [fragment](#here)\n", options);
+	ASSERT_EQ(2u, document.blocks.size());
+	const auto& images = document.blocks.front().images;
+	ASSERT_EQ(3u, images.size());
+	for (const auto& image : images) EXPECT_EQ(ResourceDisposition::ResolvedWorkspace, image.source.disposition);
+	EXPECT_EQ(L"docs/A%20B/A.png", images[0].source.resolvedPath);
+	EXPECT_EQ(L"docs/A%20B/a.png", images[1].source.resolvedPath);
+	EXPECT_EQ(L"docs/\u540d #.png", images[2].source.resolvedPath);
+	const auto& links = document.blocks.back().inlineSpans;
+	ASSERT_EQ(3u, links.size());
+	for (const auto& link : links) ASSERT_TRUE(link.resource);
+	EXPECT_EQ(ResourceDisposition::ResolvedWorkspace, links[0].resource->disposition);
+	EXPECT_EQ(L"assets/next.md", links[0].resource->resolvedPath);
+	EXPECT_EQ(L"docs/A%20B/%2e%2e/file.md", links[1].resource->resolvedPath);
+	EXPECT_EQ(ResourceDisposition::Fragment, links[2].resource->disposition);
+}
+
+TEST(MarkdownParser, MixedImageAndTextLinesAreNotDroppedOrCountedTwice)
+{
+	ParseOptions options;
+	options.remoteDocumentPath = L"test.md";
+	options.limits.maximumImages = 3;
+	const auto doc = ParseMarkdown(
+		L"![one](one.png) and text\n\n![two](two.png)\n![three](three.png) ![four](four.png)\n", options);
+	ASSERT_EQ(2u, doc.blocks.size());
+	EXPECT_NE(doc.blocks[0].text.npos, doc.blocks[0].text.find(L"and text"));
+	ASSERT_EQ(3u, doc.blocks[1].images.size());
+	EXPECT_EQ(ResourceDisposition::ResolvedWorkspace, doc.blocks[1].images[1].source.disposition);
+	EXPECT_EQ(ResourceDisposition::LimitExceeded, doc.blocks[1].images[2].source.disposition);
+}
+
+TEST(MarkdownParser, RemoteDocumentRejectsTraversalUnboundAndForeignTargets)
+{
+	ParseOptions options{ L"C:\\workspace\\readme.md", L"C:\\workspace" };
+	options.remoteDocumentPath = L"docs/readme.md";
+	for (const auto* target : { L"../../escape", L"%2e%2e/%2E%2E/escape", L"/../file",
+		L"//other/a", L"%2F%2Fother/a", L"C:/workspace/a", L"C%3a/afile", L"%5C%5Chost",
+		L"file:///local", L"vscode-remote://other/a", L"%00", L"%FF", L"bad%2", L"a%0ab" }) {
+		SCOPED_TRACE(::testing::Message() << target);
+		const auto doc = ParseMarkdown(std::wstring(L"![alt](") + target + L")", options);
+		ASSERT_EQ(1u, doc.blocks.size());
+		ASSERT_EQ(1u, doc.blocks.front().images.size());
+		const auto& source = doc.blocks.front().images.front().source;
+		EXPECT_NE(ResourceDisposition::ResolvedLocal, source.disposition);
+		EXPECT_NE(ResourceDisposition::ResolvedWorkspace, source.disposition);
+		EXPECT_TRUE(source.resolvedPath.empty());
+	}
+	options.remoteDocumentPath = L"";
+	const auto unbound = ParseMarkdown(L"![alt](local.png)", options);
+	ASSERT_EQ(1u, unbound.blocks.size());
+	ASSERT_EQ(1u, unbound.blocks.front().images.size());
+	EXPECT_EQ(ResourceDisposition::Invalid, unbound.blocks.front().images.front().source.disposition);
 }
 
 TEST(MarkdownParser, ProjectsExtendedGfmAndNativeOnlyFallbackNodesFromOneFixture)
@@ -570,7 +686,7 @@ TEST(MarkdownParser, ExposesUnsupportedNativeCapabilitiesAsTypedBoundaries)
 	EXPECT_EQ(CapabilityStatus::Supported, document.capabilities.scrollPreviewWithEditor);
 	EXPECT_EQ(CapabilityStatus::Supported, document.capabilities.scrollEditorWithPreview);
 	EXPECT_EQ(CapabilityStatus::Unsupported, document.capabilities.rawHtmlExecution);
-	EXPECT_EQ(CapabilityStatus::Unsupported, document.capabilities.mathTypesetting);
+	EXPECT_EQ(CapabilityStatus::Partial, document.capabilities.mathTypesetting);
 	EXPECT_EQ(CapabilityStatus::Supported, document.capabilities.mermaidFlowchartRendering);
 	EXPECT_EQ(CapabilityStatus::Unsupported, document.capabilities.mermaidNonFlowchartRendering);
 }

@@ -46,7 +46,7 @@ public:
 	bool FileLoadWithoutAutoMacro(
 		SLoadInfo*	pLoadInfo			//!< [in,out]
 	);
-	void ReloadCurrentFile(				//!< 同一ファイルの再オープン Jul. 26, 2003 ryoji BOMオプション追加
+	bool ReloadCurrentFile(				//!< 同一ファイルの再オープン Jul. 26, 2003 ryoji BOMオプション追加
 		ECodeType	nCharCode			//!< [in] 文字コード種別
 	);
 

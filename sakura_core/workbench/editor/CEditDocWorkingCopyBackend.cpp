@@ -11,12 +11,30 @@
 #include "CEditApp.h"
 #include "basis/CEol.h"
 #include "charset/charset.h"
+#include "cmd/COpeBlk.h"
 #include "doc/CEditDoc.h"
+#include "doc/logic/CDocLine.h"
+#include "io/CFileLoad.h"
+#include <sakura/uri/UriIdentity.h>
 #include <limits>
+#include <string_view>
 
 namespace workbench::editor {
 
 namespace {
+
+bool IsRemoteResource(const EditorDocumentIdentity& identity) noexcept
+{
+	return identity.resource && identity.resource->Scheme() == L"vscode-remote";
+}
+
+// A legacy reopen command is dispatched inside one empty operation block.
+// It remains owned by the commander, which releases it on return.
+bool HasPendingEdits(const CDocEditor& editor) noexcept
+{
+	const auto* block = editor.m_pcOpeBlk;
+	return block && (block->GetNum() != 0 || block->GetRefCount() != 1);
+}
 
 class SoundMuteGuard final {
 public:
@@ -38,13 +56,106 @@ private:
 
 } // namespace
 
+struct CEditDocWorkingCopyBackend::PreparedRevert {
+	explicit PreparedRevert(CEditDoc& doc)
+		: path(doc.m_cDocFile.GetFilePath())
+		, originalFile(doc.m_cDocFile.m_sFileInfo)
+		, revision(doc.m_cDocLineMgr.GetTextRevision())
+		, generation(doc.m_cLayoutMgr.GetLayoutGeneration())
+		, originalDirty(doc.m_cDocEditor.IsModified())
+		, originalEol(doc.m_cDocEditor.GetNewLineCode().GetType())
+		, reader(doc.m_cDocType.GetDocumentAttribute().m_encoding)
+	{
+		lines.SetMemoryResource(doc.m_cDocLineMgr.GetMemoryResource());
+	}
+
+	bool Matches(CEditDoc& doc) const noexcept
+	{
+		return !doc.m_cDocLineMgr.IsMutating() && !HasPendingEdits(doc.m_cDocEditor) &&
+			revision == doc.m_cDocLineMgr.GetTextRevision() &&
+			generation == doc.m_cLayoutMgr.GetLayoutGeneration() &&
+			lines.GetMemoryResource() == doc.m_cDocLineMgr.GetMemoryResource() &&
+			originalDirty == doc.m_cDocEditor.IsModified() &&
+			originalEol == doc.m_cDocEditor.GetNewLineCode().GetType() &&
+			originalFile.Matches(doc.m_cDocFile.m_sFileInfo) &&
+			path == std::wstring_view(doc.m_cDocFile.GetFilePath());
+	}
+
+	bool Load(CEditDoc& doc, ECodeType encoding)
+	{
+		bool bom = false;
+		FILETIME write{};
+		if (encoding == CODE_AUTODETECT ||
+			reader.FileOpen(path.c_str(), sizeof(void*) == 8, encoding,
+				GetDllShareData().m_Common.m_sFile.GetAutoMIMEdecode(), &bom,
+				CFileLoad::OpenMode::StableSnapshot) != encoding ||
+			!reader.GetFileTime(nullptr, nullptr, &write)) return false;
+		file.SetCodeSet(encoding, bom);
+		file.SetFileTime(write);
+		CDocEditAgent append(&lines);
+		CNativeW line;
+		CEol end;
+		for (;;) {
+			const auto status = reader.ReadLine(&line, &end);
+			if (status == RESULT_FAILURE) break; // StableSnapshot throws on decoding errors.
+			if (status != RESULT_COMPLETE) return false;
+			append.AddLineStrXMove(&line);
+		}
+		const auto& defaults = doc.m_cDocType.GetDocumentAttribute().m_encoding;
+		eol = encoding == defaults.m_eDefaultCodetype ? defaults.m_eDefaultEoltype : EEolType::cr_and_lf;
+		if (const auto* first = lines.GetDocLineTop(); first && first->GetEol().IsValid()) {
+			eol = first->GetEol().GetType();
+		}
+		return doc.m_cDocLineMgr.PrepareRevertLines(lines) &&
+			doc.m_cLayoutMgr.PrepareRevertLayout(layout, lines) && Matches(doc);
+	}
+
+	void Exchange(CEditDoc& doc) noexcept
+	{
+		doc.m_cDocLineMgr.SwapRevertLines(lines);
+		doc.m_cLayoutMgr.SwapRevertLayout(layout);
+		doc.m_cDocEditor.m_cOpeBuf.SwapRevertHistory(history);
+		std::swap(doc.m_cDocFile.m_sFileInfo, file);
+		doc.m_cDocEditor.SetNewLineCode(applied ? originalEol : eol);
+		doc.m_cDocEditor.SetModified(applied && originalDirty, false);
+		applied = !applied;
+	}
+
+	[[nodiscard]] bool IsApplied() const noexcept { return applied; }
+
+private:
+	const std::wstring path;
+	const SFileInfo originalFile;
+	const std::uint64_t revision;
+	const std::uint64_t generation;
+	const bool originalDirty;
+	const EEolType originalEol;
+	// Retain the read lease through the Core decision. Destroy each layout
+	// before releasing the logical lines referenced by its nodes.
+	CFileLoad reader;
+	CDocLineMgr lines;
+	CLayoutMgr layout;
+	COpeBuf history;
+	SFileInfo file;
+	EEolType eol = EEolType::none;
+	bool applied = false;
+};
+
 CEditDocWorkingCopyBackend::CEditDocWorkingCopyBackend(CEditDoc& document) noexcept
 	: m_document(document)
 {
 }
 
+CEditDocWorkingCopyBackend::~CEditDocWorkingCopyBackend()
+{
+	if (m_revert) RollbackPreparedRevert({ m_revertSequence });
+}
+
 EditorWorkingCopyBackendResult CEditDocWorkingCopyBackend::Save(const EditorWorkingCopyBackendRequest& request)
 {
+	if (m_document.IsRemoteDocument() || IsRemoteResource(request.identity)) {
+		return { .status = EEditorWorkingCopyBackendStatus::Unsupported };
+	}
 	if (!request.identity.IsValid()) {
 		return { .status = EEditorWorkingCopyBackendStatus::Failed };
 	}
@@ -69,6 +180,10 @@ EditorWorkingCopyBackendResult CEditDocWorkingCopyBackend::Save(const EditorWork
 
 EditorWorkingCopyBackendResult CEditDocWorkingCopyBackend::SaveAs(const EditorWorkingCopySaveAsBackendRequest& request)
 {
+	if (m_document.IsRemoteDocument() || IsRemoteResource(request.source.identity)
+		|| (request.targetIdentity && IsRemoteResource(*request.targetIdentity))) {
+		return { .status = EEditorWorkingCopyBackendStatus::Unsupported };
+	}
 	if (!request.source.identity.IsValid()) {
 		return { .status = EEditorWorkingCopyBackendStatus::Failed };
 	}
@@ -118,28 +233,54 @@ EditorWorkingCopyBackendResult CEditDocWorkingCopyBackend::SaveAs(const EditorWo
 
 EditorWorkingCopyBackendRevertPrepareResult CEditDocWorkingCopyBackend::PrepareRevert(const EditorWorkingCopyBackendRequest& request)
 {
-	(void)request;
-	// Do not delegate to CReadManager/FileOpen here: both legacy paths mutate the live document and/or run callbacks.
-	// The production bridge remains safely unavailable until CEditWnd owns the complete staged swap, exact rollback,
-	// and accepted-state layout/view/caret/caption projection as one transaction.
-	return { .result = { .status = EEditorWorkingCopyBackendStatus::Unsupported } };
+	if (m_document.IsRemoteDocument() || IsRemoteResource(request.identity)
+		|| !request.identity.resource || request.identity.opaqueId) {
+		return { .result = { .status = EEditorWorkingCopyBackendStatus::Unsupported } };
+	}
+	constexpr auto maximum = (std::numeric_limits<std::uint64_t>::max)();
+	if (m_revert || m_revertSequence == maximum || request.version == maximum ||
+		HasPendingEdits(m_document.m_cDocEditor) || m_document.m_cDocLineMgr.IsMutating() ||
+		m_document.m_cLayoutMgr.GetLayoutGeneration() == maximum) return {};
+	try {
+		const auto current = CurrentFileIdentity();
+		if (!current || !request.identity.IsValid() ||
+			!platform::uri::UriIdentityService::IsEqual(*request.identity.resource, *current->resource)) return {};
+		const auto overrideEncoding = ToLegacyEncoding(request.revertEncodingId);
+		if (!overrideEncoding) return {};
+		const auto encoding = request.revertEncodingId ? *overrideEncoding : m_document.m_cDocFile.GetLoadedCodeSet();
+		auto stage = std::make_unique<PreparedRevert>(m_document);
+		if (!stage->Load(m_document, encoding)) return {};
+		m_revert = std::move(stage);
+		return {
+			.result = { .status = EEditorWorkingCopyBackendStatus::Succeeded, .successfulVersion = request.version + 1 },
+			.transaction = { ++m_revertSequence },
+		};
+	}
+	catch (...) {
+		return {};
+	}
 }
 
 EEditorWorkingCopyBackendRevertApplyStatus CEditDocWorkingCopyBackend::ApplyPreparedRevert(
 	EditorWorkingCopyRevertTransaction transaction) noexcept
 {
-	(void)transaction;
-	return EEditorWorkingCopyBackendRevertApplyStatus::NotPrepared;
+	using Status = EEditorWorkingCopyBackendRevertApplyStatus;
+	if (!m_revert || transaction.value != m_revertSequence || m_revert->IsApplied()) return Status::NotPrepared;
+	if (!m_revert->Matches(m_document)) return Status::TargetChanged;
+	m_revert->Exchange(m_document);
+	return Status::Applied;
 }
 
 void CEditDocWorkingCopyBackend::FinalizePreparedRevert(EditorWorkingCopyRevertTransaction transaction) noexcept
 {
-	(void)transaction;
+	if (m_revert && transaction.value == m_revertSequence && m_revert->IsApplied()) m_revert.reset();
 }
 
 void CEditDocWorkingCopyBackend::RollbackPreparedRevert(EditorWorkingCopyRevertTransaction transaction) noexcept
 {
-	(void)transaction;
+	if (!m_revert || transaction.value != m_revertSequence) return;
+	if (m_revert->IsApplied()) m_revert->Exchange(m_document);
+	m_revert.reset();
 }
 
 EditorWorkingCopyBackendResult CEditDocWorkingCopyBackend::PrepareClose(const EditorWorkingCopyBackendRequest& request)

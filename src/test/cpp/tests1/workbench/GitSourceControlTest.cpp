@@ -4127,6 +4127,33 @@ TEST(GitDiffModel, AGitUriWithNoQueryNamesNothing)
 	EXPECT_FALSE(ResolveGitDiffEndpointUri(L"not a uri", LR"(C:\repo)").has_value());
 }
 
+TEST(GitDiffModel, GitOpenRejectsAmbiguousVersionsAndPathsThatEscapeOrDisagree)
+{
+	const std::wstring root = LR"(C:\repo)";
+	const auto resolve = [&](std::wstring ref, std::wstring path = L"a.txt") {
+		const auto uri = BuildGitDiffEndpointUri({ EGitDiffSource::Repository, std::move(ref), std::move(path) }, root);
+		return ResolveGitDiffEndpointUri(uri, root);
+	};
+	EXPECT_FALSE(resolve(L"HEAD", L"../outside.txt"));
+	EXPECT_FALSE(resolve(L"HEAD", L"src/../../outside.txt"));
+	EXPECT_FALSE(resolve(L"-p"));
+	EXPECT_FALSE(resolve(L"HEAD:other"));
+	EXPECT_FALSE(resolve(L"HEAD..branch"));
+	EXPECT_FALSE(ParseGitUriQuery(LR"({"path":"C:\\repo\\a","ref":"HEAD","ref":""})"));
+	EXPECT_FALSE(ParseGitUriQuery(LR"({"path":"C:\\repo\\a","path":"C:\\repo\\b"})"));
+	auto mismatched = BuildGitDiffEndpointUri({ EGitDiffSource::Repository, L"HEAD", L"a.txt" }, root);
+	const auto separator = mismatched.find(L'?');
+	ASSERT_NE(std::wstring::npos, separator);
+	mismatched.replace(0, separator, L"git:///C:/other/a.txt");
+	EXPECT_FALSE(ResolveGitDiffEndpointUri(mismatched, root));
+	EXPECT_TRUE(resolve(L"HEAD~2"));
+	EXPECT_TRUE(resolve(L"refs/heads/topic"));
+	EXPECT_TRUE(resolve(L":3"));
+	const auto theirs = resolve(L"~3");
+	ASSERT_TRUE(theirs);
+	EXPECT_EQ(L":3", theirs->ref);
+}
+
 TEST(GitHistoryModel, AsksGitForOneRecordPerCommitWithSeparatorsThatCannotAppearInAField)
 {
 	const auto arguments = MakeGitHistoryArguments(50);

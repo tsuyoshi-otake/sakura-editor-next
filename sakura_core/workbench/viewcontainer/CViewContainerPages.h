@@ -26,6 +26,7 @@
 #include <vector>
 
 class CDlgFuncList;
+namespace debug::window { class DebugWorkbenchTool; }
 
 namespace workbench::viewcontainer {
 
@@ -33,6 +34,7 @@ namespace pageIds {
 inline constexpr std::string_view Explorer = layout::ids::viewContainer::Explorer;
 inline constexpr std::string_view SourceControl = layout::ids::viewContainer::SourceControl;
 inline constexpr std::string_view Search = layout::ids::viewContainer::Search;
+inline constexpr std::string_view RunAndDebug = layout::ids::viewContainer::RunAndDebug;
 inline constexpr std::string_view Extensions = layout::ids::viewContainer::Extensions;
 } // namespace pageIds
 
@@ -95,7 +97,9 @@ public:
 		std::uint32_t width = 1;
 		std::uint32_t height = 1;
 	};
-	explicit CViewContainerPages(CDlgFuncList& dialog);
+	//! The window owns the optional debug tool and service through Close().
+	//! The page controls only the tool's native child and its visibility.
+	explicit CViewContainerPages(CDlgFuncList& dialog, ::debug::window::DebugWorkbenchTool* runAndDebug = nullptr);
 	~CViewContainerPages();
 	CViewContainerPages(const CViewContainerPages&) = delete;
 	CViewContainerPages& operator=(const CViewContainerPages&) = delete;
@@ -199,6 +203,7 @@ public:
 	[[nodiscard]] scm::CScmWorkbenchTool* SourceControl() const noexcept;
 	[[nodiscard]] search::CSearchWorkbenchTool* Search() const noexcept;
 	[[nodiscard]] extensions::CExtensionsWorkbenchTool* Extensions() const noexcept;
+	[[nodiscard]] ::debug::window::DebugWorkbenchTool* RunAndDebug() const noexcept;
 	[[nodiscard]] bool IsWebviewOnly(std::string_view) const noexcept { return false; }
 	[[nodiscard]] std::wstring PageTitle(std::string_view containerId) const;
 
@@ -209,6 +214,7 @@ private:
 		SourceControl,
 		Search,
 		Extensions,
+		RunAndDebug,
 	};
 
 	struct Page {
@@ -227,6 +233,7 @@ private:
 	void ApplySearchTexts();
 
 	CDlgFuncList& m_dialog;
+	::debug::window::DebugWorkbenchTool* const m_runAndDebug;
 	ViewContainerPageRegistry m_registry;
 	ViewContainerPagePool m_pool;
 	ContributedViewContainerPageHost m_contributedPages;

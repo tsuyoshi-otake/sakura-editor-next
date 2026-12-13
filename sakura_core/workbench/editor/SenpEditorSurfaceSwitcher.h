@@ -22,6 +22,9 @@ public:
 	SenpEditorSurfaceSwitcher(const SenpEditorSurfaceSwitcher&) = delete;
 	SenpEditorSurfaceSwitcher& operator=(const SenpEditorSurfaceSwitcher&) = delete;
 	[[nodiscard]] bool Bind(std::string inputId, HWND surface, HWND initialFocus = nullptr);
+	//! Replace a resolved snapshot on the same Core input. A rejected replacement
+	//! leaves the old window bound, and the caller retains both windows until return.
+	[[nodiscard]] bool Replace(std::string_view inputId, HWND surface, HWND initialFocus) noexcept;
 	//! False during a synchronous projection callback: the caller retains its HWND
 	//! and retries from the next UI message rather than destroying it in that callback.
 	[[nodiscard]] bool Unbind(std::string_view inputId) noexcept;

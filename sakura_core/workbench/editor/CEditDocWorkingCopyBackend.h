@@ -9,6 +9,7 @@
 #include "workbench/editor/IEditorWorkingCopyBackend.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 
 class CEditDoc;
@@ -22,13 +23,14 @@ namespace workbench::editor {
 	@brief Imperative bridge from a single legacy CEditDoc to the working-copy coordinator.
 
 	The coordinator validates the input identity and core revision before calling this
-	bridge. Revert is deliberately unsupported until the legacy document/window pair
-	can apply, roll back, and project native state as one complete transaction. Close
+	bridge. Revert retains both native states until Core accepts the new revision.
+	The window projects the result only after the coordinator succeeds. Close
 	is split so the core commits the input removal before legacy document/view cleanup runs.
 */
 class CEditDocWorkingCopyBackend final : public IEditorWorkingCopyBackend {
 public:
 	explicit CEditDocWorkingCopyBackend(CEditDoc& document) noexcept;
+	~CEditDocWorkingCopyBackend() override;
 
 	[[nodiscard]] EditorWorkingCopyBackendResult Save(const EditorWorkingCopyBackendRequest& request) override;
 	[[nodiscard]] EditorWorkingCopyBackendResult SaveAs(const EditorWorkingCopySaveAsBackendRequest& request) override;
@@ -50,6 +52,9 @@ private:
 	[[nodiscard]] static bool Utf8ToWideStrict(const std::string& value, std::wstring& converted) noexcept;
 
 	CEditDoc& m_document;
+	struct PreparedRevert;
+	std::unique_ptr<PreparedRevert> m_revert;
+	std::uint64_t m_revertSequence = 0;
 };
 
 } // namespace workbench::editor

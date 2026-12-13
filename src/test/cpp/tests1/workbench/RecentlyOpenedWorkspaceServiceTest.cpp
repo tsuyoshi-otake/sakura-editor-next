@@ -69,6 +69,15 @@ RecentlyOpenedWorkspaceEntry Workspace(std::wstring path, std::optional<std::wst
 	return { ERecentlyOpenedWorkspaceKind::Workspace, FolderUri(std::move(path)), std::move(label) };
 }
 
+RecentlyOpenedWorkspaceEntry RemoteFolder(std::wstring user, std::wstring path = L"/home/dev/App")
+{
+	const remote::RemoteConnectionOptions options{ remote::RemoteKind::Ssh, L"DevBox", std::move(path) };
+	const auto uri = remote::RemoteFileUri(options).value();
+	return { ERecentlyOpenedWorkspaceKind::Folder, uri, std::nullopt,
+		remote::RemoteProjectIdentity{ options, uri.ToString(), std::move(user), 1000,
+			std::wstring(64, L'a'), 7, 11 } };
+}
+
 class ScriptedRecentStore final : public IRecentlyOpenedWorkspaceStore {
 public:
 	RecentlyOpenedWorkspaceStoreLoadResult Load() override
@@ -137,6 +146,70 @@ TEST(RecentlyOpenedWorkspaceService, PersistsSuccessOnlyMruDedupeAndSharedCapaci
 	EXPECT_EQ(L"file:///C:/REPO64", snapshot.front().uri.ToString());
 	EXPECT_NE(std::string::npos, script->savedPayloads.back().find("\"version\":1"));
 	EXPECT_NE(std::string::npos, script->savedPayloads.back().find("file:///C:/REPO64"));
+}
+
+TEST(RecentlyOpenedWorkspaceService, RemoteMruPreservesBindingsCaseAndLabelsOnReopen)
+{
+	auto store = std::make_unique<ScriptedRecentStore>();
+	auto* script = store.get();
+	script->load = { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded,
+		R"({"version":1,"entries":[{"kind":"folder","uri":"file:///C:/Local","label":"Local item"}]})", {} };
+	CRecentlyOpenedWorkspaceService service(std::move(store));
+	ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, service.Load().outcome);
+	auto alice = RemoteFolder(L"alice");
+	alice.label = L"My app";
+	const auto bob = RemoteFolder(L"bob");
+	const auto lower = RemoteFolder(L"alice", L"/home/dev/app");
+	for (const auto& entry : { alice, bob, lower, RemoteFolder(L"alice") }) {
+		ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, service.RecordSuccessfulOpen(entry).outcome);
+	}
+	ASSERT_FALSE(script->savedPayloads.empty());
+	const auto& payload = script->savedPayloads.back();
+	EXPECT_NE(std::string::npos, payload.find("\"version\":2"));
+	script->load = { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded, payload, {} };
+	ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, service.Load().outcome);
+	const auto snapshot = service.Snapshot();
+	ASSERT_EQ(4U, snapshot.size());
+	EXPECT_EQ(alice.remoteIdentity, snapshot[0].remoteIdentity);
+	EXPECT_EQ(lower.remoteIdentity, snapshot[1].remoteIdentity);
+	EXPECT_EQ(bob.remoteIdentity, snapshot[2].remoteIdentity);
+	EXPECT_EQ(L"Local item", snapshot[3].label);
+	const auto menu = CRecentlyOpenedWorkspaceMenuProjection::Build(snapshot, false, L"{0} (Workspace)");
+	ASSERT_EQ(4U, menu.size());
+	EXPECT_EQ(L"My app \u2014 SSH: DevBox (alice)", menu[0].label);
+	EXPECT_EQ(L"/home/dev/app \u2014 SSH: DevBox (alice)", menu[1].label);
+	EXPECT_EQ(L"/home/dev/App \u2014 SSH: DevBox (bob)", menu[2].label);
+	const auto bobIndex = CRecentlyOpenedWorkspaceMenuProjection::Resolve(menu[2].commandId, snapshot);
+	ASSERT_TRUE(bobIndex);
+	EXPECT_EQ(bob.remoteIdentity, snapshot[*bobIndex].remoteIdentity);
+}
+
+TEST(RecentlyOpenedWorkspaceService, NoRemoteDeletionOrSilentFallbackWithMissingOrChangedBinding)
+{
+	auto store = std::make_unique<ScriptedRecentStore>();
+	auto* script = store.get();
+	CRecentlyOpenedWorkspaceService service(std::move(store));
+	ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, service.Load().outcome);
+	const auto original = RemoteFolder(L"alice");
+	ASSERT_EQ(ERecentlyOpenedWorkspaceOutcome::Succeeded, service.RecordSuccessfulOpen(original).outcome);
+	auto changed = original;
+	++changed.remoteIdentity->inode;
+	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.RecordSuccessfulOpen(changed).outcome);
+	changed.remoteIdentity.reset();
+	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.RecordSuccessfulOpen(changed).outcome);
+	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.RemoveConfirmedNotFound(original.uri).outcome);
+	ASSERT_EQ(1U, script->savedPayloads.size());
+	auto broken = script->savedPayloads.front();
+	const auto proof = broken.find("\"inode\":11");
+	ASSERT_NE(std::string::npos, proof);
+	broken.replace(proof, std::string_view("\"inode\":11").size(), "\"inode\":0");
+	script->load = { ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded, broken, {} };
+	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed, service.Load().outcome);
+	EXPECT_EQ(ERecentlyOpenedWorkspaceOutcome::Failed,
+		service.RecordSuccessfulOpen(RecentFolderEntry(L"C:\\other")).outcome);
+	EXPECT_EQ(1U, script->savedPayloads.size());
+	ASSERT_EQ(1U, service.Snapshot().size());
+	EXPECT_EQ(original.remoteIdentity, service.Snapshot().front().remoteIdentity);
 }
 
 TEST(RecentlyOpenedWorkspaceService, StoreAndTransientFailuresNeverPromoteOrRemoveAcceptedHistory)

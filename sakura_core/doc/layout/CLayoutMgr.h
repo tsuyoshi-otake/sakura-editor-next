@@ -108,6 +108,12 @@ public:
 	void Init();
 	void _Empty();
 
+	// Prepare into a fresh, listener-free manager. The caller owns both sets of
+	// lines and must swap their contents together with the generated layouts.
+	// Repeating the swap before either side is destroyed rolls back exactly.
+	[[nodiscard]] bool PrepareRevertLayout(CLayoutMgr& staged, CDocLineMgr& stagedLines) const;
+	void SwapRevertLayout(CLayoutMgr& staged) noexcept;
+
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                        コンフィグ                           //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -370,7 +376,7 @@ private:
 	CLayoutInt getIndentOffset_Normal( CLayout* pLayoutPrev );
 	CLayoutInt getIndentOffset_Tx2x( CLayout* pLayoutPrev );
 	CLayoutInt getIndentOffset_LeftSpace( CLayout* pLayoutPrev );
-	void _Prepare( const CLayoutMgr& other );
+	void _Prepare( const CLayoutMgr& other, CDocLineMgr* lines );
 	void _AppendAsMove( CLayoutMgr& other );
 
 protected:
@@ -379,7 +385,7 @@ protected:
 	*/
 	//@@@ 2002.09.23 YAZAKI
 	// 2009.08.28 nasukoji	nPosX引数追加
-	CLayout* CreateLayout( CDocLine* pCDocLine, CLogicPoint ptLogicPos, CLogicInt nLength, EColorIndexType nTypePrev, CLayoutInt nIndent, CLayoutInt nPosX, CLayoutColorInfo* );
+	CLayout* CreateLayout( CDocLine* pCDocLine, CLogicPoint ptLogicPos, CLogicInt nLength, EColorIndexType nTypePrev, CLayoutInt nIndent, CLayoutInt nPosX, CLayoutExInfo& );
 	CLayout* InsertLineNext( CLayout*, CLayout* );
 	void AddLineBottom( CLayout* );
 
@@ -396,7 +402,7 @@ protected:
 	// 2007.10.08 kobake 変数名変更: getIndentOffset→m_getIndentOffset
 
 	//参照
-	CEditDoc*		m_pcEditDoc;
+	CEditDoc*		m_pcEditDoc = nullptr;
 
 	//実データ
 	CLayout*				m_pLayoutTop;

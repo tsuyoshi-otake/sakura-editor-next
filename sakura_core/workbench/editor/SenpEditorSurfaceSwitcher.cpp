@@ -143,6 +143,25 @@ bool SenpEditorSurfaceSwitcher::Bind(std::string inputId, HWND surface, HWND ini
 	catch (...) { ::RemovePropW(surface, kSurfaceOwner); throw; }
 	return true;
 }
+bool SenpEditorSurfaceSwitcher::Replace(std::string_view inputId, HWND surface, HWND initialFocus) noexcept
+{
+	auto& state = *m_impl;
+	const auto found = state.surfaces.find(inputId);
+	if (state.closed || state.projecting || found == state.surfaces.end()
+		|| !state.Exists({ surface, initialFocus }) || ::GetPropW(surface, kSurfaceOwner)
+		|| (surface != initialFocus && !::IsChild(surface, initialFocus))) return false;
+	if (!::SetPropW(surface, kSurfaceOwner, &state)) return false;
+	state.projecting = true;
+	auto old = found->second;
+	found->second = { surface, initialFocus };
+	if (state.presented == inputId) state.presented.clear();
+	if (state.Valid(old)) {
+		::ShowWindow(old.window, SW_HIDE);
+		state.Release(old);
+	}
+	state.FinishProjection();
+	return true;
+}
 bool SenpEditorSurfaceSwitcher::Unbind(std::string_view inputId) noexcept
 {
 	auto& state = *m_impl;

@@ -8,6 +8,8 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -733,6 +735,231 @@ TEST(GitSyncCommands, RunGitPullNamesTheUpstreamAndCarriesPullTags)
 	EXPECT_EQ(Arguments({ L"pull", L"--tags", L"origin", L"main" }), git.invocations[1]);
 	EXPECT_TRUE(git.prompts.empty());
 }
+
+TEST(GitSyncCommands, AutoStashAppliesToPullAndSyncOnlyDuringIntegration)
+{
+	for (const bool sync : { false, true }) {
+		for (const bool rebase : { false, true }) {
+			FakeGit git;
+			git.responses = { Ok(), Ok("git version 2.27.0.windows.1\n"), Ok(), Ok() };
+			auto context = git.Context();
+			context.configuration.autoStash = true;
+			const auto result = sync ? RunGitSync(context, TrackedState(), rebase)
+				: RunGitPull(context, TrackedState(), rebase);
+			ASSERT_TRUE(result.Succeeded());
+			ASSERT_EQ(sync ? 5U : 4U, git.invocations.size());
+			EXPECT_EQ(Arguments({ L"--version" }), git.invocations[1]);
+			Arguments expected{ L"pull", L"--tags", L"--autostash" };
+			if (rebase) expected.emplace_back(L"-r");
+			expected.insert(expected.end(), { L"origin", L"main" });
+			EXPECT_EQ(expected, git.invocations[2]);
+			EXPECT_EQ(Arguments({ L"ls-files", L"--unmerged", L"-z" }), git.invocations[3]);
+			if (sync) EXPECT_EQ(Arguments({ L"push", L"origin", L"main:main" }), git.invocations[4]);
+		}
+	}
+}
+
+TEST(GitSyncCommands, AutoStashNeverPopsAnUnownedStashOnOldOrUnrecognizedGit)
+{
+	for (const auto* version : { "git version 2.26.3\n", "unknown\n" }) {
+		FakeGit git;
+		git.responses = { Ok(), Ok(version), Ok("M  staged.txt\n") };
+		auto context = git.Context();
+		context.configuration.autoStash = true;
+		const auto result = RunGitPull(context, TrackedState(), false);
+		EXPECT_EQ(EGitSyncFailureReason::DirtyWorkTree, result.failure.reason);
+		EXPECT_EQ(EGitSyncRecovery::CleanWorkingTree, result.failure.recovery);
+		ASSERT_EQ(3U, git.invocations.size());
+		EXPECT_EQ(Arguments({ L"status", L"--porcelain", L"--untracked-files=no" }), git.invocations.back());
+		ASSERT_EQ(1U, git.messages.size());
+		EXPECT_NE(std::wstring::npos, git.messages.front().find(L"2.27"));
+	}
+	FakeGit git;
+	git.responses = { Ok(), Ok("git version 2.9.1\n"), Ok() };
+	auto context = git.Context();
+	context.configuration.autoStash = true;
+	ASSERT_TRUE(RunGitPull(context, TrackedState(), false).Succeeded());
+	ASSERT_EQ(4U, git.invocations.size());
+	EXPECT_EQ(Arguments({ L"pull", L"--tags", L"origin", L"main" }), git.invocations.back());
+}
+
+TEST(GitSyncCommands, AutoStashUnresolvedOrUnreadableIndexPreventsSyncPush)
+{
+	for (const bool conflict : { false, true }) {
+		FakeGit git;
+		git.responses = { Ok(), Ok("git version 2.44.0\n"), Ok(),
+			conflict ? Ok("100644 deadbeef 1\tconflict.txt") : Failure("could not read index") };
+		auto context = git.Context();
+		context.configuration.autoStash = true;
+		const auto result = RunGitSync(context, TrackedState(), true);
+		EXPECT_EQ(EGitSyncCommandStatus::Failed, result.status);
+		ASSERT_EQ(4U, git.invocations.size());
+		EXPECT_EQ(Arguments({ L"ls-files", L"--unmerged", L"-z" }), git.invocations.back());
+		ASSERT_EQ(1U, git.messages.size());
+		if (conflict) {
+			EXPECT_EQ(EGitSyncFailureReason::Conflict, result.failure.reason);
+			EXPECT_EQ(EGitSyncRecovery::ResolveConflicts, result.failure.recovery);
+			EXPECT_NE(std::wstring::npos, git.messages.front().find(L"git stash list"));
+		}
+	}
+}
+
+namespace {
+
+class GitAutoStashIntegration : public ::testing::Test {
+protected:
+	void SetUp() override
+	{
+		if (ResolveGitExecutable().empty()) GTEST_SKIP() << "git.exe is not installed";
+		for (const auto* variable : { L"GIT_DIR", L"GIT_WORK_TREE", L"GIT_INDEX_FILE", L"GIT_COMMON_DIR",
+				L"GIT_OBJECT_DIRECTORY" }) {
+			if (::GetEnvironmentVariableW(variable, nullptr, 0)) GTEST_SKIP() << "Inherited Git repository override";
+		}
+		const auto directory = std::filesystem::temp_directory_path() /
+			(L"sakura-autostash-" + std::to_wstring(::GetCurrentProcessId()) + L"-" + std::to_wstring(::GetTickCount64()));
+		ASSERT_TRUE(std::filesystem::create_directory(directory));
+		m_root = directory;
+		m_seed = m_root / L"seed";
+		m_checkout = m_root / L"checkout";
+		m_remote = m_root / L"origin.git";
+		ASSERT_TRUE(Git(m_root, { L"init", L"--bare", m_remote.wstring() }).Succeeded());
+		ASSERT_TRUE(Git(m_root, { L"init", m_seed.wstring() }).Succeeded());
+		ASSERT_NO_FATAL_FAILURE(Write(m_seed, "start\n1\n2\n3\n4\n5\n6\n7\n8\nend\n"));
+		ASSERT_TRUE(Git(m_seed, { L"add", L"-f", L"document.txt" }).Succeeded());
+		ASSERT_NO_FATAL_FAILURE(Publish());
+		ASSERT_TRUE(Git(m_root, { L"clone", L"--no-hardlinks", L"-b", L"main",
+			m_remote.wstring(), m_checkout.wstring() }).Succeeded());
+		ASSERT_NO_FATAL_FAILURE(Write(m_checkout, "prior stash\n"));
+		ASSERT_TRUE(Git(m_checkout, { L"stash", L"push", L"-m", L"prior" }).Succeeded());
+		m_prior = Output(m_checkout, { L"rev-parse", L"refs/stash" });
+		ASSERT_FALSE(m_prior.empty());
+		ASSERT_NO_FATAL_FAILURE(Write(m_seed, "upstream\n1\n2\n3\n4\n5\n6\n7\n8\nend\n"));
+		ASSERT_NO_FATAL_FAILURE(Publish());
+	}
+
+	void TearDown() override
+	{
+		if (m_root.empty()) return;
+		std::error_code error;
+		std::filesystem::remove_all(m_root, error);
+		EXPECT_FALSE(error) << error.message();
+	}
+
+	GitExecutionResult Git(const std::filesystem::path& directory, const Arguments& args) const
+	{
+		GitExecutionRequest request;
+		request.workingDirectory = directory.wstring();
+		request.arguments = {
+			L"-c", L"user.name=SakuraTest", L"-c", L"user.email=test.invalid",
+			L"-c", L"core.hooksPath=" + (m_root / L"no-hooks").wstring(),
+			L"-c", L"core.autocrlf=false", L"-c", L"commit.gpgSign=false",
+			L"-c", L"pull.rebase=false", L"-c", L"pull.ff=true",
+			L"-c", L"merge.autoStash=false", L"-c", L"rebase.autoStash=false",
+			L"-c", L"protocol.allow=never", L"-c", L"protocol.file.allow=always",
+		};
+		request.arguments.insert(request.arguments.end(), args.begin(), args.end());
+		return RunGit(request, nullptr);
+	}
+
+	std::string Output(const std::filesystem::path& directory, const Arguments& args) const
+	{
+		const auto result = Git(directory, args);
+		EXPECT_TRUE(result.Succeeded()) << result.standardError;
+		return { result.standardOutput.begin(), result.standardOutput.end() };
+	}
+
+	void Write(const std::filesystem::path& directory, const std::string& contents) const
+	{
+		std::ofstream stream(directory / L"document.txt", std::ios::binary);
+		stream << contents;
+		stream.close();
+		ASSERT_TRUE(stream.good());
+	}
+
+	void Publish() const
+	{
+		ASSERT_TRUE(Git(m_seed, { L"commit", L"-am", L"upstream" }).Succeeded());
+		ASSERT_TRUE(Git(m_seed, { L"push", m_remote.wstring(), L"HEAD:refs/heads/main" }).Succeeded());
+	}
+
+	GitSyncCommandContext Context()
+	{
+		GitSyncCommandContext context;
+		context.configuration.confirmSync = false;
+		context.configuration.ignoreRebaseWarning = true;
+		context.run = [this](const Arguments& args) {
+			if (args.front() == L"push") ++m_pushes;
+			return Git(m_checkout, args);
+		};
+		return context;
+	}
+
+	std::filesystem::path m_root;
+	std::filesystem::path m_seed;
+	std::filesystem::path m_remote;
+	std::filesystem::path m_checkout;
+	std::string m_prior;
+	int m_pushes = 0;
+};
+
+TEST_F(GitAutoStashIntegration, PullUsesOnlyOptedInAutoStashAndPreservesPriorStashOnFailure)
+{
+	auto context = Context();
+	ASSERT_NO_FATAL_FAILURE(Write(m_checkout, "start\n1\n2\n3\n4\n5\n6\n7\n8\nlocal\n"));
+	const auto before = Output(m_checkout, { L"diff" });
+	ASSERT_FALSE(before.empty());
+	EXPECT_EQ(EGitSyncCommandStatus::Failed, RunGitPull(context, TrackedState(), false).status);
+	context.configuration.autoStash = false;
+	EXPECT_EQ(EGitSyncCommandStatus::Failed, RunGitPull(context, TrackedState(), true).status);
+	EXPECT_EQ(before, Output(m_checkout, { L"diff" }));
+	EXPECT_EQ(m_prior, Output(m_checkout, { L"rev-parse", L"refs/stash" }));
+
+	context.configuration.autoStash = true;
+	auto missing = TrackedState();
+	missing.upstreamName = L"missing";
+	EXPECT_EQ(EGitSyncCommandStatus::Failed, RunGitPull(context, missing, false).status);
+	EXPECT_EQ(before, Output(m_checkout, { L"diff" }));
+	const auto result = RunGitPull(context, TrackedState(), false);
+	ASSERT_TRUE(result.Succeeded()) << result.message;
+	EXPECT_TRUE(Output(m_checkout, { L"show", L"HEAD:document.txt" }).starts_with("upstream\n"));
+	EXPECT_NE(std::string::npos, Output(m_checkout, { L"diff" }).find("+local"));
+	EXPECT_EQ(m_prior, Output(m_checkout, { L"rev-parse", L"refs/stash" }));
+}
+
+TEST_F(GitAutoStashIntegration, RebaseSyncRestoresTrackedEditsBeforePushing)
+{
+	auto context = Context();
+	context.configuration.autoStash = true;
+	std::ofstream(m_checkout / L"extra.txt") << "local commit";
+	ASSERT_TRUE(Git(m_checkout, { L"add", L"-f", L"extra.txt" }).Succeeded());
+	ASSERT_TRUE(Git(m_checkout, { L"commit", L"-m", L"local" }).Succeeded());
+	ASSERT_NO_FATAL_FAILURE(Write(m_checkout, "start\n1\n2\n3\n4\n5\n6\n7\n8\nlocal\n"));
+	const auto result = RunGitSync(context, TrackedState(), true);
+	ASSERT_TRUE(result.Succeeded()) << result.message;
+	EXPECT_EQ(1, m_pushes);
+	EXPECT_EQ("local commit", Output(m_remote, { L"show", L"main:extra.txt" }));
+	EXPECT_TRUE(Output(m_checkout, { L"show", L"HEAD:document.txt" }).starts_with("upstream\n"));
+	EXPECT_NE(std::string::npos, Output(m_checkout, { L"diff" }).find("+local"));
+	EXPECT_EQ(m_prior, Output(m_checkout, { L"rev-parse", L"refs/stash" }));
+}
+
+TEST_F(GitAutoStashIntegration, RestoreConflictKeepsLocalAndEarlierStashesAndStopsSync)
+{
+	auto context = Context();
+	context.configuration.autoStash = true;
+	const std::string local = "local\n1\n2\n3\n4\n5\n6\n7\n8\nend\n";
+	ASSERT_NO_FATAL_FAILURE(Write(m_checkout, local));
+	const auto result = RunGitSync(context, TrackedState(), false);
+	ASSERT_EQ(EGitSyncCommandStatus::Failed, result.status);
+	EXPECT_EQ(EGitSyncFailureReason::Conflict, result.failure.reason);
+	EXPECT_EQ(EGitSyncRecovery::ResolveConflicts, result.failure.recovery);
+	EXPECT_EQ(0, m_pushes);
+	EXPECT_FALSE(Output(m_checkout, { L"ls-files", L"--unmerged" }).empty());
+	EXPECT_EQ(local, Output(m_checkout, { L"show", L"stash@{0}:document.txt" }));
+	EXPECT_EQ(m_prior, Output(m_checkout, { L"rev-parse", L"stash@{1}" }));
+}
+
+} // namespace
 
 TEST(GitSyncCommands, RunGitPullAsksBeforePullingIntoAPossiblyRebasedBranch)
 {

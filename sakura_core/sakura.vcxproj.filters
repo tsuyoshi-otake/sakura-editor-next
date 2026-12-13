@@ -105,6 +105,9 @@
     <Filter Include="Cpp Source Files\theme">
       <UniqueIdentifier>{d66ff699-23e0-4599-a9f7-feec88d01fe2}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Cpp Source Files\tex">
+      <UniqueIdentifier>{46ce7ce5-2141-492b-99f3-bde717f81e45}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Cpp Source Files\markdown">
       <UniqueIdentifier>{9804f6cb-9b93-457a-9830-6d8d9af0a2fc}</UniqueIdentifier>
     </Filter>
@@ -1000,6 +1003,9 @@
     <ClInclude Include="..\sakura_core\window\CEditWnd.h">
       <Filter>Cpp Source Files\window</Filter>
     </ClInclude>
+    <ClInclude Include="..\sakura_core\window\WorkbenchSaveAll.h">
+      <Filter>Cpp Source Files\window</Filter>
+    </ClInclude>
     <ClInclude Include="..\sakura_core\workbench\WorkbenchLayout.h">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClInclude>
@@ -1635,10 +1641,91 @@
     <ClInclude Include="..\sakura_core\workbench\ports\PortForwardingService.h">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\window\RemoteSaveAsDialog.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\window\RemoteMarkdownImages.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\tasks\RemoteTaskWorkspace.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\tasks\RemoteTaskCatalog.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\terminal\RemoteTransfer.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\terminal\window\RemotePasteCapture.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\config\RemoteSettings.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\development\RemoteReplace.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\editor\RemoteRecovery.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\terminal\RemoteTerminalBackend.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\development\RemoteDevelopment.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\workbench\projects\RemoteProjectCatalogIdentity.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\editor\RemoteEditor.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\window\RemoteConnectionDialog.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\files\RemoteFiles.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\identity\RemoteIdentity.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\session\RemoteProcess.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\remote\session\RemoteSession.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\workbench\ports\PortForwardingController.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\workbench\ports\PortTunnel.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\workbench\ports\CPortsTool.h">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClInclude>
     <ClInclude Include="..\sakura_core\debug\dap\DapProtocolCodec.h">
       <Filter>Cpp Source Files\debug</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\debug\dap\DapSession.h">
+      <Filter>Cpp Source Files\debug</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\debug\dap\ILocalDebugAdapter.h">
+      <Filter>Cpp Source Files\debug</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\debug\window\DebugWorkbenchTool.h">
+      <Filter>Cpp Source Files\debug</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\debug\runtime\LocalDebugService.h">
+      <Filter>Cpp Source Files\debug</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\debug\runtime\LocalDebugLaunch.h">
+      <Filter>Cpp Source Files\debug</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\debug\runtime\LocalDebugSession.h">
+      <Filter>Cpp Source Files\debug</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\debug\dap\DebugAdapterProcess.h">
       <Filter>Cpp Source Files\debug</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\debug\console\DebugConsoleModel.h">
@@ -2000,6 +2087,15 @@
     </ClInclude>
     <ClInclude Include="..\sakura_core\markdown\MarkdownParser.h">
       <Filter>Cpp Source Files\markdown</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\markdown\MarkdownMath.h">
+      <Filter>Cpp Source Files\markdown</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\tex\TexDocument.h">
+      <Filter>Cpp Source Files\tex</Filter>
+    </ClInclude>
+    <ClInclude Include="..\sakura_core\tex\TexPreview.h">
+      <Filter>Cpp Source Files\tex</Filter>
     </ClInclude>
     <ClInclude Include="..\sakura_core\markdown\MarkdownPreviewLayout.h">
       <Filter>Cpp Source Files\markdown</Filter>
@@ -3319,6 +3415,9 @@
     <ClCompile Include="..\sakura_core\window\CEditWnd_AgentSessionRestore.cpp">
       <Filter>Cpp Source Files\window</Filter>
     </ClCompile>
+    <ClCompile Include="..\sakura_core\window\CEditWnd_Remote.cpp">
+      <Filter>Cpp Source Files\window</Filter>
+    </ClCompile>
     <ClCompile Include="..\sakura_core\workbench\WorkbenchLayout.cpp">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClCompile>
@@ -4089,6 +4188,18 @@
     <ClCompile Include="..\sakura_core\markdown\MarkdownParser.cpp">
       <Filter>Cpp Source Files\markdown</Filter>
     </ClCompile>
+    <ClCompile Include="..\sakura_core\markdown\MarkdownMath.cpp">
+      <Filter>Cpp Source Files\markdown</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\tex\TexDocument.cpp">
+      <Filter>Cpp Source Files\tex</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\tex\TexPreview.cpp">
+      <Filter>Cpp Source Files\tex</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\tex\TexPdfRenderer.cpp">
+      <Filter>Cpp Source Files\tex</Filter>
+    </ClCompile>
     <ClCompile Include="..\sakura_core\markdown\MarkdownPreviewLayout.cpp">
       <Filter>Cpp Source Files\markdown</Filter>
     </ClCompile>
@@ -4501,10 +4612,85 @@
     <ClCompile Include="..\sakura_core\workbench\ports\PortForwardingService.cpp">
       <Filter>Cpp Source Files\workbench</Filter>
     </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\window\RemoteSaveAsDialog.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\window\RemoteMarkdownImages.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\tasks\RemoteTaskWorkspace.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\tasks\RemoteTaskCatalog.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\terminal\RemoteTransfer.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\terminal\window\RemotePasteCapture.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\config\RemoteSettings.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\development\RemoteReplace.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\editor\RemoteRecovery.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\terminal\RemoteTerminalBackend.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\development\RemoteDevelopment.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\editor\RemoteEditor.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\window\RemoteConnectionDialog.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\files\RemoteFiles.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\identity\RemoteIdentity.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\session\RemoteProcess.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\remote\session\RemoteSession.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\workbench\ports\PortForwardingController.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\workbench\ports\PortTunnel.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\workbench\ports\CPortsTool.cpp">
+      <Filter>Cpp Source Files\workbench</Filter>
+    </ClCompile>
     <ClCompile Include="..\sakura_core\debug\dap\DapProtocolCodec.cpp">
       <Filter>Cpp Source Files\debug</Filter>
     </ClCompile>
     <ClCompile Include="..\sakura_core\debug\dap\DapSession.cpp">
+      <Filter>Cpp Source Files\debug</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\debug\window\DebugWorkbenchTool.cpp">
+      <Filter>Cpp Source Files\debug</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\debug\runtime\LocalDebugService.cpp">
+      <Filter>Cpp Source Files\debug</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\debug\runtime\LocalDebugLaunch.cpp">
+      <Filter>Cpp Source Files\debug</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\debug\runtime\LocalDebugSession.cpp">
+      <Filter>Cpp Source Files\debug</Filter>
+    </ClCompile>
+    <ClCompile Include="..\sakura_core\debug\dap\DebugAdapterProcess.cpp">
       <Filter>Cpp Source Files\debug</Filter>
     </ClCompile>
     <ClCompile Include="..\sakura_core\debug\console\DebugConsoleModel.cpp">

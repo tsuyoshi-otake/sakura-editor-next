@@ -18,6 +18,7 @@
 #include "debug/StartupTrace.h"
 #include <atomic>
 #include <thread>
+#include <utility>
 
 namespace
 {
@@ -144,7 +145,7 @@ CLayout* CLayoutMgr::SLayoutWork::_CreateLayout(CLayoutMgr* mgr)
 		this->colorPrev,
 		this->nIndent,
 		this->nPosX,
-		this->exInfoPrev.DetachColorInfo()
+		this->exInfoPrev
 	);
 	if (traceCost) {
 		CStartupTrace::AccumulateStartupMakeOneLineCost(
@@ -370,7 +371,9 @@ void CLayoutMgr::_MakeOneLine(SLayoutWork* pWork, PF_OnLine pfOnLine)
 			++widthOperations;
 		}
 
-		if( pWork->nPosX + nCharKetas > maxLineLayout ){
+		// A TSV/CSV stop can exceed the entire wrap width. Consume it on an
+		// empty row: wrapping there would retry the same delimiter forever.
+		if( pWork->nPosX + nCharKetas > maxLineLayout && pWork->nPos > pWork->nBgn ){
 			if( pWork->eKinsokuType != KINSOKU_TYPE_KINSOKU_KUTO )
 			{
 				if( ! (kinsokuRet && (pWork->nPos == lineLength - nEol) && nEol) )	//改行文字をぶら下げる		//@@@ 2002.04.14 MIK
@@ -493,7 +496,9 @@ void CLayoutMgr::_DoLayout(bool bBlockingHook)
 		} else {
 			// ワーカースレッドを起こして処理
 			auto pcLayoutMgr = &vecWorkerLayoutMgrs[nWorkerThreadCount - i];
-			pcLayoutMgr->_Prepare(*this);
+			pcLayoutMgr->_Prepare(*this, m_pcDocLineMgr);
+			// Workers append their chains to this manager, so share its pool.
+			pcLayoutMgr->m_layoutMemRes = m_layoutMemRes;
 			vecWorkerThreads.emplace_back([pcLayoutMgr, pDocLineBegin, pDocLineEnd, nLineIndexBegin, nLineCount, pbCanceled]{
 				pcLayoutMgr->_DoLayoutSub(pDocLineBegin, pDocLineEnd, nLineIndexBegin, nLineCount, pbCanceled);
 			});
@@ -839,17 +844,60 @@ void CLayoutMgr::CalculateTextWidth_Range( const CalTextWidthArg* pctwArg )
 	}
 }
 
-/*!
-	@brief otherの内容を元にレイアウト処理の準備をする
+bool CLayoutMgr::PrepareRevertLayout(CLayoutMgr& staged, CDocLineMgr& stagedLines) const
+{
+	if (&staged == this || &stagedLines == m_pcDocLineMgr ||
+		staged.m_pcDocLineMgr || staged.GetListenerCount() != 0 ||
+		!m_pcDocLineMgr || !m_pcEditDoc || !m_pTypeConfig ||
+		m_nCharLayoutXPerKeta <= 0 || m_nTabSpace <= 0 || m_nMaxLineKetas <= 0) {
+		return false;
+	}
 
-	@note _DoLayoutのマルチスレッド対応のために作成 (それ以外の用途での使用は想定していない)
-*/
-void CLayoutMgr::_Prepare( const CLayoutMgr& other )
+	// Use a separate pool and a single synchronous pass. No progress listeners,
+	// blocking hook or worker threads can call back into the live document.
+	staged._Prepare(*this, &stagedLines);
+	staged.m_tsvInfo.CalcTabLength(&stagedLines);
+	staged._DoLayoutSub(stagedLines.GetDocLineTop(), nullptr, 0, stagedLines.GetLineCount(), nullptr);
+	if (m_pcEditDoc->m_nTextWrapMethodCur == WRAP_NO_TEXT_WRAP) {
+		staged.CalculateTextWidth(FALSE);
+	}
+	staged.m_layoutGeneration = m_layoutGeneration + 1;
+	staged.m_lastFullLayoutCompleted = true;
+	return true;
+}
+
+void CLayoutMgr::SwapRevertLayout(CLayoutMgr& staged) noexcept
+{
+	// Keep the manager's document, listeners and wrap settings in place.
+	// Each chain must travel with its allocator, lookup cache and EOF state.
+	using std::swap;
+	m_layoutMemRes.swap(staged.m_layoutMemRes);
+	swap(m_pLayoutTop, staged.m_pLayoutTop);
+	swap(m_pLayoutBot, staged.m_pLayoutBot);
+	swap(m_nLines, staged.m_nLines);
+	swap(m_nLineTypeBot, staged.m_nLineTypeBot);
+	auto* oldColor = m_cLayoutExInfoBot.DetachColorInfo();
+	m_cLayoutExInfoBot.SetColorInfo(staged.m_cLayoutExInfoBot.DetachColorInfo());
+	staged.m_cLayoutExInfoBot.SetColorInfo(oldColor);
+	swap(m_layoutGeneration, staged.m_layoutGeneration);
+	swap(m_lastFullLayoutCompleted, staged.m_lastFullLayoutCompleted);
+	swap(m_freshLoadLayoutComplete, staged.m_freshLoadLayoutComplete);
+	swap(m_nPrevReferLine, staged.m_nPrevReferLine);
+	swap(m_pLayoutPrevRefer, staged.m_pLayoutPrevRefer);
+	swap(m_nEOFLine, staged.m_nEOFLine);
+	swap(m_nEOFColumn, staged.m_nEOFColumn);
+	swap(m_nTextWidth, staged.m_nTextWidth);
+	swap(m_nTextWidthMaxLine, staged.m_nTextWidthMaxLine);
+	m_tsvInfo.SwapTabLengths(staged.m_tsvInfo);
+}
+
+// Copy layout settings without transferring the live chain or its pool.
+void CLayoutMgr::_Prepare( const CLayoutMgr& other, CDocLineMgr* lines )
 {
 	_Empty();
 	Init();
 
-	m_pcDocLineMgr			= other.m_pcDocLineMgr;
+	m_pcDocLineMgr			= lines;
 	m_tsvInfo				= other.m_tsvInfo;
 	m_pcEditDoc				= other.m_pcEditDoc;
 
@@ -863,9 +911,6 @@ void CLayoutMgr::_Prepare( const CLayoutMgr& other )
 	m_pszKinsokuTail_1		= other.m_pszKinsokuTail_1;
 	m_pszKinsokuKuto_1		= other.m_pszKinsokuKuto_1;
 	m_getIndentOffset		= other.m_getIndentOffset;
-
-	// メモリプールは共用する
-	m_layoutMemRes			= other.m_layoutMemRes;
 
 	// Initで初期化されないので念のため
 	m_nTextWidth			= CLayoutInt(0);

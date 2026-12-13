@@ -1122,6 +1122,22 @@ TEST_F(EditWndTest, LogicalEditorTabsSelectAndCloseOpaqueCoreInputs)
 	EXPECT_EQ(2, TabCtrl_GetItemCount(tabControl.get()));
 	EXPECT_EQ(1, TabCtrl_GetCurSel(tabControl.get()));
 
+	// The working copy stays dirty under a readonly tab. Its decoration
+	// must never activate the hidden input or rebuild the native tab list.
+	// Windows does not retain invalid regions under a hidden parent.
+	::ShowWindow(parent.get(), SW_SHOWNOACTIVATE);
+	ASSERT_TRUE(::IsWindowVisible(tabControl.get()));
+	::ValidateRect(tabControl.get(), nullptr);
+	pcEditWnd->m_cTabWnd.SetProjectedDirtyInput("legacy.editor.1");
+	EXPECT_TRUE(::GetUpdateRect(tabControl.get(), nullptr, FALSE));
+	::ValidateRect(tabControl.get(), nullptr);
+	pcEditWnd->m_cTabWnd.SetProjectedDirtyInput("legacy.editor.1");
+	EXPECT_FALSE(::GetUpdateRect(tabControl.get(), nullptr, FALSE));
+	pcEditWnd->m_cTabWnd.SetProjectedDirtyInput({});
+	EXPECT_TRUE(::GetUpdateRect(tabControl.get(), nullptr, FALSE));
+	EXPECT_EQ(1, TabCtrl_GetCurSel(tabControl.get()));
+	EXPECT_TRUE(selected.empty() && closed.empty());
+
 	RECT first{};
 	ASSERT_TRUE(TabCtrl_GetItemRect(tabControl.get(), 0, &first));
 	const LPARAM firstCenter = MAKELPARAM((first.left + first.right) / 2, (first.top + first.bottom) / 2);
@@ -2021,6 +2037,65 @@ TEST_F(EditWndTest, ShowDlgKeywordSelect101)
 	const auto hWnd = pcEditWnd->GetHwnd();
 	std::array<int, 10> nSet{};
 	cDlgKeywordSelect.DoModal(unusedArg1, hWnd, nSet.data());
+}
+
+TEST_F(EditWndTest, FileOpenCancellationIsDistinctFromLegacyDispatchSuccess)
+{
+	dialog::ModalDialogCloser closer;
+	auto& commander = pcEditWnd->GetActiveView().GetCommander();
+	auto outcome = CViewCommander::FileOpenResult::Succeeded;
+	EXPECT_EQ(TRUE, commander.HandleCommand(F_FILEOPEN, true, 0, 0, 0, 0, &outcome));
+	EXPECT_EQ(CViewCommander::FileOpenResult::Cancelled, outcome);
+}
+
+TEST_F(EditWndTest, FileOpenRejectsAnOverlongExplicitPathBeforeLoading)
+{
+	auto& commander = pcEditWnd->GetActiveView().GetCommander();
+	const std::wstring path(_MAX_PATH, L'x');
+	auto outcome = CViewCommander::FileOpenResult::Succeeded;
+	EXPECT_EQ(TRUE, commander.HandleCommand(F_FILEOPEN, true, reinterpret_cast<LPARAM>(path.c_str()), 0, 0, 0, &outcome));
+	EXPECT_EQ(CViewCommander::FileOpenResult::Failed, outcome);
+}
+
+TEST_F(EditWndTest, FileOpenInterruptedLoadRequiresActivationOrAcceptedHandoff)
+{
+	// Simulate the three interruptions at the document boundary without
+	// creating another editor process or committing a document to this one.
+	struct InterruptLoad final : CDocListener {
+		bool activated = false;
+		bool delegated = false;
+		int finalized = 0;
+		ECallbackResult OnCheckLoad(SLoadInfo* load) override
+		{
+			load->bOpened = activated;
+			load->bDelegated = delegated;
+			return CALLBACK_INTERRUPT;
+		}
+		ELoadFinalizationStatus OnFinalLoad(ELoadResult result) override
+		{
+			EXPECT_EQ(LOADED_INTERRUPT, result);
+			++finalized;
+			return ELoadFinalizationStatus::Succeeded;
+		}
+	};
+	pcEditDoc->InitDoc();
+	ASSERT_TRUE(pcEditDoc->IsAcceptLoad());
+	InterruptLoad interrupt;
+	// This fixture has no native window to invalidate during finalization.
+	auto& view = pcEditWnd->GetActiveView();
+	const bool drawing = view.SetDrawSwitch(false);
+	auto& commander = view.GetCommander();
+	const auto path = GetIniFileName().replace_filename(L"interrupted-file-open.txt");
+	dialog::ModalDialogCloser closer;
+	using Result = CViewCommander::FileOpenResult;
+	EXPECT_EQ(Result::Failed, commander.Command_FILEOPEN(path.c_str()));
+	interrupt.activated = true;
+	EXPECT_EQ(Result::Succeeded, commander.Command_FILEOPEN(path.c_str()));
+	interrupt.activated = false;
+	interrupt.delegated = true;
+	EXPECT_EQ(Result::Succeeded, commander.Command_FILEOPEN(path.c_str()));
+	view.SetDrawSwitch(drawing);
+	EXPECT_EQ(3, interrupt.finalized);
 }
 
 /*!

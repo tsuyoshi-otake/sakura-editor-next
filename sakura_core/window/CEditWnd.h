@@ -89,6 +89,7 @@ struct SDiffSurfaceContent;
 namespace config {
 class ConfigurationSubscription;
 struct ConfigurationTarget;
+struct ConfigurationReadSnapshotResult;
 }
 struct DLLSHAREDATA;
 namespace platform::filesystem {
@@ -103,8 +104,11 @@ namespace theme {
 class CColorThemeRegistry;
 struct ThemePalette;
 }
+namespace tex { class PreviewWindow; }
 namespace markdown {
 class CMarkdownPreviewWnd;
+class IMarkdownRemoteImageFetcher;
+struct ParseOptions;
 }
 namespace update {
 class UpdateComposition;
@@ -117,6 +121,10 @@ namespace senp {
 class ISenpLanguageService;
 class ISenpRuntimeService;
 }
+namespace debug::runtime { class LocalDebugService; }
+namespace debug::window { class DebugWorkbenchTool; }
+namespace remote { struct RemoteProjectIdentity; struct RemoteFileResult; struct RemoteGitComparison; class RemoteVersion; }
+namespace workbench::ports { class CPortsTool; }
 namespace workbench {
 namespace projects {
 struct ProjectAgentSessionManagement;
@@ -177,6 +185,8 @@ namespace quickinput {
 class CCommandPaletteOverlay;
 }
 namespace tasks {
+struct TaskCommandSelection;
+struct TaskExecutionOperationResult;
 struct TaskConfigurationDefinition;
 }
 namespace editor {
@@ -205,6 +215,7 @@ struct EditorWorkingCopyCompletionToken;
 #define IDT_EXTENSION_DOCUMENT_SYNC 459
 #define IDT_WORKBENCH_KEYBINDING_CHORD 460
 #define IDT_AGENT_SESSION_RESTORE 461
+#define IDT_WORKBENCH_SESSION 462
 #define IDT_SYSMENU		1357
 #define ID_TOOLBAR		100
 
@@ -459,8 +470,15 @@ public:
 	{
 		return m_editorServiceAdapter == nullptr || m_hasActiveEditorInput;
 	}
+	//! A retained writable document cannot supply a readonly tab's caret or minimap.
+	[[nodiscard]] bool ShowsDocumentEditor() const noexcept
+	{
+		return HasActiveEditorInput() && !m_presentedReadonlyEditor;
+	}
 	//! Explicitly adopts a legitimate pathless legacy tool/untitled input after its legacy setup completed.
 	[[nodiscard]] bool AdoptLegacyUntitledInput(std::string_view kind);
+	//! Explicit New Text File, including a request handed off from a sibling tab.
+	[[nodiscard]] bool CreateUntitledEditorInput();
 	//! Selects the one recovered core input and immediately applies the resulting
 	//! authoritative snapshot to this native window.  The legacy document is only
 	//! a prepared backing object; it is never consulted to infer the active input.
@@ -469,6 +487,9 @@ public:
 	//! Central parameter-preserving migration seam used by CViewCommander.
 	[[nodiscard]] SWorkingCopyFunctionDispatchResult TryExecuteWorkingCopyFileCommand(
 		const SLegacyEditorFunctionCommand& request);
+	[[nodiscard]] bool ReopenWorkingCopy(ECodeType encoding);
+	//! A remote save initiated by a close prompt must finish asynchronously.
+	[[nodiscard]] bool ConfirmRemoteClose();
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	//                         イベント                            //
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -639,7 +660,7 @@ public:
 	// -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
 	LRESULT Views_DispatchEvent(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 	bool CreateEditViewBySplit(int nViewCount);
-	void InitAllViews();
+	void InitAllViews(bool keepCaret = false);
 	void Views_RedrawAll();
 	void Views_Redraw();
 	void SetActivePane(int nIndex);	/* アクティブなペインを設定 */
@@ -823,7 +844,9 @@ private:
 		const workbench::win32::PaneCompositeFocusProjection& focus);
 	void OnWorkbenchLayoutStateChanged();
 	void OnWorkbenchServiceProjectionChanged();
-	[[nodiscard]] bool InitializeWorkbenchServiceProjection();
+	[[nodiscard]] bool InitializeWorkbenchServiceProjection(
+		workbench::problems::MarkerService* markers = nullptr,
+		workbench::output::IOutputService* output = nullptr);
 	void CloseWorkbenchServiceProjection() noexcept;
 	//! Composes the per-window update stack and subscribes to it. Returns false
 	//! only for a programming error; a machine that cannot update at all (no
@@ -847,6 +870,7 @@ private:
 	void ReloadWorkbenchOutlineAndRelayout();
 	void BroadcastWorkbenchSettings();
 	[[nodiscard]] std::wstring GetSemanticWorkspaceRoot() const;
+	void ProjectExplorerFolders(const std::wstring& singleRoot);
 	void ApplySemanticWorkspaceContext();
 	void UpdateWorkspaceFromDocument();
 	void OpenExplorerFile(std::wstring_view path,
@@ -865,11 +889,64 @@ private:
 	//! Projects authoritative workspace/editor state into Explorer and SCM welcome variants.
 	void UpdateWorkbenchWelcomeState();
 	[[nodiscard]] bool AdoptLoadedLegacyFile();
+	[[nodiscard]] bool RemoteInputMatches(std::wstring_view source) const;
+	[[nodiscard]] bool AdoptRemoteDestination(std::wstring_view source);
+	[[nodiscard]] bool PickRemoteFile();
+	[[nodiscard]] bool SaveRemoteAs();
+	void ReconcileRemoteSave(bool explicitRequest);
+	void FinishRemoteSaveAs(const remote::RemoteFileResult& result);
 	[[nodiscard]] bool FinalizeSuccessfulLegacyLoad();
-	[[nodiscard]] bool CreateUntitledEditorInput();
 	[[nodiscard]] bool CloseActiveEditorInput();
 	void ConfigureCustomFrameActions();
 	[[nodiscard]] bool ExecuteWorkbenchEditorCommand(std::string_view commandId);
+	[[nodiscard]] bool ExecuteDebugCommand(std::string_view commandId);
+	[[nodiscard]] std::string_view FocusedDebugState() const noexcept;
+	void PollWorkbenchSessions();
+	struct RemoteWindow;
+	[[nodiscard]] bool ShowRemoteMenu();
+	[[nodiscard]] bool ConnectRemoteFolder(const remote::RemoteProjectIdentity* saved, bool sameTarget);
+	[[nodiscard]] bool PollRemoteWindow();
+	[[nodiscard]] bool AllowRemoteTransition() const;
+	void CloseRemoteWindow(bool restoreLocal = true) noexcept;
+	void BindRemoteTasks();
+	void MoveRemoteCaret(std::uint32_t line, std::uint32_t column);
+	[[nodiscard]] std::wstring RemoteDocumentResourceUri() const;
+	[[nodiscard]] bool NavigateRemoteProblem(std::wstring_view resource, std::uint32_t line, std::uint32_t column);
+	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ExecuteRemoteTaskCommand(std::string_view id);
+	[[nodiscard]] workbench::tasks::TaskCommandSelection SelectRemoteTasks(std::wstring_view group) const;
+	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ConfirmRemoteTask(
+		const workbench::tasks::TaskConfigurationDefinition& definition);
+	void ProjectRemoteConnection();
+	void OfferRemoteRecovery(bool offline);
+	void ReloadRemoteSettings();
+	[[nodiscard]] config::ConfigurationReadSnapshotResult ReadEditorAppearance(
+		const std::vector<std::string>& keys) const;
+	[[nodiscard]] const remote::RemoteProjectIdentity* ConnectedRemote() const noexcept;
+	[[nodiscard]] std::string_view RemoteName() const noexcept;
+	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ExecuteRemoteOpenCommand(
+		std::string_view argumentsJson);
+	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ExecuteRemoteDiffCommand(
+		std::string_view argumentsJson);
+	[[nodiscard]] bool ShowRemoteGitComparison(const remote::RemoteGitComparison& result, std::wstring title);
+	void ShowRemoteGitText(std::wstring resource, std::wstring title, std::wstring_view text);
+	bool OpenRemoteFile(std::wstring path, const remote::RemoteVersion* pinned = nullptr,
+		std::int64_t line = 0, int column = 0);
+	enum class RemoteInputChange { None, Opened, SavedAs };
+	void FinishRemoteOperation(const remote::RemoteFileResult& result, RemoteInputChange change = RemoteInputChange::None);
+	void DiscardRemoteRecovery() noexcept;
+	[[nodiscard]] bool ExecuteRemoteFileCommand(std::string_view id);
+	void UpdateRemoteCaption();
+	std::shared_ptr<RemoteWindow> m_remoteWindow;
+	std::uint64_t m_remoteGeneration = 0;
+	bool m_remotePickerOpen = false;
+	// Set only for the duration of a working copy close preparation. A
+	// workspace preflight or OS end-session query must never be replayed.
+	enum class CloseTarget { Editor, Frame, TabWindow, NoResume };
+	CloseTarget m_closeTarget = CloseTarget::NoResume;
+	[[nodiscard]] bool SaveRemote(CloseTarget target, bool confirmed);
+	[[nodiscard]] CloseTarget TakeRemoteCloseTarget();
+	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult SaveAllWorkbenchEditors();
+	[[nodiscard]] LRESULT SaveDirtyWorkbenchEditor();
 	//! Reveals the Explorer and expands its Files ViewPane after an already
 	//! committed folder/workspace transition. Failure remains advisory.
 	//! Switches started from the Projects view do not call it (#405).
@@ -902,13 +979,14 @@ private:
 	[[nodiscard]] EWorkspaceWindowTransitionResult CloseWorkspaceWindowOnce();
 	[[nodiscard]] bool ExecuteActiveWorkingCopyCommand(
 		std::string_view commandId, bool suppressCloseConfirmation = false,
-		bool disposeWindow = false);
+		CloseTarget target = CloseTarget::Editor);
 	[[nodiscard]] workbench::editor::EditorWorkingCopyOperationResult ExecuteActiveWorkingCopyOperation(
 		std::string_view commandId,
 		const workbench::editor::EditorWorkingCopySaveOptions& saveOptions = {},
 		std::optional<workbench::editor::EditorDocumentIdentity> targetIdentity = std::nullopt,
 		bool suppressCloseConfirmation = false,
-		bool disposeWindow = false);
+		CloseTarget target = CloseTarget::Editor,
+		std::optional<std::string> revertEncodingId = std::nullopt);
 	void DispatchEditorFunction(EFunctionCode functionCode);
 	[[nodiscard]] bool SynchronizeLegacyDocumentState(bool dirty, bool contentChanged);
 	void ClearDocumentStatus();
@@ -935,32 +1013,26 @@ private:
 	//! ordinary quit. Separate because the quit can destroy this window before it
 	//! returns, and that constraint is worth stating in one place.
 	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ExecuteUpdateQuitAndInstall();
-	//! `workbench.action.tasks.runTask`: enumerates runnable tasks across every
-	//! folder-scoped catalog and offers them through Quick Pick, matching
-	//! upstream's task selection surface. Zero runnable tasks is
-	//! `NotApplicable`, never a guessed default.
-	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ExecuteTaskRunTaskCommand();
-	//! `workbench.action.tasks.build`/`tasks.test` (`group` is L"build"/L"test").
-	//! Upstream prefers the group's `isDefault` entry and falls back to the
-	//! first task in that group; an empty group is `NotApplicable`.
-	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ExecuteTaskGroupCommand(
-		std::wstring_view group);
+	//! Run Task (empty group), Run Build Task or Run Test Task. A group with
+	//! no unique default offers Quick Pick. No candidates is `NotApplicable`.
+	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ExecuteTaskRunTaskCommand(
+		std::wstring_view group = {});
 	//! `workbench.action.tasks.showLog`: ensures the `tasks` Output channel and
 	//! reveals it, mirroring upstream's `showTasksLog` which opens the channel
 	//! even before it has content.
 	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ExecuteTaskShowLogCommand();
-	//! Runnable (fully supported) task definitions across every workspace
-	//! folder catalog, in canonical folder order then catalog label order.
-	[[nodiscard]] std::vector<workbench::tasks::TaskConfigurationDefinition> EnumerateRunnableTasks() const;
+	//! Selection over workspace folders in workspace order, then catalog label order.
+	[[nodiscard]] workbench::tasks::TaskCommandSelection SelectRunnableTasks(std::wstring_view group) const;
 	//! Hands one copied definition to `TaskExecutionService` under a fresh
 	//! operation id. A typed service rejection is a terminal command failure.
 	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult StartWorkbenchTask(
 		const workbench::tasks::TaskConfigurationDefinition& definition);
-	//! Quick Pick over `tasks`. The accept callback re-enumerates and matches
-	//! the accepted item's source/label key so a catalog change between the
-	//! enumeration and the pick cannot run a stale definition.
+	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult PresentTaskResult(
+		const workbench::tasks::TaskConfigurationDefinition& definition,
+		const workbench::tasks::TaskExecutionOperationResult& result);
+	//! Revalidate the group and the selected source revision on acceptance.
 	[[nodiscard]] bool ShowTaskQuickPick(
-		const std::vector<workbench::tasks::TaskConfigurationDefinition>& tasks);
+		const std::vector<workbench::tasks::TaskConfigurationDefinition>& tasks, std::wstring_view group);
 	//! One task-system message into the `tasks` channel. The result is
 	//! deliberately ignored: diagnostics never own a command's terminal result.
 	void AppendTasksChannelLine(std::string_view text);
@@ -1257,9 +1329,17 @@ private:
 	[[nodiscard]] workbench::CWorkbenchPanelHost* HitTestWorkbenchSplitter(POINT point) const noexcept;
 	void CancelWorkbenchResize();
 	void PaintWorkbenchSplitters(HDC dc) const;
+	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult ExecuteTexCommand(bool build);
+	[[nodiscard]] workbench::commands::WorkbenchCommandExecutionResult PreviewRemoteTex();
+	std::shared_ptr<tex::PreviewWindow> m_texPreview;
 	[[nodiscard]] bool EnsureMarkdownPreview();
 	void CloseMarkdownPreview() noexcept;
 	void RefreshMarkdownPreview();
+	[[nodiscard]] std::wstring MarkdownSourceIdentity() const;
+	void ObserveMarkdownPreviewSource();
+	[[nodiscard]] std::shared_ptr<markdown::IMarkdownRemoteImageFetcher>
+		PrepareMarkdownResources(markdown::ParseOptions& options);
+	void OpenMarkdownWorkspaceLink(std::wstring path);
 	void UpdateMarkdownPreviewIfNeeded();
 	[[nodiscard]] std::wstring GetMarkdownPreviewSource(bool* truncated = nullptr);
 	/*!
@@ -1387,6 +1467,7 @@ private:
 	std::vector<workbench::recent::RecentlyOpenedWorkspaceEntry> m_recentlyOpenedWorkspaceMenuSnapshot;
 	//! Presentation cache derived only by ApplyEditorCoreSnapshot.
 	bool m_hasActiveEditorInput = false;
+	bool m_presentedReadonlyEditor = false;
 	bool m_editorCorePresentationInitialized = false;
 	//! Identity changes reveal an editor; content/dirty-state notifications do not.
 	std::optional<std::string> m_presentedEditorInputId;
@@ -1397,6 +1478,7 @@ private:
 	//! Set only while a coordinator backend call may synchronously raise OnAfterSave.
 	//! The RAII scope restores it on every completion path, including a legacy exception.
 	bool m_workingCopyBackendEffectInProgress = false;
+	bool m_saveAllInProgress = false;
 	//! Set only after the real legacy save/discard/cancel preflight accepted a
 	//! replacement.  The subsequent close consumes it exactly once so the user is
 	//! never prompted twice after the successor has acknowledged ready.
@@ -1433,6 +1515,12 @@ private:
 	std::unique_ptr<theme::CColorThemeRegistry> m_colorThemeRegistry;
 	bool m_startupOutlineReloadPending = false;
 	bool m_startupWorkbenchCompletionPosted = false;
+	// Session lifetime is independent of the borrowed sidebar and panel pages.
+	std::unique_ptr<debug::runtime::LocalDebugService> m_debugService;
+	std::unique_ptr<debug::window::DebugWorkbenchTool> m_runAndDebug;
+	std::unique_ptr<debug::window::DebugWorkbenchTool> m_debugConsole;
+	std::unique_ptr<workbench::ports::CPortsTool> m_portsTool;
+	bool m_workbenchSessionTimer = false;
 	//! Both side bars borrow their ViewContainer controls from this shared pool, so a
 	//! container survives being moved from one physical Part to the other.
 	std::shared_ptr<workbench::viewcontainer::CViewContainerPages> m_viewContainerPages;
@@ -1542,7 +1630,8 @@ private:
 	//! Last source line pushed to the preview, so an unchanged scroll costs nothing.
 	int m_markdownPreviewSyncedSourceLine = -1;
 	bool m_markdownPreviewDirty = false;
-	int m_markdownPreviewRevision = -1;
+	bool m_markdownPreviewForRemote = false;
+	std::optional<std::uint64_t> m_markdownPreviewRevision;
 	std::uint64_t m_markdownPreviewGeneration = 0;
 	RECT m_markdownPreviewDivider{};
 	//! The user's dragged preview width; kPreviewDefaultWidthRequestDip until dragged.

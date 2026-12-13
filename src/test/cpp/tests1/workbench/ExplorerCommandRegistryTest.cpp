@@ -93,10 +93,8 @@ TEST(ExplorerCommandRegistry, AllEightCommandsCarryUpstreamIdsTitlesAndTheWorkbe
 		const auto descriptor = registry.Find(commandId);
 		ASSERT_TRUE(descriptor.has_value()) << commandId;
 		EXPECT_EQ(title, descriptor->title) << commandId;
-		// Upstream gates these on Explorer-focus context keys this native
-		// provider does not publish yet, so the clause is `workbenchReady`
-		// alone - the `MakeGitAlwaysAvailableDescriptor` precedent.
-		EXPECT_EQ("workbenchReady", descriptor->whenClause) << commandId;
+		// These resource commands still route to Windows-only executors.
+		EXPECT_EQ("workbenchReady && !remoteName", descriptor->whenClause) << commandId;
 		EXPECT_EQ("workbenchReady", descriptor->enablementClause) << commandId;
 	}
 }

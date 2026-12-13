@@ -3,9 +3,16 @@
 #include "pch.h"
 #include <gtest/gtest.h>
 #include "workbench/editor/SenpReadonlyEditorController.h"
+#include "workbench/editor/CDiffSurface.h"
 #include "workbench/editor/EditorCommandIds.h"
+#include "theme/CThemeService.h"
+#include "workbench/scm/GitCommandRunner.h"
+#include "workbench/scm/GitDiffModel.h"
+#include "workbench/scm/GitRefModel.h"
 
 #include <CommCtrl.h>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 
 namespace workbench::editor::tests {
@@ -117,6 +124,236 @@ TEST_F(SenpReadonlyEditorControllerTest, ProjectsTheCoreSelectionAndRoutesReadon
 	EXPECT_EQ(1, closed);
 	EXPECT_TRUE(::IsWindowVisible(legacy));
 	EXPECT_FALSE(controller->IsReadonlyActive());
+}
+
+TEST_F(SenpReadonlyEditorControllerTest, GitTabEscapeClearsSelectionAndStandaloneKeepsItsCloseHandler)
+{
+	for (const auto mode : { CDiffSurface::Host::EditorTab, CDiffSurface::Host::Standalone }) {
+		CDiffSurface view(mode);
+		const auto hwnd = view.Open(::GetModuleHandleW(nullptr), parent);
+		ASSERT_NE(nullptr, hwnd);
+		bool requested = false;
+		view.SetOnCloseRequested([&] { requested = true; });
+		view.ShowDiff({ L"example", L"HEAD", L"Index", { L"a" }, { L"b" }, { { true, 1, 1 } } });
+		view.Layout({ 0, 0, 460, 200 }, 96);
+		::SendMessageW(hwnd, WM_KEYDOWN, VK_HOME, 0);
+		int first = -1, last = -1;
+		ASSERT_TRUE(view.SelectedRowRange(first, last));
+		EXPECT_EQ(0, first);
+		::SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+		EXPECT_EQ(mode == CDiffSurface::Host::Standalone, requested);
+		if (mode == CDiffSurface::Host::EditorTab) EXPECT_FALSE(view.SelectedRowRange(first, last));
+	}
+}
+
+TEST_F(SenpReadonlyEditorControllerTest, GitComparisonsRefreshAndCloseWithoutLosingDirtyEditor)
+{
+	using Status = SenpReadonlyStatus;
+	const auto palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
+	const auto open = [&](std::wstring uri, std::wstring text) {
+		SDiffSurfaceContent content{ L"a.txt (Index)", L"HEAD", L"Index", { L"base" },
+			{ std::move(text) }, { { true, 1, 1 } } };
+		auto view = std::make_shared<CDiffSurface>(CDiffSurface::Host::EditorTab);
+		if (!view->Open(::GetModuleHandleW(nullptr), parent)) return Status::Failed;
+		view->SetPalette(palette);
+		view->ShowDiff(std::move(content));
+		return controller->OpenGitDiff(std::move(uri), std::move(view));
+	};
+	const auto first = L"git://wsl+host/work/a.txt?comparison=first";
+	const auto second = L"git://wsl+host/work/a.txt?comparison=second";
+	const auto active = [&] { return core.Snapshot().group.activeInputId.value_or(""); };
+	const auto child = [&] { return ::FindWindowExW(parent, nullptr, L"SakuraWorkbenchDiffSurface", nullptr); };
+	ASSERT_EQ(Status::Succeeded, open(first, L"original"));
+	const auto id = active();
+	ASSERT_TRUE(controller->IsGitDiff(id));
+	ASSERT_TRUE(controller->IsGitActive());
+	const auto old = child();
+	ASSERT_NE(nullptr, old);
+	ASSERT_EQ(Status::Succeeded, open(first, L"changed"));
+	EXPECT_EQ(id, active());
+	EXPECT_FALSE(::IsWindow(old));
+	const auto live = child();
+	ASSERT_NE(nullptr, live);
+	EXPECT_TRUE(::IsWindowVisible(live));
+	EXPECT_EQ(2u, core.Snapshot().group.inputs.size());
+	ASSERT_EQ(Status::Succeeded, open(second, L"working"));
+	const auto other = active();
+	EXPECT_NE(id, other);
+	EXPECT_FALSE(::IsWindowVisible(live));
+	EXPECT_EQ(3u, core.Snapshot().group.inputs.size());
+	ASSERT_EQ(Status::Succeeded, controller->Show(id));
+	EXPECT_TRUE(::IsWindowVisible(live));
+	controller->SetGitStyle(theme::CThemeService::PaletteFor(theme::ThemeMode::Light), 144);
+	for (const auto command : { command_ids::Save, command_ids::SaveAs, command_ids::SaveAll, command_ids::Revert })
+		EXPECT_EQ(SenpReadonlyCommandStatus::NotApplicable, controller->Execute(command));
+	EXPECT_EQ(nullptr, ::FindWindowExW(live, nullptr, L"BUTTON", nullptr));
+	::SetFocus(live);
+	ASSERT_EQ(live, ::GetFocus());
+	EXPECT_FALSE(controller->HandleGitDiffKey(other, VK_DOWN, false, false));
+	EXPECT_FALSE(controller->HandleGitDiffKey(id, VK_F4, false, true));
+	EXPECT_TRUE(controller->HandleGitDiffKey(id, VK_DOWN, false, false));
+	EXPECT_TRUE(controller->HandleGitDiffKey(id, VK_ESCAPE, false, false));
+	EXPECT_TRUE(::IsWindowVisible(live));
+	EXPECT_EQ(id, active());
+	ASSERT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute(command_ids::CloseActiveEditor));
+	EXPECT_FALSE(::IsWindow(live));
+	EXPECT_FALSE(controller->IsGitDiff(id));
+	ASSERT_EQ(Status::Succeeded, controller->Close(other));
+	const auto final = core.Snapshot();
+	ASSERT_EQ(1u, final.documents.size());
+	EXPECT_TRUE(final.documents.front().dirty);
+	EXPECT_EQ(7u, final.documents.front().documentRevision);
+	EXPECT_FALSE(controller->IsGitActive());
+	EXPECT_EQ(nullptr, child());
+}
+
+TEST_F(SenpReadonlyEditorControllerTest, GitSnapshotsAreSeparateReadonlyInputsWithFindCopyAndNoSave)
+{
+	const auto palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
+	const auto head = scm::BuildGitDiffEndpointUri({ scm::EGitDiffSource::Repository, L"HEAD", L"a.txt" }, LR"(C:\repo)");
+	const auto index = scm::BuildGitDiffEndpointUri({ scm::EGitDiffSource::Repository, L"", L"a.txt" }, LR"(C:\repo)");
+	std::wstring copiedText;
+	const auto copy = [&](std::wstring_view text) { copiedText = text; return true; };
+	ASSERT_EQ(SenpReadonlyStatus::Succeeded,
+		controller->OpenGit(parent, head, L"a.txt (HEAD)", L"first\r\ncommitted\n", palette, 96, copy));
+	const auto opened = core.Snapshot();
+	ASSERT_TRUE(opened.group.activeInputId);
+	const auto headId = *opened.group.activeInputId;
+	ASSERT_EQ(2u, opened.group.inputs.size());
+	ASSERT_NE(nullptr, controller->Workbench().Find(headId));
+	EXPECT_EQ(head, controller->Workbench().Find(headId)->resourceId);
+	for (const auto& input : opened.group.inputs) {
+		if (input.descriptor.inputId != headId) continue;
+		ASSERT_TRUE(input.descriptor.documentIdentity.resource);
+		EXPECT_EQ(head, input.descriptor.documentIdentity.resource->ToString());
+	}
+	ASSERT_TRUE(controller->IsGitActive());
+	ASSERT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute("actions.find"));
+	const auto page = ::FindWindowExW(parent, nullptr, L"STATIC", L"a.txt (HEAD)");
+	ASSERT_NE(nullptr, page);
+	const auto query = ::FindWindowExW(page, nullptr, L"EDIT", nullptr);
+	ASSERT_NE(nullptr, query);
+	ASSERT_TRUE(::SetWindowTextW(query, L"committed"));
+	ASSERT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute("editor.action.nextMatchFindAction"));
+	ASSERT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute("editor.action.clipboardCopyAction"));
+	EXPECT_EQ(L"committed", copiedText);
+	for (const auto command : { command_ids::Save, command_ids::SaveAs, command_ids::SaveAll, command_ids::Revert })
+		EXPECT_EQ(SenpReadonlyCommandStatus::NotApplicable, controller->Execute(command));
+	EXPECT_EQ(SenpReadonlyCommandStatus::NotApplicable, controller->Execute("undo"));
+	const auto body = ::FindWindowExW(page, nullptr, L"RICHEDIT50W", nullptr);
+	ASSERT_NE(nullptr, body);
+	EXPECT_NE(0, ::GetWindowLongPtrW(body, GWL_STYLE) & ES_READONLY);
+	::SendMessageW(body, WM_CHAR, L'X', 1);
+	::SendMessageW(body, WM_CLEAR, 0, 0);
+	ASSERT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute("editor.action.selectAll"));
+	ASSERT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute("editor.action.clipboardCopyAction"));
+	EXPECT_EQ(L"first\ncommitted\n", copiedText);
+	ASSERT_EQ(SenpReadonlyStatus::Succeeded, controller->OpenGit(parent, index, L"a.txt (Index)", L"staged", palette, 96, copy));
+	const auto indexId = core.Snapshot().group.activeInputId;
+	EXPECT_NE(headId, indexId);
+	ASSERT_EQ(SenpReadonlyStatus::Succeeded, controller->Revoke({}));
+	EXPECT_EQ(3u, core.Snapshot().group.inputs.size());
+	ASSERT_EQ(SenpReadonlyStatus::Succeeded, controller->Show(headId));
+	EXPECT_TRUE(::IsWindowVisible(page));
+	ASSERT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute(command_ids::CloseActiveEditor));
+	EXPECT_FALSE(::IsWindow(page));
+	ASSERT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute(command_ids::CloseActiveEditor));
+	const auto final = core.Snapshot();
+	ASSERT_EQ(1u, final.documents.size());
+	EXPECT_TRUE(final.documents.front().dirty);
+	EXPECT_EQ(7u, final.documents.front().documentRevision);
+	EXPECT_EQ("legacy", final.group.activeInputId);
+	EXPECT_TRUE(::IsWindowVisible(legacy));
+}
+
+TEST_F(SenpReadonlyEditorControllerTest, GitReopenRefreshesTheIndexOnlyAfterTheReplacementIsReady)
+{
+	const auto palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
+	const auto uri = scm::BuildGitDiffEndpointUri({ scm::EGitDiffSource::Repository, L"", L"a.txt" }, LR"(C:\repo)");
+	std::wstring copiedText;
+	const auto copy = [&](std::wstring_view text) { copiedText = text; return true; };
+	ASSERT_EQ(SenpReadonlyStatus::Succeeded, controller->OpenGit(parent, uri, L"index", L"old", palette, 96, copy));
+	const auto before = core.Snapshot().group.activeInputId;
+	ASSERT_TRUE(before);
+	const auto read = [&] {
+		EXPECT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute("editor.action.selectAll"));
+		EXPECT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute("editor.action.clipboardCopyAction"));
+		return copiedText;
+	};
+	EXPECT_EQ(L"old", read());
+	EXPECT_EQ(SenpReadonlyStatus::Failed,
+		controller->OpenGit(parent, uri, L"index", std::wstring_view(L"a\0b", 3), palette, 96, copy));
+	EXPECT_EQ(SenpReadonlyStatus::Invalid,
+		controller->OpenGit(parent, L"file:///C:/repo/a.txt", L"file", L"wrong", palette, 96, copy));
+	EXPECT_EQ(L"old", read());
+	ASSERT_EQ(SenpReadonlyStatus::Succeeded, controller->OpenGit(parent, uri, L"index", L"new", palette, 96, copy));
+	controller->SetGitStyle(theme::CThemeService::PaletteFor(theme::ThemeMode::Light), 120);
+	EXPECT_TRUE(controller->RefreshStrings());
+	EXPECT_EQ(L"new", read());
+	ASSERT_EQ(SenpReadonlyStatus::Succeeded, controller->OpenGit(parent, uri, L"index", L"", palette, 96, copy));
+	EXPECT_EQ(L"\n", read()); // Copy on an empty selection copies the current line.
+	EXPECT_EQ(2u, core.Snapshot().group.inputs.size());
+	EXPECT_EQ(before, core.Snapshot().group.activeInputId);
+}
+
+TEST_F(SenpReadonlyEditorControllerTest, GitBlobReadsUseCommittedAndStagedBytesEvenWhenWorkingFileIsGone)
+{
+	if (scm::ResolveGitExecutable().empty()) GTEST_SKIP() << "git.exe is not installed";
+	for (const auto* name : { L"GIT_DIR", L"GIT_WORK_TREE", L"GIT_INDEX_FILE", L"GIT_COMMON_DIR", L"GIT_OBJECT_DIRECTORY" })
+		if (::GetEnvironmentVariableW(name, nullptr, 0)) GTEST_SKIP() << "Inherited Git repository override";
+	const auto root = std::filesystem::temp_directory_path() /
+		(L"sakura-readonly-" + std::to_wstring(::GetCurrentProcessId()) + L"-" + std::to_wstring(::GetTickCount64()));
+	ASSERT_TRUE(std::filesystem::create_directory(root));
+	struct Cleanup final {
+		const std::filesystem::path& directory;
+		~Cleanup() {
+			std::error_code error;
+			std::filesystem::remove_all(directory, error);
+			EXPECT_FALSE(error) << error.message();
+		}
+	} cleanup{ root };
+	const auto git = [&](const std::vector<std::wstring>& args) {
+		scm::GitExecutionRequest request;
+		request.workingDirectory = root.wstring();
+		request.arguments = { L"-c", L"user.name=SakuraTest", L"-c", L"user.email=test.invalid",
+			L"-c", L"core.autocrlf=false", L"-c", L"commit.gpgSign=false",
+			L"-c", L"core.hooksPath=" + (root / L"no-hooks").wstring() };
+		request.arguments.insert(request.arguments.end(), args.begin(), args.end());
+		return scm::RunGit(request, nullptr);
+	};
+	ASSERT_TRUE(git({ L"init" }).Succeeded());
+	const auto file = root / L"a.txt";
+	std::ofstream(file) << "committed";
+	ASSERT_TRUE(git({ L"add", L"-f", L"a.txt" }).Succeeded());
+	ASSERT_TRUE(git({ L"commit", L"-m", L"base" }).Succeeded());
+	std::ofstream(file) << "staged";
+	ASSERT_TRUE(git({ L"add", L"-f", L"a.txt" }).Succeeded());
+	std::ofstream(file) << "working";
+	const auto open = [&](const wchar_t* ref, const wchar_t* expected) {
+		const auto uri = scm::BuildGitDiffEndpointUri({ scm::EGitDiffSource::Repository, ref, L"a.txt" }, root.wstring());
+		const auto endpoint = scm::ResolveGitDiffEndpointUri(uri, root.wstring());
+		ASSERT_TRUE(endpoint);
+		const auto bytes = git(scm::BuildGitShowArguments(*endpoint));
+		if (!expected) { EXPECT_FALSE(bytes.Succeeded()); return; }
+		ASSERT_TRUE(bytes.Succeeded()) << bytes.standardError;
+		const auto text = scm::DecodeGitOutput(std::string(bytes.standardOutput.begin(), bytes.standardOutput.end()));
+		ASSERT_EQ(SenpReadonlyStatus::Succeeded, controller->OpenGit(parent, uri, L"a.txt", text,
+			theme::CThemeService::PaletteFor(theme::ThemeMode::Dark), 96,
+			[expected](std::wstring_view value) { return value == expected; }));
+		EXPECT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute("editor.action.selectAll"));
+		EXPECT_EQ(SenpReadonlyCommandStatus::Succeeded, controller->Execute("editor.action.clipboardCopyAction"));
+		EXPECT_EQ(SenpReadonlyCommandStatus::NotApplicable, controller->Execute(command_ids::SaveAll));
+	};
+	ASSERT_NO_FATAL_FAILURE(open(L"HEAD", L"committed"));
+	ASSERT_NO_FATAL_FAILURE(open(L"", L"staged"));
+	std::string contents;
+	std::ifstream(file) >> contents;
+	ASSERT_EQ("working", contents);
+	ASSERT_TRUE(std::filesystem::remove(file));
+	ASSERT_NO_FATAL_FAILURE(open(L"HEAD", L"committed"));
+	ASSERT_NO_FATAL_FAILURE(open(L"missing-revision", nullptr));
+	ASSERT_NO_FATAL_FAILURE(open(L"", L"staged"));
+	EXPECT_FALSE(std::filesystem::exists(file));
 }
 
 TEST_F(SenpReadonlyEditorControllerTest, FailedSurfaceBindingRollsBackTheNewCoreInput)

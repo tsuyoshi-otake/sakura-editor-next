@@ -27,6 +27,7 @@
 #include <ShlObj.h>
 
 #include "window/CEditWnd.h"
+#include "window/WorkbenchSaveAll.h"
 #include "_main/CControlTray.h"
 #include "_main/FailedEditorProcessShutdown.h"
 #include "_main/CCommandLine.h"	/// 2003/1/26 aroka
@@ -73,6 +74,8 @@
 #include "window/CCustomFrameController.h"
 #include "window/DocumentBreadcrumbs.h"
 #include "markdown/CMarkdownPreviewWnd.h"
+#include "tex/TexDocument.h"
+#include "tex/TexPreview.h"
 #include "markdown/MarkdownRemoteImageFetcher.h"
 #include "markdown/MarkdownPreviewLayout.h"
 #include "terminal/window/CTerminalTool.h"
@@ -126,15 +129,20 @@
 #include "workbench/commands/ExplorerCommandArguments.h"
 #include "workbench/commands/ExplorerCommandIds.h"
 #include "workbench/commands/WorkbenchCommandRegistry.h"
+#include "workbench/tasks/FolderTaskCatalogRegistry.h"
 #include "workbench/tasks/TaskProblemCollector.h"
 #include "workbench/commands/WorkbenchContextKeyService.h"
 #include "workbench/outline/COutlineWorkbenchTool.h"
 #include "workbench/editor/CEditDocLegacyEditorBackend.h"
 #include "workbench/editor/CEditorServiceLegacyAdapter.h"
+#include "remote/development/RemoteDevelopment.h"
 #include "workbench/editor/CDiffSurface.h"
 #include "workbench/editor/CEmptyEditorSurface.h"
 #include "workbench/editor/EditorCommandIds.h"
 #include "workbench/editor/SenpReadonlyEditorController.h"
+#include "debug/runtime/LocalDebugService.h"
+#include "debug/window/DebugWorkbenchTool.h"
+#include "workbench/ports/CPortsTool.h"
 #include "workbench/editor/SenpOwnerTextResources.h"
 #include "workbench/editor/SenpReadonlyOwnerTarget.h"
 #include "workbench/SenpWindowExtensions.h"
@@ -712,6 +720,7 @@ constexpr std::array kFallbackRenderableContainers{
 	std::string_view(workbench::layout::ids::viewContainer::Explorer),
 	std::string_view(workbench::layout::ids::viewContainer::Search),
 	std::string_view(workbench::layout::ids::viewContainer::SourceControl),
+	std::string_view(workbench::layout::ids::viewContainer::RunAndDebug),
 	std::string_view(workbench::layout::ids::viewContainer::Extensions),
 };
 
@@ -902,7 +911,66 @@ void ReplaceLocalizedArgument(std::wstring& text, std::wstring_view argument)
 		const std::string_view key{};
 		const UINT resourceId{};
 	};
-	constexpr std::array<TextEntry, 106> kEntries{{
+	static constexpr auto kEntries = std::to_array<TextEntry>({
+		{ "GitRemoteAuthorize", STR_WORKBENCH_GIT_REMOTE_AUTHORIZE },
+		{ "GitRemoteTrust", STR_WORKBENCH_GIT_REMOTE_TRUST },
+		{ "GitRemoteConfirm", STR_WORKBENCH_GIT_REMOTE_CONFIRM },
+		{ "GitRemoteBusy", STR_WORKBENCH_GIT_REMOTE_BUSY },
+		{ "GitRemoteNative", STR_WORKBENCH_GIT_REMOTE_NATIVE },
+		{ "GitRemoteUnknown", STR_WORKBENCH_GIT_REMOTE_UNKNOWN },
+		{ "GitRemoteFailed", STR_WORKBENCH_GIT_REMOTE_FAILED },
+		{ "GitRemoteMissing", STR_WORKBENCH_GIT_REMOTE_MISSING },
+		{ "GitRemoteAuthentication", STR_WORKBENCH_GIT_REMOTE_AUTHENTICATION },
+		{ "GitRemoteSigning", STR_WORKBENCH_GIT_REMOTE_SIGNING },
+		{ "GitRemoteHook", STR_WORKBENCH_GIT_REMOTE_HOOK },
+		{ "GitRemoteUnsupported", STR_WORKBENCH_GIT_REMOTE_UNSUPPORTED },
+		{ "GitRemoteBlocked", STR_WORKBENCH_GIT_REMOTE_BLOCKED },
+		{ "GitRemoteSelect", STR_WORKBENCH_GIT_REMOTE_SELECT },
+		{ "GitRemoteMessage", STR_WORKBENCH_GIT_REMOTE_MESSAGE },
+		{ "GitRemoteHistory", STR_WORKBENCH_GIT_REMOTE_HISTORY },
+		{ "GitRemoteBranches", STR_WORKBENCH_GIT_REMOTE_BRANCHES },
+		{ "GitRemoteBranchName", STR_WORKBENCH_GIT_REMOTE_BRANCH_NAME },
+		{ "GitRemoteStashList", STR_WORKBENCH_GIT_REMOTE_STASH_LIST },
+		{ "GitRemoteStashIndex", STR_WORKBENCH_GIT_REMOTE_STASH_INDEX },
+		{ "GitRemoteStashMessage", STR_WORKBENCH_GIT_REMOTE_STASH_MESSAGE },
+		{ "GitRemoteSubmodules", STR_WORKBENCH_GIT_REMOTE_SUBMODULES },
+		{ "GitRemoteWorktrees", STR_WORKBENCH_GIT_REMOTE_WORKTREES },
+		{ "GitRemoteStageHunk", STR_WORKBENCH_GIT_REMOTE_STAGE_HUNK },
+		{ "GitRemoteUnstageHunk", STR_WORKBENCH_GIT_REMOTE_UNSTAGE_HUNK },
+		{ "GitRemoteHunk", STR_WORKBENCH_GIT_REMOTE_HUNK },
+		{ "GitRemoteEmpty", STR_WORKBENCH_GIT_REMOTE_EMPTY },
+		{ "GitRemoteInvalid", STR_WORKBENCH_GIT_REMOTE_INVALID },
+		{ "GitRemotePushWarning", STR_WORKBENCH_GIT_REMOTE_PUSH_WARNING },
+		{ "GitRemoteOpenHead", STR_WORKBENCH_GIT_REMOTE_OPEN_HEAD },
+		{ "GitRemoteOpenIndex", STR_WORKBENCH_GIT_REMOTE_OPEN_INDEX },
+		{ "GitRemoteNoRevision", STR_WORKBENCH_GIT_REMOTE_NO_REVISION },
+		{ "GitRemoteSyncWarning", STR_WORKBENCH_GIT_REMOTE_SYNC_WARNING },
+		{ "GitRemoteAutoStash", STR_WORKBENCH_GIT_REMOTE_AUTO_STASH },
+		{ "GitRemoteTracking", STR_WORKBENCH_GIT_REMOTE_TRACKING },
+		{ "GitRemotePullChanged", STR_WORKBENCH_GIT_REMOTE_PULL_CHANGED },
+		{ "GitRemoteConflict", STR_WORKBENCH_GIT_REMOTE_CONFLICT },
+		{ "GitRemoteRebaseConflict", STR_WORKBENCH_GIT_REMOTE_REBASE_CONFLICT },
+		{ "GitRemoteSyncPushFailed", STR_WORKBENCH_GIT_REMOTE_SYNC_PUSH_FAILED },
+		{ "GitRemotePullRebase", STR_WORKBENCH_COMMAND_GIT_PULL_REBASE },
+		{ "GitRemoteSync", STR_WORKBENCH_COMMAND_GIT_SYNC },
+		{ "GitRemoteSyncRebase", STR_WORKBENCH_COMMAND_GIT_SYNC_REBASE },
+		{ "GitRemoteCreateBranch", STR_WORKBENCH_GIT_REMOTE_CREATE_BRANCH },
+		{ "GitRemoteStash", STR_WORKBENCH_GIT_REMOTE_STASH },
+		{ "GitRemoteStashApply", STR_WORKBENCH_GIT_REMOTE_STASH_APPLY },
+		{ "GitRemoteStashPop", STR_WORKBENCH_GIT_REMOTE_STASH_POP },
+		{ "GitRemoteNeedRefresh", STR_WORKBENCH_GIT_REMOTE_NEED_REFRESH },
+		{ "GitRemoteStagedOnly", STR_WORKBENCH_GIT_REMOTE_STAGED_ONLY },
+		{ "GitRemoteComplete", STR_WORKBENCH_GIT_REMOTE_COMPLETE },
+		{ "GitRemoteNeeded", STR_WORKBENCH_GIT_REMOTE_NEEDED },
+		{ "GitRemoteHunkList", STR_WORKBENCH_GIT_REMOTE_HUNK_LIST },
+		{ "GitRemoteNoRepository", STR_WORKBENCH_GIT_REMOTE_NO_REPOSITORY },
+		{ "GitRemoteNoStaged", STR_WORKBENCH_GIT_REMOTE_NO_STAGED },
+		{ "GitRemoteReadOnly", STR_WORKBENCH_GIT_REMOTE_READ_ONLY },
+		{ "GitRemoteConnecting", STR_WORKBENCH_GIT_REMOTE_CONNECTING },
+		{ "GitRemoteLoading", STR_WORKBENCH_GIT_REMOTE_LOADING },
+		{ "GitRemoteTruncated", STR_WORKBENCH_GIT_REMOTE_TRUNCATED },
+		{ "GitRemoteUnavailable", STR_WORKBENCH_GIT_REMOTE_UNAVAILABLE },
+		{ "GitRemoteNoChanges", STR_WORKBENCH_GIT_REMOTE_NO_CHANGES },
 		{ "GitRefBranches", STR_WORKBENCH_GIT_REF_BRANCHES },
 		{ "GitRefRemoteBranches", STR_WORKBENCH_GIT_REF_REMOTE_BRANCHES },
 		{ "GitRefTags", STR_WORKBENCH_GIT_REF_TAGS },
@@ -933,6 +1001,8 @@ void ReplaceLocalizedArgument(std::wstring& text, std::wstring_view argument)
 		{ "GitUndoMergeWarning", STR_WORKBENCH_GIT_UNDO_MERGE_WARNING },
 		{ "GitUndoMergeCommit", STR_WORKBENCH_GIT_UNDO_MERGE_COMMIT },
 		{ "GitRebaseUnsupported", STR_WORKBENCH_GIT_REBASE_UNSUPPORTED },
+		{ "GitAutoStashConflict", STR_WORKBENCH_GIT_AUTOSTASH_CONFLICT },
+		{ "GitAutoStashRequiresGit", STR_WORKBENCH_GIT_AUTOSTASH_VERSION },
 		{ "GitNoVerifyDisabled", STR_WORKBENCH_GIT_NO_VERIFY_DISABLED },
 		{ "GitCommitMessage", STR_WORKBENCH_GIT_COMMIT_MESSAGE },
 		{ "GitCommitMessageOnBranch", STR_WORKBENCH_GIT_COMMIT_MESSAGE_ON_BRANCH },
@@ -1009,7 +1079,7 @@ void ReplaceLocalizedArgument(std::wstring& text, std::wstring_view argument)
 		{ "GitScmUntrackedChanges", STR_WORKBENCH_GIT_SCM_UNTRACKED_CHANGES },
 		{ "GitScmOpen", STR_WORKBENCH_GIT_OPEN },
 		{ "GitUnavailable", STR_WORKBENCH_GIT_UNAVAILABLE },
-	}};
+	});
 	for (const auto& entry : kEntries) {
 		if (entry.key != key) continue;
 		auto localized = LocalizedWorkbenchString(entry.resourceId);
@@ -1129,26 +1199,27 @@ void ReplaceLocalizedArgument(std::wstring& text, std::wstring_view argument)
 	return {};
 }
 
-class ScopedWorkingCopyBackendEffect final {
+template<class T>
+class ScopedWorkingCopyValue final {
 public:
-	explicit ScopedWorkingCopyBackendEffect(bool& value) noexcept
+	explicit ScopedWorkingCopyValue(T& value, T current) noexcept
 		: m_value(value)
 		, m_previous(value)
 	{
-		m_value = true;
+		m_value = current;
 	}
 
-	~ScopedWorkingCopyBackendEffect()
+	~ScopedWorkingCopyValue()
 	{
 		m_value = m_previous;
 	}
 
-	ScopedWorkingCopyBackendEffect(const ScopedWorkingCopyBackendEffect&) = delete;
-	ScopedWorkingCopyBackendEffect& operator=(const ScopedWorkingCopyBackendEffect&) = delete;
+	ScopedWorkingCopyValue(const ScopedWorkingCopyValue&) = delete;
+	ScopedWorkingCopyValue& operator=(const ScopedWorkingCopyValue&) = delete;
 
 private:
-	bool& m_value;
-	const bool m_previous;
+	T& m_value;
+	const T m_previous;
 };
 
 class ScopedMouseWheelForward final {
@@ -1717,6 +1788,30 @@ bool CEditWnd::CloseActiveEditorInput()
 	return true;
 }
 
+bool CEditWnd::RemoteInputMatches(std::wstring_view source) const
+{
+	if (!m_editorServiceAdapter || !m_legacyEditorBackend || source.empty()) return false;
+	const auto snapshot = m_editorServiceAdapter->Snapshot();
+	if (snapshot.group.activeInputId != kLegacyEditorInputId) return false;
+	return std::ranges::any_of(snapshot.group.inputs, [&](const auto& input) {
+		const auto& resource = input.descriptor.documentIdentity.resource;
+		return input.descriptor.inputId == kLegacyEditorInputId && resource && resource->ToString() == source;
+	});
+}
+
+bool CEditWnd::AdoptRemoteDestination(std::wstring_view source)
+{
+	// Only the original input can accept the new identity. A tab activated
+	// during the upload must never be replaced by the arriving receipt.
+	if (!RemoteInputMatches(source) || !m_legacyEditorBackend->PrepareFileInput()) return false;
+	const auto snapshot = m_editorServiceAdapter->Snapshot();
+	const auto result = m_editorServiceAdapter->ReplaceInputDocumentWithCurrent({
+		.operationId = NextEditorOperationId("legacy.remote.saveAs"),
+		.expectedModelRevision = snapshot.revision,
+	}, std::string(kLegacyEditorInputId));
+	return result.status == workbench::editor::EEditorOperationStatus::Succeeded;
+}
+
 bool CEditWnd::AdoptLoadedLegacyFile()
 {
 	if (m_editorServiceAdapter == nullptr || m_legacyEditorBackend == nullptr) return false;
@@ -1849,6 +1944,26 @@ bool CEditWnd::CreateUntitledEditorInput()
 	return AdoptLegacyUntitledInput("untitled");
 }
 
+namespace {
+workbench::commands::WorkbenchCommandExecutionResult FileOpenCommandResult(CViewCommander::FileOpenResult result)
+{
+	using Status = workbench::commands::EWorkbenchCommandExecutionStatus;
+	switch (result) {
+	case CViewCommander::FileOpenResult::Succeeded: return { Status::Succeeded, {} };
+	case CViewCommander::FileOpenResult::Cancelled: return { Status::NotApplicable, "file selection was cancelled" };
+	case CViewCommander::FileOpenResult::NotApplicable: return { Status::NotApplicable, "file open was not applicable" };
+	default: return { Status::Failed, "one or more files could not be opened" };
+	}
+}
+
+workbench::commands::WorkbenchCommandExecutionResult ExecuteOpenFileDialogCommand(CViewCommander& commander)
+{
+	CViewCommander::FileOpenResult result{};
+	commander.HandleCommand(F_FILEOPEN, true, 0, 0, 0, 0, &result);
+	return FileOpenCommandResult(result);
+}
+} // namespace
+
 bool CEditWnd::ExecuteWorkbenchEditorCommand(std::string_view commandId)
 {
 	using namespace workbench::editor;
@@ -1857,17 +1972,22 @@ bool CEditWnd::ExecuteWorkbenchEditorCommand(std::string_view commandId)
 		if (routed != SenpReadonlyCommandStatus::NotHandled)
 			return routed == SenpReadonlyCommandStatus::Succeeded;
 	}
+	if (m_remoteWindow && (commandId == command_ids::Save || commandId == command_ids::SaveAll
+		|| commandId == command_ids::SaveAs || commandId == command_ids::Revert
+		|| commandId == command_ids::OpenFolder || commandId == command_ids::OpenFile
+		|| commandId == command_ids::OpenWorkspace || commandId == command_ids::AddRootFolder
+		|| commandId == command_ids::SaveWorkspaceAs || commandId == command_ids::DuplicateWorkspaceInNewWindow)) {
+		return ExecuteRemoteFileCommand(commandId);
+	}
 	if (commandId == command_ids::NewUntitledFile) {
 		if (!HasActiveEditorInput()) return CreateUntitledEditorInput();
 		// The established native command owns the multi-document/new-buffer path
 		// once an editor is active.  Do not turn a recognized stable command into
 		// a no-op simply because the empty-editor helper is not applicable.
-		GetDocument()->HandleCommand(F_FILENEW);
-		return true;
+		return GetDocument()->HandleCommand(F_FILENEW) != FALSE;
 	}
 	if (commandId == command_ids::OpenFile) {
-		GetDocument()->HandleCommand(F_FILEOPEN);
-		return true;
+		return ExecuteOpenFileDialogCommand(GetActiveView().GetCommander()).Succeeded();
 	}
 	if (commandId == command_ids::OpenFolder) {
 		return OpenWorkspaceFolder() == EOpenWorkspaceFolderResult::Succeeded;
@@ -1898,10 +2018,7 @@ bool CEditWnd::ExecuteWorkbenchEditorCommand(std::string_view commandId)
 		return ExecuteActiveWorkingCopyCommand(commandId);
 	}
 	if (commandId == command_ids::SaveAll) {
-		// The existing control-process fan-out remains the implementation, but it
-		// is reachable only through this one stable registry executor.
-		GetDocument()->HandleCommand(F_FILESAVEALL);
-		return true;
+		return SaveAllWorkbenchEditors().Succeeded();
 	}
 	if (commandId == command_ids::CloseWindow) {
 		GetDocument()->HandleCommand(F_WINCLOSE);
@@ -1970,15 +2087,88 @@ void CEditWnd::ConfigureCustomFrameActions()
 	});
 }
 
+workbench::commands::WorkbenchCommandExecutionResult CEditWnd::SaveAllWorkbenchEditors()
+{
+	using Status = workbench::commands::EWorkbenchCommandExecutionStatus;
+	using workbench::window::SaveReply;
+	if (m_senpReadonlyEditors && m_senpReadonlyEditors->IsGitActive()) {
+		return { Status::NotApplicable, "read-only Git revision" };
+	}
+	if (m_remoteWindow) {
+		return { ExecuteRemoteFileCommand(workbench::editor::command_ids::SaveAll)
+			? Status::Succeeded : Status::NotApplicable, {} };
+	}
+	if (m_saveAllInProgress || m_workingCopyBackendEffectInProgress) {
+		return { Status::Failed, "save already in progress" };
+	}
+	ScopedWorkingCopyValue saving(m_saveAllInProgress, true);
+	const auto& tabs = m_pShareData->m_Common.m_sTabBar;
+	SaveReply reply;
+	if (!tabs.m_bDispTabWnd || tabs.m_bDispTabWndMultiWin) {
+		// Independent windows can share a legacy group number.
+		reply = static_cast<SaveReply>(SaveDirtyWorkbenchEditor());
+	} else {
+		EditNode* nodes = nullptr;
+		const int count = CAppNodeManager::getInstance()->GetOpenedWindowArr(&nodes, FALSE);
+		const std::unique_ptr<EditNode[]> owner(nodes);
+		if (count <= 0) return { Status::Failed, "no editor group for save all" };
+		reply = workbench::window::SaveMergedTabs({ nodes, static_cast<size_t>(count) }, GetHwnd(),
+			[](HWND window) {
+				DWORD processId = 0;
+				::GetWindowThreadProcessId(window, &processId);
+				return processId;
+			},
+			[this](const workbench::window::SaveTarget& target) {
+				if (target.window == GetHwnd()) return static_cast<SaveReply>(SaveDirtyWorkbenchEditor());
+				// A Save As dialog can legitimately wait for user input. Allow its
+				// modal loop to run, but fail on a hung or destroyed receiver.
+				DWORD_PTR result = 0;
+				if (!::SendMessageTimeoutW(target.window, MYWM_WORKBENCH_SAVE_DIRTY,
+					target.group, target.processId, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG | SMTO_ERRORONEXIT,
+					5000, &result)) return SaveReply::Failed;
+				return static_cast<SaveReply>(result);
+			});
+	}
+	if (reply == SaveReply::SavedOrClean) return { Status::Succeeded, {} };
+	if (reply == SaveReply::Cancelled) return { Status::NotApplicable, "save all cancelled" };
+	return { Status::Failed, "save all did not complete" };
+}
+
+LRESULT CEditWnd::SaveDirtyWorkbenchEditor()
+{
+	using workbench::window::SaveReply;
+	using workbench::editor::EEditorWorkingCopyOperationStatus;
+	if (m_senpReadonlyEditors && m_senpReadonlyEditors->IsGitActive()) {
+		return static_cast<LRESULT>(SaveReply::SavedOrClean);
+	}
+	// An empty group or a pristine Untitled input needs no Save As dialog.
+	if (!GetDocument()->m_cDocEditor.IsModified()) return static_cast<LRESULT>(SaveReply::SavedOrClean);
+	const auto result = ExecuteActiveWorkingCopyOperation(workbench::editor::command_ids::SaveAll);
+	if (result.status == EEditorWorkingCopyOperationStatus::Cancelled) return static_cast<LRESULT>(SaveReply::Cancelled);
+	return static_cast<LRESULT>(result.status == EEditorWorkingCopyOperationStatus::Succeeded
+		&& !GetDocument()->m_cDocEditor.IsModified() ? SaveReply::SavedOrClean : SaveReply::Failed);
+}
+
 bool CEditWnd::ExecuteActiveWorkingCopyCommand(
-	std::string_view commandId, bool suppressCloseConfirmation, bool disposeWindow)
+	std::string_view commandId, bool suppressCloseConfirmation, CloseTarget target)
 {
 	const auto result = ExecuteActiveWorkingCopyOperation(
-		commandId, {}, std::nullopt, suppressCloseConfirmation, disposeWindow);
+		commandId, {}, std::nullopt, suppressCloseConfirmation, target);
 	if (result.status == workbench::editor::EEditorWorkingCopyOperationStatus::Succeeded) return true;
 	return result.status == workbench::editor::EEditorWorkingCopyOperationStatus::NotApplicable
 		&& commandId == workbench::editor::command_ids::Save
 		&& result.workingCopy && result.workingCopy->identity.resource.has_value();
+}
+
+bool CEditWnd::ReopenWorkingCopy(ECodeType encoding)
+{
+	using namespace workbench::editor;
+	std::optional<std::string> decoder;
+	if (TryCanonicalEncodingId(encoding, decoder) && decoder &&
+		ExecuteActiveWorkingCopyOperation(command_ids::Revert, {}, std::nullopt, false, CloseTarget::Editor,
+			std::move(decoder)).status == EEditorWorkingCopyOperationStatus::Succeeded) return true;
+	m_cStatusBar.SetStatusText(0, SBT_NOBORDERS, LocalizedWorkbenchString(STR_WORKBENCH_COMMAND_REVERT_FAILED).c_str());
+	return false;
 }
 
 workbench::editor::EditorWorkingCopyOperationResult CEditWnd::ExecuteActiveWorkingCopyOperation(
@@ -1986,7 +2176,8 @@ workbench::editor::EditorWorkingCopyOperationResult CEditWnd::ExecuteActiveWorki
 	const workbench::editor::EditorWorkingCopySaveOptions& saveOptions,
 	std::optional<workbench::editor::EditorDocumentIdentity> targetIdentity,
 	bool suppressCloseConfirmation,
-	bool disposeWindow)
+	CloseTarget target,
+	std::optional<std::string> revertEncodingId)
 {
 	using namespace workbench::editor;
 	using namespace workbench::editor::persistence;
@@ -2004,15 +2195,12 @@ workbench::editor::EditorWorkingCopyOperationResult CEditWnd::ExecuteActiveWorki
 			.coreRevision = snapshot.revision,
 		};
 	}
-	const auto completionToken = m_workingCopyLifecycleBridge
-		? m_workingCopyLifecycleBridge->CaptureCurrentCompletionToken() : std::nullopt;
-
-	const auto operation = EditorWorkingCopyOperationMetadata{
-		.operationId = NextEditorOperationId("workbench.working-copy"),
-		.expectedModelRevision = snapshot.revision,
-	};
-	const auto activeInput = std::ranges::find_if(snapshot.group.inputs, [&snapshot](const auto& candidate) {
-		return candidate.descriptor.inputId == *snapshot.group.activeInputId;
+	// A read-only SENP tab may cover the one writable native document.
+	// Save All must leave that tab selected and never save under its identity.
+	const bool saveAll = commandId == command_ids::SaveAll;
+	const bool retained = saveAll && m_senpReadonlyEditors && m_senpReadonlyEditors->IsReadonlyActive();
+	const auto activeInput = std::ranges::find_if(snapshot.group.inputs, [&](const auto& candidate) {
+		return candidate.descriptor.inputId == (retained ? kLegacyEditorInputId : *snapshot.group.activeInputId);
 	});
 	if (activeInput == snapshot.group.inputs.end()) {
 		return {
@@ -2021,12 +2209,48 @@ workbench::editor::EditorWorkingCopyOperationResult CEditWnd::ExecuteActiveWorki
 			.coreRevision = snapshot.revision,
 		};
 	}
+	if (saveAll) commandId = command_ids::Save;
+	const auto& inputId = activeInput->descriptor.inputId;
+	auto revision = snapshot.revision;
+	const bool revert = commandId == command_ids::Revert;
+	if (revert && !BuildWorkbenchEditorCommandContext().activeEditorCanRevert) {
+		return { .status = EEditorWorkingCopyOperationStatus::Unsupported,
+			.reason = EEditorWorkingCopyOperationReason::BackendUnsupported, .coreRevision = revision };
+	}
+	if ((commandId == command_ids::Save || commandId == command_ids::SaveAs || revert)
+		&& GetDocument()->m_cDocEditor.IsModified()) {
+		// A native edit can precede any Editor Core document-state update.
+		// Publish that dirty transition before Save can take its clean no-op.
+		const auto document = std::ranges::find(snapshot.documents, activeInput->documentKey,
+			&EditorDocumentSnapshot::documentKey);
+		if (document == snapshot.documents.end() || (!document->dirty
+			&& document->documentRevision == (std::numeric_limits<std::uint64_t>::max)())) {
+			return { .status = EEditorWorkingCopyOperationStatus::Failed,
+				.reason = EEditorWorkingCopyOperationReason::InvalidInput, .coreRevision = revision };
+		}
+		if (!document->dirty) {
+			const auto dirty = m_workingCopyCoordinator->SetDirty({
+				.operation = { .operationId = NextEditorOperationId("legacy.dirty"), .expectedModelRevision = revision },
+				.inputId = inputId, .version = document->documentRevision + 1 });
+			if (dirty.status != EEditorWorkingCopyOperationStatus::Succeeded) return dirty;
+			revision = dirty.coreRevision;
+		}
+	}
+	const auto completionToken = m_workingCopyLifecycleBridge
+		? m_workingCopyLifecycleBridge->CaptureCurrentCompletionToken() : std::nullopt;
+	const auto operation = EditorWorkingCopyOperationMetadata{
+		.operationId = NextEditorOperationId("workbench.working-copy"),
+		.expectedModelRevision = revision,
+	};
 	// An Untitled/opaque input has no native file target.  Stable Save therefore
 	// takes the same target-acquisition route as Save As even when it is clean.
 	const bool saveRequiresTarget = !activeInput->descriptor.documentIdentity.resource.has_value();
 	const bool saveAsOperation = commandId == command_ids::SaveAs
 		|| (commandId == command_ids::Save && saveRequiresTarget
 			&& saveOptions.targetPolicy == EEditorWorkingCopySaveTargetPolicy::AcquireIfMissing);
+	const bool closingDirtyRemote = commandId == command_ids::CloseActiveEditor
+		&& GetDocument()->IsRemoteDocument() && !suppressCloseConfirmation
+		&& (GetDocument()->m_cDocEditor.IsModified() || GetDocument()->m_cDocFile.IsChgCodeSet());
 	if (commandId == command_ids::CloseActiveEditor && m_workingCopyLifecycleBridge) {
 		// Persist the latest accepted dirty generation before the native prompt can
 		// synchronously save, discard, cancel, or destroy the backing document.
@@ -2037,32 +2261,33 @@ workbench::editor::EditorWorkingCopyOperationResult CEditWnd::ExecuteActiveWorki
 		// Save and close may synchronously notify the native listener.  The core is
 		// committed only after that backend effect returns, so OnAfterSave must not
 		// adopt/synchronize a speculative legacy identity in the interim.
-		ScopedWorkingCopyBackendEffect backendEffect(m_workingCopyBackendEffectInProgress);
+		ScopedWorkingCopyValue backendEffect(m_workingCopyBackendEffectInProgress, true);
 		if (commandId == command_ids::Save && !saveAsOperation) {
 			result = m_workingCopyCoordinator->Save({
 				.operation = operation,
-				.inputId = *snapshot.group.activeInputId,
+				.inputId = inputId,
 				.options = saveOptions,
 			});
 		}
 		else if (saveAsOperation) {
 			result = m_workingCopyCoordinator->SaveAs({
 				.operation = operation,
-				.inputId = *snapshot.group.activeInputId,
+				.inputId = inputId,
 				.targetIdentity = std::move(targetIdentity),
 				.options = saveOptions,
 			});
 		}
-		else if (commandId == command_ids::Revert) {
-			// The current backend returns Unsupported without touching the live document.
-			result = m_workingCopyCoordinator->Revert({ .operation = operation, .inputId = *snapshot.group.activeInputId });
+		else if (revert) {
+			result = m_workingCopyCoordinator->Revert({ .operation = operation, .inputId = inputId,
+				.encodingId = std::move(revertEncodingId) });
 		}
 		else if (commandId == command_ids::CloseActiveEditor) {
+			ScopedWorkingCopyValue closing(m_closeTarget, target);
 			result = m_workingCopyCoordinator->Close({
 				.operation = operation,
 				.inputId = *snapshot.group.activeInputId,
 				.suppressConfirmation = suppressCloseConfirmation,
-				.disposition = disposeWindow
+				.disposition = target != CloseTarget::Editor
 					? EEditorWorkingCopyCloseDisposition::DisposeWindow
 					: EEditorWorkingCopyCloseDisposition::InitializeEmptyDocument,
 			});
@@ -2077,14 +2302,27 @@ workbench::editor::EditorWorkingCopyOperationResult CEditWnd::ExecuteActiveWorki
 	}
 
 	if (result.status == EEditorWorkingCopyOperationStatus::Succeeded) {
+		if (closingDirtyRemote) DiscardRemoteRecovery();
 		if (commandId == command_ids::CloseActiveEditor && m_legacyEditorBackend != nullptr) {
 			// CommitClose has reset the legacy document.  Its old read-only adoption
 			// candidate must not survive the authoritative core input removal.
 			m_legacyEditorBackend->ClearInput();
 		}
+		if (revert) {
+			// Only an accepted swap invalidates view history and selection.
+			ClearViewCaretPosInfo();
+			InitAllViews(true);
+			m_cDlgFuncList.NotifyDocModification();
+			UpdateMarkdownPreviewIfNeeded();
+			m_cTabWnd.RefreshDocumentActionState();
+			Views_RedrawAll();
+			UpdateCaption();
+			GetActiveView().GetCaret().ShowCaretPosInfo();
+		}
 		ApplyEditorCoreSnapshot(m_editorServiceAdapter->Snapshot());
 		if (completionToken && m_workingCopyLifecycleBridge) {
-			if (commandId == command_ids::CloseActiveEditor) {
+			if (commandId == command_ids::CloseActiveEditor || revert) {
+				// Revert retires the old content generation, like discarding on close.
 				(void)m_workingCopyLifecycleBridge->CompletePreClose(*completionToken);
 			}
 			else if (commandId == command_ids::Save || commandId == command_ids::SaveAs) {
@@ -2097,7 +2335,7 @@ workbench::editor::EditorWorkingCopyOperationResult CEditWnd::ExecuteActiveWorki
 		return result;
 	}
 	// A clean Save is a successfully handled no-op.  Cancellation, failure,
-	// conflict, and the intentionally unsupported Revert remain observable to
+	// and conflict remain observable to
 	// the caller as false and do not trigger legacy fallback work.
 	const bool cleanSave = result.status == EEditorWorkingCopyOperationStatus::NotApplicable
 		&& commandId == command_ids::Save && !saveRequiresTarget;
@@ -2115,6 +2353,34 @@ SWorkingCopyFunctionDispatchResult CEditWnd::TryExecuteWorkingCopyFileCommand(
 	if (m_workingCopyCoordinator == nullptr || m_editorServiceAdapter == nullptr) return dispatch;
 
 	const auto baseCode = static_cast<EFunctionCode>(static_cast<int>(request.FunctionCode()) & 0xffff);
+	if (m_senpReadonlyEditors && m_senpReadonlyEditors->IsGitActive()) {
+		// Also fence native accelerators and macro dispatch that bypass the
+		// palette. The hidden writable document is never a Git tab's target.
+		const auto code = static_cast<int>(baseCode);
+		if (baseCode == F_FILECLOSE || baseCode == F_CLOSE_ACTIVE_EDITOR) {
+			dispatch.SetHandled(true);
+			dispatch.SetLegacyResult(ExecuteWorkbenchEditorCommand(command_ids::CloseActiveEditor));
+			return dispatch;
+		}
+		if ((code >= F_FILESAVE && code <= F_PROPERTY_FILE && baseCode != F_FILENEW_NEWWINDOW
+				&& baseCode != F_FILEOPEN_DROPDOWN)
+			|| (code >= F_WCHAR && code <= F_FUNCLIST_PREV)
+			|| (code >= F_CHGMOD_INS && code <= F_CANCEL_MODE)) {
+			dispatch.SetHandled(true);
+			dispatch.SetLegacyResult(FALSE);
+			return dispatch;
+		}
+	}
+	if (m_remoteWindow && (baseCode == F_FILESAVE || baseCode == F_FILESAVE_QUIET
+		|| baseCode == F_FILESAVEAS_DIALOG || baseCode == F_FILESAVEAS || baseCode == F_FILESAVECLOSE)) {
+		dispatch.SetHandled(true);
+		// F_FILESAVEAS carries a Windows path. Only the explicit picker
+		// command may acquire a destination from a Linux workspace.
+		dispatch.SetLegacyResult((baseCode == F_FILESAVE && ExecuteRemoteFileCommand(command_ids::Save))
+			|| (baseCode == F_FILESAVEAS_DIALOG && ExecuteRemoteFileCommand(command_ids::SaveAs))
+			|| (baseCode == F_FILESAVECLOSE && SaveRemote(CloseTarget::TabWindow, false)));
+		return dispatch;
+	}
 	switch (baseCode) {
 	case F_FILESAVE:
 	case F_FILESAVEAS_DIALOG:
@@ -2363,9 +2629,11 @@ void CEditWnd::ApplyEditorCoreSnapshot(
 	if (restoreMaximizedPanel) m_bottomWorkbenchMaximized = false;
 	const bool showDocumentTabs = hasActiveInput && !m_bottomWorkbenchMaximized;
 	const bool documentTabVisibilityChanged = previousShowDocumentTabs != showDocumentTabs;
+	const bool readonlyChanged = readonlyActive != m_presentedReadonlyEditor;
 	const bool presentationChanged = !m_editorCorePresentationInitialized
-		|| m_hasActiveEditorInput != hasActiveInput || activeEditorChanged || restoreMaximizedPanel;
+		|| m_hasActiveEditorInput != hasActiveInput || activeEditorChanged || restoreMaximizedPanel || readonlyChanged;
 	m_hasActiveEditorInput = hasActiveInput;
+	m_presentedReadonlyEditor = readonlyActive;
 	m_presentedEditorInputId = snapshot.group.activeInputId;
 	m_presentedEditorDocumentKey = std::move(activeDocumentKey);
 	m_editorCorePresentationInitialized = true;
@@ -2385,17 +2653,26 @@ void CEditWnd::ApplyEditorCoreSnapshot(
 		(void)m_senpReadonlyEditors->Apply(restoreFocus && editorOwnedFocus && !m_pPrintPreview);
 		try {
 			const auto readonlyInputs = m_senpReadonlyEditors->Workbench().Inputs();
-			if (readonlyInputs.empty()) {
+			const bool remoteInput = GetDocument() && GetDocument()->IsRemoteDocument();
+			if (readonlyInputs.empty() && !remoteInput) {
 				m_cTabWnd.ClearEditorProjection();
 			} else {
-				const auto legacyTitle = m_cTabWnd.GetCurrentProcessTabTitle();
 				std::vector<EditorTabProjectionItem> tabs;
 				tabs.reserve(snapshot.group.inputs.size());
 				for (const auto& input : snapshot.group.inputs) {
 					if (const auto own = m_senpReadonlyEditors->Workbench().Find(input.descriptor.inputId)) {
 						tabs.push_back({ own->inputId, own->title, own->title });
 					} else if (input.descriptor.inputId == kLegacyEditorInputId) {
-						tabs.push_back({ input.descriptor.inputId, legacyTitle, legacyTitle });
+						if (remoteInput) {
+							const auto& uri = GetDocument()->GetRemoteResourceUri();
+							const auto parsed = platform::uri::Uri::Parse(uri);
+							if (!parsed) break;
+							const auto& path = parsed.value->Path();
+							tabs.push_back({ input.descriptor.inputId, path.substr(path.rfind(L'/') + 1), uri });
+						} else {
+							const auto title = m_cTabWnd.GetCurrentProcessTabTitle();
+							tabs.push_back({ input.descriptor.inputId, title, title });
+						}
 					}
 				}
 				if (tabs.size() != snapshot.group.inputs.size()
@@ -2433,9 +2710,10 @@ void CEditWnd::ApplyEditorCoreSnapshot(
 		}
 		if (splitter != nullptr && !m_pPrintPreview && !m_senpReadonlyEditors) ::ShowWindow(splitter, SW_SHOWNA);
 		if (const HWND minimap = m_cMiniMapView.GetHwnd(); minimap != nullptr && !m_pPrintPreview && !readonlyActive) {
-			::ShowWindow(minimap, SW_SHOWNA);
+			::ShowWindow(minimap, m_markdownPreviewCommandState.ReplacesSource() ? SW_HIDE : SW_SHOWNA);
 		}
 		if (readonlyActive) {
+			if (readonlyChanged) ClearDocumentStatus();
 			m_markdownPreviewCommandState.Reset();
 			m_markdownPreviewVisible = false;
 			m_markdownPreviewDirty = false;
@@ -2447,7 +2725,7 @@ void CEditWnd::ApplyEditorCoreSnapshot(
 		m_markdownPreviewCommandState.Reset();
 		m_markdownPreviewVisible = false;
 		m_markdownPreviewDirty = false;
-		m_markdownPreviewRevision = -1;
+		m_markdownPreviewRevision.reset();
 		m_markdownPreviewDivider = {};
 		if (m_markdownPreview) m_markdownPreview->Show(false);
 		if (splitter != nullptr) ::ShowWindow(splitter, SW_HIDE);
@@ -2465,7 +2743,9 @@ void CEditWnd::ApplyEditorCoreSnapshot(
 
 	UpdateCaption();
 	m_cTabWnd.RefreshDocumentActionState();
-	if (documentTabVisibilityChanged) {
+	// The retained document's minimap has its own column. Recompute the
+	// editor rectangle even when both inputs already had a tab.
+	if (documentTabVisibilityChanged || readonlyChanged) {
 		if (const HWND window = GetHwnd(); ::IsWindow(window)) {
 			RECT client{};
 			::GetClientRect(window, &client);
@@ -2474,6 +2754,9 @@ void CEditWnd::ApplyEditorCoreSnapshot(
 		}
 	}
 
+	if (readonlyChanged && ShowsDocumentEditor() && GetAllViewCount() > 0 && !m_pPrintPreview) {
+		GetActiveView().GetCaret().ShowCaretPosInfo();
+	}
 	if (!restoreFocus || !editorOwnedFocus || m_pPrintPreview) return;
 	if (hasActiveInput && m_senpReadonlyEditors) {
 		(void)m_senpReadonlyEditors->Apply(true);
@@ -2962,7 +3245,51 @@ bool CEditWnd::InitializeWorkbench()
 		return false;
 	};
 	auto& settings = m_pShareData->m_Common.m_sWorkbench;
-	m_viewContainerPages = std::make_shared<workbench::viewcontainer::CViewContainerPages>(m_cDlgFuncList);
+	m_debugService = std::make_unique<debug::runtime::LocalDebugService>();
+	m_runAndDebug = std::make_unique<debug::window::DebugWorkbenchTool>(
+		*m_debugService, debug::window::DebugSurface::RunAndDebug);
+	m_debugConsole = std::make_unique<debug::window::DebugWorkbenchTool>(
+		*m_debugService, debug::window::DebugSurface::Console);
+	m_portsTool = std::make_unique<workbench::ports::CPortsTool>();
+	m_runAndDebug->SetLaunchSource([this]() {
+		debug::window::DebugLaunchContext source;
+		try {
+			if (HasActiveEditorInput() && !(m_senpReadonlyEditors && m_senpReadonlyEditors->IsReadonlyActive())) {
+				source.activeFile = GetDocument()->m_cDocFile.GetFilePath();
+				source.line = 1 + static_cast<int>(Int(GetActiveView().GetCaret().GetCaretLogicPos().y));
+			}
+			const auto workspace = m_workbenchRuntime->WorkspaceContext().Snapshot();
+			const config::WorkspaceFolderDescriptor* target = nullptr;
+			for (const auto& folder : workspace.folders) {
+				const auto path = folder.uri.ToWindowsPath();
+				if (!path || path.value->empty()) continue;
+				if (workspace.folders.size() > 1 && (source.activeFile.empty()
+					|| workbench::explorer::BuildExplorerRelativePathLabel(*path.value, source.activeFile)
+						== source.activeFile)) continue;
+				if (source.workspaceFolder.size() < path.value->size()) {
+					target = &folder;
+					source.workspaceFolder = *path.value;
+				}
+			}
+			if (target) {
+				debug::launch::CLaunchConfigurationCatalog catalog;
+				const auto document = m_workbenchRuntime->WorkspaceArtifacts().Launch(target->uri);
+				if (document.document && catalog.Apply(document).Succeeded()) {
+					auto snapshot = catalog.Snapshot();
+					if (snapshot.catalog) source.configurations = std::move(snapshot.catalog->configurations);
+				}
+			}
+		} catch (const std::exception&) {
+			source.configurations.clear();
+		}
+		if (source.configurations.empty()) source.diagnostic = LocalizedWorkbenchString(STR_WORKBENCH_DEBUG_FOLDER);
+		return source;
+	});
+	m_runAndDebug->SetOpenLocation([this](std::wstring_view path, int line) {
+		if (line > 0) OpenDocumentAtMarkerPosition(path, static_cast<std::uint32_t>(line - 1), 0);
+	});
+	m_viewContainerPages = std::make_shared<workbench::viewcontainer::CViewContainerPages>(
+		m_cDlgFuncList, m_runAndDebug.get());
 	const auto contributionSnapshot = m_workbenchRuntime->Contributions().Snapshot();
 	const std::array hostViewProviders{
 		workbench::viewcontainer::HostViewProviderDescriptor{
@@ -2972,6 +3299,10 @@ bool CEditWnd::InitializeWorkbench()
 			.factoryForContainer = [this](std::string_view)
 				-> workbench::viewcontainer::ViewContainerPageFactory { return [this]() {
 				workbench::projects::ProjectsPageOptions options;
+				options.connectedRemote = [this]() -> std::optional<remote::RemoteProjectIdentity> {
+					if (auto current = ConnectedRemote()) return *current;
+					return std::nullopt;
+				};
 				options.projects = [this]()
 					-> std::optional<std::vector<workbench::projects::ProjectEntry>> {
 					if (m_workbenchRuntime == nullptr) {
@@ -3010,6 +3341,12 @@ bool CEditWnd::InitializeWorkbench()
 				options.activateProject = [this](
 					const workbench::projects::ProjectEntry& project, const bool thisWindow) {
 					if (GetHwnd() == nullptr) return workbench::projects::EProjectsActivationStatus::Failed;
+					if (!thisWindow && project.remoteIdentity) {
+						return ConnectRemoteFolder(&*project.remoteIdentity, false)
+							? workbench::projects::EProjectsActivationStatus::FocusedCurrentWindow
+							: workbench::projects::EProjectsActivationStatus::Failed;
+					}
+					if (!thisWindow && m_remoteWindow) return workbench::projects::EProjectsActivationStatus::Failed;
 					if (thisWindow) {
 						if (::IsIconic(GetHwnd())) ::ShowWindow(GetHwnd(), SW_RESTORE);
 						::SetForegroundWindow(GetHwnd());
@@ -3158,7 +3495,7 @@ bool CEditWnd::InitializeWorkbench()
 					if (projects == nullptr) {
 						return workbench::projects::EProjectsRemovalStatus::Failed;
 					}
-					const auto removed = projects->Remove(project.uri);
+					const auto removed = projects->Remove(project);
 					return removed.outcome == workbench::projects::EProjectCatalogOutcome::Succeeded
 						? workbench::projects::EProjectsRemovalStatus::Removed
 						: workbench::projects::EProjectsRemovalStatus::Failed;
@@ -3173,9 +3510,7 @@ bool CEditWnd::InitializeWorkbench()
 					if (projects == nullptr) {
 						return workbench::projects::EProjectsMoveStatus::Failed;
 					}
-					const std::optional<platform::uri::Uri> beforeUri = before
-						? std::optional<platform::uri::Uri>(before->uri) : std::nullopt;
-					const auto moved = projects->Move(project.uri, beforeUri);
+					const auto moved = projects->Move(project, before);
 					return moved.outcome == workbench::projects::EProjectCatalogOutcome::Succeeded
 						? workbench::projects::EProjectsMoveStatus::Moved
 						: workbench::projects::EProjectsMoveStatus::Failed;
@@ -3266,7 +3601,7 @@ bool CEditWnd::InitializeWorkbench()
 		});
 	}
 	const auto workspaceRoot = GetSemanticWorkspaceRoot();
-	m_explorerTool->SetRoot(workspaceRoot);
+	ProjectExplorerFolders(workspaceRoot);
 	m_scmTool->SetRoot(workspaceRoot);
 	m_repositoryStatusService = std::make_unique<workbench::scm::CGitHubRepositoryStatusService>(
 		[window = GetHwnd()]() { ::PostMessageW(window, MYWM_WORKBENCH_REPOSITORY_STATUS_CHANGED, 0, 0); });
@@ -3443,6 +3778,7 @@ bool CEditWnd::InitializeWorkbench()
 	auto bottomPanelTool = std::make_unique<workbench::panel::CBottomPanelTool>(
 		std::move(terminalDependencies), m_viewContainerPages);
 	m_bottomPanelTool = bottomPanelTool.get();
+	bottomPanelTool->SetAuxiliaryTools(m_debugConsole.get(), m_portsTool.get());
 	m_terminalTool = bottomPanelTool->Terminal();
 	bottomPanelTool->SetContainerSelectionCallback(
 		[this](const std::string_view containerId) {
@@ -3469,6 +3805,9 @@ bool CEditWnd::InitializeWorkbench()
 	// them into one posted reprojection.
 	m_terminalTool->SetAgentPresenceSink([this]() {
 		if (m_projectsAgentsListener) m_projectsAgentsListener();
+	});
+	m_terminalTool->SetTaskFailureRevealSink([this]() {
+		(void)ActivateBuiltinWorkbenchView(workbench::layout::ids::view::Terminal, false);
 	});
 	ApplyTerminalShortcutPresetSetting();
 	ApplyTerminalScrollbackSetting();
@@ -3686,11 +4025,13 @@ bool CEditWnd::InitializeWorkbench()
 						workbench::commands::EWorkbenchCommandExecutionStatus::Failed, "new window could not be started" };
 			},
 			.openFile = [this]() {
-				return ExecuteWorkbenchEditorCommand(workbench::editor::command_ids::OpenFile)
-					? workbench::commands::WorkbenchCommandExecutionResult{
-						workbench::commands::EWorkbenchCommandExecutionStatus::Succeeded, {} }
-					: workbench::commands::WorkbenchCommandExecutionResult{
-						workbench::commands::EWorkbenchCommandExecutionStatus::Failed, "file picker could not be opened" };
+				return ExecuteOpenFileDialogCommand(GetActiveView().GetCommander());
+			},
+			.remoteOpenFile = [this]() -> workbench::commands::WorkbenchCommandExecutionResult {
+				using Status = workbench::commands::EWorkbenchCommandExecutionStatus;
+				if (m_remoteWindow && ExecuteWorkbenchEditorCommand(workbench::editor::command_ids::OpenFile))
+					return { Status::Succeeded, {} };
+				return { Status::NotApplicable, "remote Open File unavailable or cancelled" };
 			},
 			.openWorkspace = [this]() {
 				switch (OpenWorkspaceConfiguration()) {
@@ -3796,12 +4137,22 @@ bool CEditWnd::InitializeWorkbench()
 					: workbench::commands::WorkbenchCommandExecutionResult{
 						workbench::commands::EWorkbenchCommandExecutionStatus::Failed, "active editor save as failed" };
 			},
-			.saveAll = [this]() {
-				return ExecuteWorkbenchEditorCommand(workbench::editor::command_ids::SaveAll)
-					? workbench::commands::WorkbenchCommandExecutionResult{
-						workbench::commands::EWorkbenchCommandExecutionStatus::Succeeded, {} }
-					: workbench::commands::WorkbenchCommandExecutionResult{
-						workbench::commands::EWorkbenchCommandExecutionStatus::Failed, "save all dispatch failed" };
+			.remoteSaveAs = [this]() -> workbench::commands::WorkbenchCommandExecutionResult {
+				using Status = workbench::commands::EWorkbenchCommandExecutionStatus;
+				if (m_remoteWindow && ExecuteWorkbenchEditorCommand(workbench::editor::command_ids::SaveAs)) {
+					return { Status::Succeeded, {} };
+				}
+				return { Status::NotApplicable, "remote Save As unavailable or cancelled" };
+			},
+			.saveAll = [this]() { return SaveAllWorkbenchEditors(); },
+			.revert = [this]() -> workbench::commands::WorkbenchCommandExecutionResult {
+				using Status = workbench::commands::EWorkbenchCommandExecutionStatus;
+				if (ExecuteWorkbenchEditorCommand(workbench::editor::command_ids::Revert)) {
+					return { Status::Succeeded, {} };
+				}
+				m_cStatusBar.SetStatusText(0, SBT_NOBORDERS,
+					LocalizedWorkbenchString(STR_WORKBENCH_COMMAND_REVERT_FAILED).c_str());
+				return { Status::Failed, "active editor revert failed" };
 			},
 			.closeActiveEditor = [this]() {
 				return ExecuteWorkbenchEditorCommand(workbench::editor::command_ids::CloseActiveEditor)
@@ -3919,6 +4270,15 @@ bool CEditWnd::InitializeWorkbench()
 					: workbench::commands::WorkbenchCommandExecutionResult{
 						workbench::commands::EWorkbenchCommandExecutionStatus::Failed, "output layout command failed" };
 			},
+			.remoteMenu = [this]() -> workbench::commands::WorkbenchCommandExecutionResult {
+				using Status = workbench::commands::EWorkbenchCommandExecutionStatus;
+				return { ShowRemoteMenu() ? Status::Succeeded : Status::NotApplicable, {} };
+			},
+			.debugCommand = [this](std::string_view id) -> workbench::commands::WorkbenchCommandExecutionResult {
+				using Status = workbench::commands::EWorkbenchCommandExecutionStatus;
+				if (ExecuteDebugCommand(id)) return { Status::Succeeded, {} };
+				return { Status::Failed, "debug command could not run" };
+			},
 			.selectTheme = [this]() {
 				return ShowColorThemePicker()
 					? workbench::commands::WorkbenchCommandExecutionResult{
@@ -3941,6 +4301,8 @@ bool CEditWnd::InitializeWorkbench()
 				return workbench::commands::WorkbenchCommandExecutionResult{
 					workbench::commands::EWorkbenchCommandExecutionStatus::Succeeded, {} };
 			},
+			.texBuild = [this]() { return ExecuteTexCommand(true); },
+			.texView = [this]() { return ExecuteTexCommand(false); },
 			.markdownShowPreview = [this]() {
 				return ExecuteMarkdownPreviewCommand(markdown::MarkdownPreviewCommand::ShowPreview);
 			},
@@ -3988,6 +4350,12 @@ bool CEditWnd::InitializeWorkbench()
 						"URI-based vscode.openFolder is not supported" };
 				}
 				return ExecuteOpenWorkspaceFolderCommand();
+			},
+			.remoteVscodeOpen = [this](std::string_view argumentsJson) {
+				return ExecuteRemoteOpenCommand(argumentsJson);
+			},
+			.remoteVscodeDiff = [this](std::string_view argumentsJson) {
+				return ExecuteRemoteDiffCommand(argumentsJson);
 			},
 		});
 		if (!registration.Succeeded()) {
@@ -4075,6 +4443,13 @@ bool CEditWnd::InitializeWorkbench()
 			.copyCommitMessage = [this](std::string_view argumentsJson) {
 				return ExecuteGitCopyCommitCommand(argumentsJson, true);
 			},
+			.remoteGit = [this](std::string_view command) -> workbench::commands::WorkbenchCommandExecutionResult {
+				using workbench::commands::EWorkbenchCommandExecutionStatus;
+				if (!ConnectedRemote() || !m_scmTool || !m_scmTool->RunRemoteGitCommand(command)) {
+					return { EWorkbenchCommandExecutionStatus::NotApplicable, "Linux Git command unavailable" };
+				}
+				return { EWorkbenchCommandExecutionStatus::Succeeded, {} };
+			},
 		});
 		if (!gitRegistration.Succeeded()) {
 			CloseWorkbench();
@@ -4114,6 +4489,7 @@ bool CEditWnd::InitializeWorkbench()
 						"no explorer view exists in this window" };
 				}
 				m_explorerTool->Refresh();
+				ReloadRemoteSettings();
 				return workbench::commands::WorkbenchCommandExecutionResult{
 					EWorkbenchCommandExecutionStatus::Succeeded, {} };
 			},
@@ -4158,9 +4534,10 @@ bool CEditWnd::InitializeWorkbench()
 		}
 		const auto tasksRegistration = m_workbenchCommandRegistry->RegisterTaskCommands({
 			.runTask = [this]() { return ExecuteTaskRunTaskCommand(); },
-			.build = [this]() { return ExecuteTaskGroupCommand(L"build"); },
-			.test = [this]() { return ExecuteTaskGroupCommand(L"test"); },
+			.build = [this]() { return ExecuteTaskRunTaskCommand(L"build"); },
+			.test = [this]() { return ExecuteTaskRunTaskCommand(L"test"); },
 			.showLog = [this]() { return ExecuteTaskShowLogCommand(); },
+			.remoteTask = [this](std::string_view id) { return ExecuteRemoteTaskCommand(id); },
 		});
 		if (!tasksRegistration.Succeeded()) {
 			CloseWorkbench();
@@ -4342,6 +4719,10 @@ bool CEditWnd::InitializeWorkbench()
 
 	m_bottomPanelTool->SetProblemActivationCallback(
 		[this](const workbench::win32::ProblemsPanelEntry& problem) {
+			if (m_remoteWindow) {
+				(void)NavigateRemoteProblem(problem.resourceUri, problem.range.startLine, problem.range.startColumn);
+				return;
+			}
 			const auto uri = platform::uri::Uri::Parse(problem.resourceUri);
 			if (!uri.value) return;
 			const auto path = uri.value->ToWindowsPath();
@@ -4363,15 +4744,6 @@ bool CEditWnd::InitializeWorkbench()
 	});
 	m_cStatusBar.SetWorkbenchCommandCallback(
 		[this](std::string_view command, std::string_view argumentsJson) {
-		// Remote Development is not a supported authority in this product. Keep the
-		// VS Code `status.host` affordance visible, but fail closed instead of
-	// approximating SSH/WSL/container windows with local state.
-	if (command == "workbench.action.remote.showMenu") {
-		const auto unsupportedMessage = LocalizedWorkbenchString(STR_WORKBENCH_REMOTE_UNSUPPORTED);
-		m_cStatusBar.SetStatusText(0, SBT_NOBORDERS,
-			unsupportedMessage.c_str());
-		return;
-	}
 		bool handled = false;
 		(void)TryExecuteWorkbenchStableCommand(command, handled, argumentsJson);
 	});
@@ -4470,7 +4842,8 @@ std::vector<std::wstring> CEditWnd::BuildActiveDocumentBreadcrumbSegments() cons
 	if (!file.GetFilePathClass().IsValidPath()) return {};
 
 	std::vector<std::wstring> workspaceRoots;
-	for (const auto& folder : m_workbenchRuntime->WorkspaceContext().Snapshot().folders) {
+	const auto workspace = m_workbenchRuntime->WorkspaceContext().Snapshot();
+	for (const auto& folder : workspace.folders) {
 		const auto windowsPath = folder.uri.ToWindowsPath();
 		if (windowsPath && windowsPath.value) workspaceRoots.push_back(*windowsPath.value);
 	}
@@ -4623,6 +4996,10 @@ bool CEditWnd::ShowColorThemePicker()
 workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteOpenWorkspaceFolderCommand()
 {
 	using workbench::commands::EWorkbenchCommandExecutionStatus;
+	if (m_remoteWindow) {
+		return { ConnectRemoteFolder(nullptr, true) ? EWorkbenchCommandExecutionStatus::Succeeded
+			: EWorkbenchCommandExecutionStatus::NotApplicable, {} };
+	}
 	switch (OpenWorkspaceFolder()) {
 	case EOpenWorkspaceFolderResult::Succeeded:
 		return { EWorkbenchCommandExecutionStatus::Succeeded, {} };
@@ -5194,6 +5571,9 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteExplorerDe
 	if (!path) {
 		return { EWorkbenchCommandExecutionStatus::Failed, "explorer command arguments are malformed" };
 	}
+	if (m_explorerTool && m_explorerTool->IsWorkspaceFolder(*path)) {
+		return { EWorkbenchCommandExecutionStatus::NotApplicable, "workspace folders cannot be deleted from the tree" };
+	}
 	auto* const files = EnsureExplorerFileService();
 	if (files == nullptr) {
 		return { EWorkbenchCommandExecutionStatus::Failed, "the file service is unavailable" };
@@ -5277,9 +5657,7 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteExplorerCo
 	if (!path) {
 		return { EWorkbenchCommandExecutionStatus::Failed, "explorer command arguments are malformed" };
 	}
-	const std::wstring text = relative
-		? workbench::explorer::BuildExplorerRelativePathLabel(GetSemanticWorkspaceRoot(), *path)
-		: *path;
+	const std::wstring text = relative && m_explorerTool ? m_explorerTool->RelativePathLabel(*path) : *path;
 	CClipboard clipboard(GetHwnd());
 	if (!clipboard) {
 		return { EWorkbenchCommandExecutionStatus::Failed, "the clipboard could not be opened" };
@@ -5566,7 +5944,7 @@ constexpr std::size_t kMaximumDiffSideBytes = 4u * 1024u * 1024u;
 		request.arguments = workbench::scm::BuildGitShowArguments(endpoint);
 		request.maximumOutputBytes = kMaximumDiffSideBytes;
 		auto result = workbench::scm::RunGitLogged(request, nullptr, sink);
-		if (!result.Succeeded()) {
+		if (!result.Succeeded() || result.exitCode != 0) {
 			failure = workbench::scm::DescribeGitFailure(result, ResolveLocalizedScmTextKey);
 			return false;
 		}
@@ -5628,7 +6006,67 @@ constexpr std::size_t kMaximumDiffSideBytes = 4u * 1024u * 1024u;
 		std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 }
 
+void PrepareDiffRows(SDiffSurfaceContent& content, std::wstring_view originalText, std::wstring_view modifiedText)
+{
+	content.originalLines = workbench::scm::SplitGitDiffLines(originalText);
+	content.modifiedLines = workbench::scm::SplitGitDiffLines(modifiedText);
+	const auto diff = workbench::scm::ComputeGitLineDiff(content.originalLines, content.modifiedLines);
+	content.truncated = diff.hitTimeout;
+	// The composition root is the only place that may translate between the SCM
+	// subtree's row and the editor subtree's row; neither subtree may name the
+	// other's type.
+	const auto viewRows = workbench::scm::BuildGitDiffViewRows(
+		static_cast<int>(content.originalLines.size()),
+		static_cast<int>(content.modifiedLines.size()), diff);
+	content.rows.reserve(viewRows.size());
+	for (const auto& row : viewRows) {
+		content.rows.push_back(
+			SDiffSurfaceRow{ row.changed, row.originalLineNumber, row.modifiedLineNumber });
+	}
+}
+
 } // namespace
+
+bool CEditWnd::ShowRemoteGitComparison(const remote::RemoteGitComparison& result, std::wstring title)
+{
+	if (!m_senpReadonlyEditors) return false;
+	// Length-prefix the ordered pair so distinct baselines, renames and
+	// standalone Git snapshots cannot alias one another. Never key on text.
+	const auto file = platform::uri::Uri::Parse(result.modified.uri);
+	if (!file) return false;
+	const auto identity = platform::uri::Uri::FromComponents(L"git", file.value->Authority(), file.value->Path(),
+		L"comparison=" + std::to_wstring(result.original.uri.size()) + L":" + result.original.uri + result.modified.uri,
+		std::nullopt, true);
+	if (!identity) return false;
+	const auto label = [](const remote::RemoteGitSide& side) {
+		using Source = workbench::scm::EGitDiffSource;
+		return DiffEndpointLabel({ side.ref ? Source::Repository : Source::WorkingTree, side.ref.value_or(L""), {} });
+	};
+	const auto text = [](const remote::RemoteGitSide& side) {
+		std::wstring_view value(side.text);
+		if (value.starts_with(L'\uFEFF')) value.remove_prefix(1);
+		return value;
+	};
+	SDiffSurfaceContent content;
+	content.originalLabel = label(result.original);
+	content.modifiedLabel = label(result.modified);
+	content.title = std::move(title);
+	if (content.title.empty()) {
+		content.title.append(DiffPathBasename(file.value->Path())).append(L" (")
+			.append(content.originalLabel).append(L" \u2194 ").append(content.modifiedLabel).append(L")");
+	}
+	PrepareDiffRows(content, text(result.original), text(result.modified));
+	const auto palette = theme::CThemeService::EffectivePalette(
+		m_pShareData->m_Common.m_sWindow.m_bDarkMode ? theme::ThemeMode::Dark : theme::ThemeMode::Light);
+	auto view = std::make_shared<CDiffSurface>(CDiffSurface::Host::EditorTab);
+	if (!view->Open(G_AppInstance(), GetHwnd())) return false;
+	view->SetPalette(palette);
+	view->ShowDiff(std::move(content));
+	if (m_senpReadonlyEditors->OpenGitDiff(identity.value->ToString(), std::move(view))
+		!= workbench::editor::SenpReadonlyStatus::Succeeded) return false;
+	RefreshEditorCorePresentation();
+	return true;
+}
 
 workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteVsCodeDiffCommand(std::string_view argumentsJson)
 {
@@ -5677,21 +6115,7 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteVsCodeDiff
 	// Both sides go through one decoder. Two decoders that disagreed by a single
 	// character would render identical text as a change, which is precisely the
 	// lie this surface exists to prevent.
-	content.originalLines = workbench::scm::SplitGitDiffLines(DecodeDiffSide(originalBytes));
-	content.modifiedLines = workbench::scm::SplitGitDiffLines(DecodeDiffSide(modifiedBytes));
-	const auto diff = workbench::scm::ComputeGitLineDiff(content.originalLines, content.modifiedLines);
-	content.truncated = diff.hitTimeout;
-	// The composition root is the only place that may translate between the SCM
-	// subtree's row and the editor subtree's row; neither subtree may name the
-	// other's type.
-	const auto viewRows = workbench::scm::BuildGitDiffViewRows(
-		static_cast<int>(content.originalLines.size()),
-		static_cast<int>(content.modifiedLines.size()), diff);
-	content.rows.reserve(viewRows.size());
-	for (const auto& row : viewRows) {
-		content.rows.push_back(
-			SDiffSurfaceRow{ row.changed, row.originalLineNumber, row.modifiedLineNumber });
-	}
+	PrepareDiffRows(content, DecodeDiffSide(originalBytes), DecodeDiffSide(modifiedBytes));
 
 	if (!ShowDiffSurface(std::move(content))) {
 		return { EWorkbenchCommandExecutionStatus::NotApplicable,
@@ -5726,12 +6150,29 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteVsCodeOpen
 			"only files inside this window's repository can be opened here" };
 	}
 	if (resource->source == workbench::scm::EGitDiffSource::Repository) {
-		// Upstream opens a `git:` URI as a read-only document through its
-		// `GitFileSystemProvider`. There is no read-only document input here, and
-		// the diff surface is a *comparison*: showing one side of it with the other
-		// left empty would draw a whole-file insertion git never reported.
-		return { EWorkbenchCommandExecutionStatus::Unsupported,
-			"opening committed or staged content needs a read-only editor, which is not implemented" };
+		if (!m_senpReadonlyEditors) return { EWorkbenchCommandExecutionStatus::Unsupported, "no readonly host" };
+		std::vector<std::uint8_t> bytes;
+		std::wstring failure;
+		if (!ReadDiffEndpointBytes(*resource, root, bytes, failure, MakeGitOutputSink(m_outputService))) {
+			return { EWorkbenchCommandExecutionStatus::Failed, wcstou8s(failure) };
+		}
+		const auto text = DecodeDiffSide(bytes);
+		if ((!bytes.empty() && text.empty()) || text.find(L'\0') != std::wstring::npos) {
+			return { EWorkbenchCommandExecutionStatus::Unsupported, "this Git object is not displayable as text" };
+		}
+		std::wstring title(DiffPathBasename(resource->path));
+		title.append(L" (").append(DiffEndpointLabel(*resource)).append(L")");
+		const auto palette = theme::CThemeService::EffectivePalette(
+			m_pShareData->m_Common.m_sWindow.m_bDarkMode ? theme::ThemeMode::Dark : theme::ThemeMode::Light);
+		const auto status = m_senpReadonlyEditors->OpenGit(GetHwnd(),
+			workbench::scm::BuildGitDiffEndpointUri(*resource, root), std::move(title), text,
+			palette, ::GetDpiForWindow(GetHwnd()));
+		if (status != workbench::editor::SenpReadonlyStatus::Succeeded) {
+			return { EWorkbenchCommandExecutionStatus::Failed, "could not open the Git revision" };
+		}
+		if (m_diffSurface && m_diffSurface->HasDiff()) ClearDiffSurface();
+		RefreshEditorCorePresentation();
+		return { EWorkbenchCommandExecutionStatus::Succeeded, {} };
 	}
 	// `TextDocumentShowOptions.override` chooses between a registered custom
 	// editor and the default text editor. There are no custom editors here, so
@@ -5741,8 +6182,7 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteVsCodeOpen
 	if (absolute.empty()) {
 		return { EWorkbenchCommandExecutionStatus::Failed, "the named path could not be resolved" };
 	}
-	GetActiveView().GetCommander().Command_FILEOPEN(absolute.c_str());
-	return { EWorkbenchCommandExecutionStatus::Succeeded, {} };
+	return FileOpenCommandResult(GetActiveView().GetCommander().Command_FILEOPEN(absolute.c_str()));
 }
 
 workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteGitOpenChangeCommand(std::string_view argumentsJson)
@@ -6263,6 +6703,17 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteGitSyncCom
 	const std::wstring caption = LocalizedWorkbenchCommandTitle(commandId, fallback);
 
 	workbench::scm::GitSyncCommandContext context;
+	if (m_workbenchRuntime) {
+		// GetSemanticWorkspaceRoot only accepts a single repository. Use that
+		// folder's effective setting, including a saved workspace override.
+		const auto lookup = m_workbenchRuntime->Configuration().GetValue(
+			"git.autoStash", BuildWorkbenchConfigurationTarget());
+		if (lookup.value) {
+			if (const auto* enabled = std::get_if<bool>(&lookup.value->Value())) {
+				context.configuration.autoStash = *enabled;
+			}
+		}
+	}
 	context.text = [](std::string_view key, std::wstring_view argument) {
 		return ResolveLocalizedScmTextKey(key, argument);
 	};
@@ -6403,12 +6854,20 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteGitSyncCom
 		m_scmTool->Refresh();
 		return { EWorkbenchCommandExecutionStatus::Succeeded, {} };
 	case workbench::scm::EGitSyncCommandStatus::NotApplicable:
+		if (command == EGitSyncCommand::Sync || command == EGitSyncCommand::SyncRebase) {
+			m_scmTool->Refresh();
+		}
+		[[fallthrough]];
 	case workbench::scm::EGitSyncCommandStatus::Cancelled:
 		// Both are upstream's own early returns rather than errors, and each one
 		// already says which gate it was, so the reason is carried through rather
 		// than replaced with a sentence that names the status instead of the gate.
 		return { EWorkbenchCommandExecutionStatus::NotApplicable, wcstou8s(result.message) };
 	case workbench::scm::EGitSyncCommandStatus::Failed:
+		// A pull may have changed HEAD before restoration reported a conflict.
+		m_scmTool->Refresh();
+		if (!result.message.empty()) context.message(result.message);
+		break;
 	default:
 		break;
 	}
@@ -6783,6 +7242,11 @@ void CEditWnd::ApplySenpWindowStyle(const theme::ThemePalette& palette)
 
 void CEditWnd::CloseWorkbench() noexcept
 {
+	if (m_workbenchSessionTimer) ::KillTimer(GetHwnd(), IDT_WORKBENCH_SESSION);
+	m_workbenchSessionTimer = false;
+	CloseRemoteWindow(false);
+	if (m_debugService) m_debugService->Shutdown();
+	if (m_portsTool) m_portsTool->Disconnect();
 	// #406 Phase 2: record which agent sessions were live while the terminal
 	// projection and the workspace root still exist, and retire any in-flight
 	// restore so it cannot dispatch into torn-down tools.
@@ -6889,6 +7353,10 @@ void CEditWnd::CloseWorkbench() noexcept
 	m_auxiliaryBarHost = nullptr;
 	m_viewContainerPages.reset();
 	m_bottomPanelTool = nullptr;
+	m_debugConsole.reset();
+	m_runAndDebug.reset();
+	m_debugService.reset();
+	m_portsTool.reset();
 	m_explorerTool = nullptr;
 	m_outlineWorkbenchTool = nullptr;
 	m_scmTool = nullptr;
@@ -6991,6 +7459,7 @@ bool CEditWnd::ApplyWorkbenchTheme(std::wstring_view previewTheme)
 	const auto palette = theme::CThemeService::EffectivePalette(mode);
 	ApplySenpWindowStyle(palette);
 	m_cStatusBar.SetPalette(palette);
+	if (m_senpReadonlyEditors) m_senpReadonlyEditors->SetGitStyle(palette, ::GetDpiForWindow(GetHwnd()));
 	if (m_commandPaletteOverlay) m_commandPaletteOverlay->SetPalette(palette);
 	if (m_cTabWnd.GetHwnd()) m_cTabWnd.UpdateTheme();
 	if (m_leftWorkbenchPanel) m_leftWorkbenchPanel->SetPalette(palette);
@@ -7424,15 +7893,19 @@ void CEditWnd::OnWorkbenchLayoutStateChanged()
 	}
 }
 
-bool CEditWnd::InitializeWorkbenchServiceProjection()
+bool CEditWnd::InitializeWorkbenchServiceProjection(
+	workbench::problems::MarkerService* markers, workbench::output::IOutputService* output)
 {
 	if (m_workbenchRuntime == nullptr || m_bottomPanelTool == nullptr
 		|| m_workbenchServiceProjectionGate != nullptr || m_markerSubscriptionId || m_outputSubscriptionId) {
 		return false;
 	}
 
-	m_markerService = m_workbenchRuntime->Markers();
-	m_outputService = m_workbenchRuntime->Output();
+	// The remote binding has its own diagnostics and output. Never mix
+	// a new remote service with the process-owned local counterpart.
+	if ((markers == nullptr) != (output == nullptr)) return false;
+	m_markerService = markers ? markers : m_workbenchRuntime->Markers();
+	m_outputService = output ? output : m_workbenchRuntime->Output();
 	if (m_markerService == nullptr || m_outputService == nullptr) {
 		m_markerService = nullptr;
 		m_outputService = nullptr;
@@ -7481,6 +7954,8 @@ bool CEditWnd::InitializeWorkbenchServiceProjection()
 
 void CEditWnd::CloseWorkbenchServiceProjection() noexcept
 {
+	m_markerNavigation.reset();
+	m_markerNavigationDocUri.clear();
 	const auto gate = std::move(m_workbenchServiceProjectionGate);
 	if (gate) {
 		std::lock_guard lock(gate->mutex);
@@ -7696,19 +8171,18 @@ workbench::commands::WorkbenchUpdateCommandContext CEditWnd::BuildWorkbenchUpdat
 	return workbench::commands::WorkbenchUpdateCommandContext{ m_updateStateId };
 }
 
-std::vector<workbench::tasks::TaskConfigurationDefinition> CEditWnd::EnumerateRunnableTasks() const
+workbench::tasks::TaskCommandSelection CEditWnd::SelectRunnableTasks(std::wstring_view group) const
 {
-	std::vector<workbench::tasks::TaskConfigurationDefinition> runnable;
-	if (m_workbenchRuntime == nullptr) return runnable;
+	if (m_remoteWindow) return SelectRemoteTasks(group);
+	if (m_workbenchRuntime == nullptr) return {};
 	const auto context = m_workbenchRuntime->WorkspaceContext().Snapshot();
+	std::vector<workbench::tasks::FolderTaskCatalogSnapshot> folders;
+	folders.reserve(context.folders.size());
 	for (const auto& folder : context.folders) {
-		const auto slot = m_workbenchRuntime->TaskCatalogForFolder(folder.uri);
-		if (!slot) continue;
-		for (const auto& definition : slot->catalog.definitions) {
-			if (definition.IsRunnable()) runnable.push_back(definition);
-		}
+		auto slot = m_workbenchRuntime->TaskCatalogForFolder(folder.uri);
+		if (slot) folders.push_back(std::move(*slot));
 	}
-	return runnable;
+	return workbench::tasks::SelectTaskCommandCandidates(std::move(folders), group);
 }
 
 void CEditWnd::AppendTasksChannelLine(std::string_view text)
@@ -7744,6 +8218,7 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::StartWorkbenchTas
 {
 	using workbench::commands::EWorkbenchCommandExecutionStatus;
 
+	if (m_remoteWindow) return ConfirmRemoteTask(definition);
 	auto* const service = m_workbenchRuntime == nullptr ? nullptr : m_workbenchRuntime->TaskExecution();
 	if (service == nullptr) {
 		return { EWorkbenchCommandExecutionStatus::Failed, "task execution service is not available" };
@@ -7755,51 +8230,59 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::StartWorkbenchTas
 	workbench::tasks::TaskExecutionStartRequest request;
 	request.operation.operationId = std::move(*operationId);
 	request.definition = definition;
-	const auto result = service->Start(request);
+	return PresentTaskResult(definition, service->Start(request));
+}
+
+workbench::commands::WorkbenchCommandExecutionResult CEditWnd::PresentTaskResult(
+	const workbench::tasks::TaskConfigurationDefinition& definition,
+	const workbench::tasks::TaskExecutionOperationResult& result)
+{
+	using workbench::commands::EWorkbenchCommandExecutionStatus;
 	if (result.Succeeded()) {
+		if (result.terminalInstanceId.IsValid() && m_terminalTool) {
+			const auto& presentation = definition.presentation;
+			const bool focus = presentation && presentation->focus.value_or(false);
+			const bool reveal = focus || !presentation || !presentation->reveal || *presentation->reveal == L"always";
+			const bool close = presentation && presentation->close.value_or(false);
+			const bool silent = !focus && presentation && presentation->reveal == L"silent";
+			const auto tab = m_remoteWindow
+				? m_terminalTool->AttachRemoteTaskTerminal(definition.generation, result.terminalInstanceId,
+					definition.label, reveal, close, silent)
+				: m_terminalTool->AttachTaskTerminal(result.terminalInstanceId, definition.label, reveal, close, silent);
+			if (!tab || (reveal && !ActivateBuiltinWorkbenchView(workbench::layout::ids::view::Terminal, focus))) {
+				AppendTasksChannelLine("The task started, but its terminal could not be displayed.");
+			}
+		}
 		return { EWorkbenchCommandExecutionStatus::Succeeded, {} };
 	}
 	std::string detail = "task '" + workbench::commands::json::ToUtf8(definition.label) + "' could not start ("
 		+ std::to_string(static_cast<unsigned>(result.status)) + '/'
 		+ std::to_string(static_cast<unsigned>(result.reason)) + ')';
+	if (result.reason == workbench::tasks::ETaskExecutionOperationReason::UnsupportedTask && !result.diagnostic.empty()) {
+		detail += " " + workbench::commands::json::ToUtf8(result.diagnostic);
+	}
 	AppendTasksChannelLine(detail);
 	return { EWorkbenchCommandExecutionStatus::Failed, detail };
 }
 
-workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteTaskRunTaskCommand()
+workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteTaskRunTaskCommand(std::wstring_view group)
 {
 	using workbench::commands::EWorkbenchCommandExecutionStatus;
 
-	const auto runnable = EnumerateRunnableTasks();
-	if (runnable.empty()) {
-		const char* detail = "no runnable tasks are configured in this workspace";
+	const auto selection = SelectRunnableTasks(group);
+	if (selection.candidates.empty()) {
+		const std::string detail = group.empty() ? "no runnable tasks are configured in this workspace"
+			: "no " + workbench::commands::json::ToUtf8(group) + " task is configured in this workspace";
 		AppendTasksChannelLine(detail);
 		return { EWorkbenchCommandExecutionStatus::NotApplicable, detail };
 	}
-	if (runnable.size() == 1) return StartWorkbenchTask(runnable.front());
+	if (selection.runDirectly) return StartWorkbenchTask(selection.candidates.front());
 	// A dismissed pick leaves nothing running; upstream resolves the command
 	// without error, which maps to Succeeded here rather than a fake selection.
-	return ShowTaskQuickPick(runnable)
+	return ShowTaskQuickPick(selection.candidates, group)
 		? workbench::commands::WorkbenchCommandExecutionResult{ EWorkbenchCommandExecutionStatus::Succeeded, {} }
 		: workbench::commands::WorkbenchCommandExecutionResult{ EWorkbenchCommandExecutionStatus::Failed,
 			"task selection surface could not be shown" };
-}
-
-workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteTaskGroupCommand(std::wstring_view group)
-{
-	using workbench::commands::EWorkbenchCommandExecutionStatus;
-
-	const auto runnable = EnumerateRunnableTasks();
-	const workbench::tasks::TaskConfigurationDefinition* fallback = nullptr;
-	for (const auto& definition : runnable) {
-		if (!definition.group || definition.group->id != group) continue;
-		if (definition.group->isDefault) return StartWorkbenchTask(definition);
-		if (fallback == nullptr) fallback = &definition;
-	}
-	if (fallback != nullptr) return StartWorkbenchTask(*fallback);
-	std::string detail = "no " + workbench::commands::json::ToUtf8(group) + " task is configured in this workspace";
-	AppendTasksChannelLine(detail);
-	return { EWorkbenchCommandExecutionStatus::NotApplicable, detail };
 }
 
 workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteTaskShowLogCommand()
@@ -7840,32 +8323,34 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteTaskShowLo
 }
 
 bool CEditWnd::ShowTaskQuickPick(
-	const std::vector<workbench::tasks::TaskConfigurationDefinition>& tasks)
+	const std::vector<workbench::tasks::TaskConfigurationDefinition>& tasks, std::wstring_view group)
 {
-	if (m_commandPaletteOverlay == nullptr) return false;
+	if (!EnsureQuickInputOverlay()) return false;
 
-	// Selection key = source document text + label. Both parts are already
-	// catalog-unique inputs, so the pick never needs positional identity that a
-	// reconcile could reorder out from under it.
+	// A configuration edit while the picker is open must not substitute a
+	// different command under the same label.
 	const auto keyOf = [](const workbench::tasks::TaskConfigurationDefinition& definition) {
 		std::wstring key = definition.sourceUri ? definition.sourceUri->ToString() : std::wstring();
+		key += L'\n' + std::to_wstring(definition.generation) + L':' + std::to_wstring(definition.revision);
 		key.push_back(L'\n');
 		key += definition.label;
 		return key;
 	};
-	const auto makeItems = [&keyOf](const std::vector<workbench::tasks::TaskConfigurationDefinition>& source) {
-		std::vector<workbench::quickinput::CommandPaletteItem> items;
-		items.reserve(source.size());
-		for (const auto& definition : source) {
-			items.push_back({
-				.id = keyOf(definition),
-				.label = definition.label,
-				.description = definition.command,
-				.enabled = true,
-			});
+	std::unordered_set<std::wstring_view> seen, duplicates;
+	for (const auto& task : tasks) {
+		if (!seen.insert(task.label).second) duplicates.insert(task.label);
+	}
+	std::vector<workbench::quickinput::CommandPaletteItem> items;
+	items.reserve(tasks.size());
+	for (const auto& task : tasks) {
+		std::wstring description = task.command;
+		if (duplicates.contains(task.label) && task.sourceUri) {
+			const auto& source = task.folderUri ? *task.folderUri : *task.sourceUri;
+			const auto path = source.ToWindowsPath();
+			description = path ? *path.value : source.ToString();
 		}
-		return items;
-	};
+		items.push_back({ .id = keyOf(task), .label = task.label, .description = std::move(description) });
+	}
 	const auto lowercase = [](std::wstring_view value) {
 		std::wstring result(value);
 		for (auto& character : result) {
@@ -7880,28 +8365,33 @@ bool CEditWnd::ShowTaskQuickPick(
 		};
 	});
 	m_commandPaletteOverlay->SetSearchCallback(
-		[tasks, makeItems, lowercase](std::wstring_view query) {
-			if (query.empty()) return makeItems(tasks);
+		[items, lowercase](std::wstring_view query) {
+			if (query.empty()) return items;
 			const auto loweredQuery = lowercase(query);
-			std::vector<workbench::tasks::TaskConfigurationDefinition> filtered;
-			for (const auto& definition : tasks) {
-				if (lowercase(definition.label).find(loweredQuery) != std::wstring::npos) {
-					filtered.push_back(definition);
+			std::vector<workbench::quickinput::CommandPaletteItem> filtered;
+			for (const auto& item : items) {
+				if (lowercase(item.label).find(loweredQuery) != std::wstring::npos) {
+					filtered.push_back(item);
 				}
 			}
-			return makeItems(filtered);
+			return filtered;
 		});
 	m_commandPaletteOverlay->SetSelectionCallback({});
-	m_commandPaletteOverlay->SetAcceptCallback([this, keyOf](std::wstring acceptedKey) {
-		for (const auto& definition : EnumerateRunnableTasks()) {
+	// Two separate connections to the same root can issue identical
+	// catalog keys. A selection may only be accepted in its original binding.
+	m_commandPaletteOverlay->SetAcceptCallback([this, keyOf, group = std::wstring(group),
+		binding = std::weak_ptr(m_workbenchServiceProjectionGate)](std::wstring acceptedKey) {
+		if (binding.expired() || binding.lock() != m_workbenchServiceProjectionGate) return;
+		const auto current = SelectRunnableTasks(group);
+		for (const auto& definition : current.candidates) {
 			if (keyOf(definition) != acceptedKey) continue;
 			(void)StartWorkbenchTask(definition);
 			return;
 		}
-		AppendTasksChannelLine("the selected task no longer exists in this workspace");
+		AppendTasksChannelLine("the selected task changed or is no longer available in this workspace");
 	});
 	m_commandPaletteOverlay->SetCancelCallback({});
-	return m_commandPaletteOverlay->Show(makeItems(tasks));
+	return m_commandPaletteOverlay->Show(std::move(items));
 }
 
 void CEditWnd::OnWorkbenchServiceProjectionChanged()
@@ -8717,14 +9207,41 @@ std::wstring CEditWnd::GetSemanticWorkspaceRoot() const
 	}
 
 	const auto snapshot = m_workbenchRuntime->WorkspaceContext().Snapshot();
-	// The native Explorer currently has one root. Do not silently collapse a
-	// multi-root workspace to its first folder; that receives a real tree model
-	// in the later view-container slice.
+	// Single-root consumers must never silently select the first folder.
 	if ((snapshot.kind != config::EWorkspaceKind::Folder
 		&& snapshot.kind != config::EWorkspaceKind::Workspace)
 		|| snapshot.folders.size() != 1) return {};
 	const auto path = snapshot.folders.front().uri.ToWindowsPath();
 	return path ? std::move(*path.value) : std::wstring{};
+}
+
+void CEditWnd::ProjectExplorerFolders(const std::wstring& singleRoot)
+{
+	if (!m_explorerTool) return;
+	if (m_workbenchRuntime && singleRoot.empty()) {
+		const auto workspace = m_workbenchRuntime->WorkspaceContext().Snapshot();
+		if (workspace.kind == config::EWorkspaceKind::Workspace && workspace.folders.size() > 1) {
+			std::vector<workbench::explorer::ExplorerWorkspaceFolder> folders;
+			folders.reserve(workspace.folders.size());
+			for (const auto& folder : workspace.folders) {
+				auto path = folder.uri.ToWindowsPath();
+				if (!path || path.value->empty()) {
+					m_explorerTool->SetRoot({});
+					return;
+				}
+				folders.push_back({ std::move(*path.value), folder.displayName });
+			}
+			std::wstring name;
+			if (workspace.workspaceConfigUri) {
+				if (const auto path = workspace.workspaceConfigUri->ToWindowsPath(); path) {
+					name = std::filesystem::path(*path.value).stem().wstring();
+				}
+			}
+			m_explorerTool->SetWorkspaceFolders(std::move(folders), std::move(name));
+			return;
+		}
+	}
+	m_explorerTool->SetRoot(singleRoot);
 }
 
 void CEditWnd::ApplySemanticWorkspaceContext()
@@ -8735,7 +9252,7 @@ void CEditWnd::ApplySemanticWorkspaceContext()
 		if (root.empty()) m_workspaceContext->ClearExplicitRoot();
 		else m_workspaceContext->SetExplicitRoot(root);
 	}
-	if (m_explorerTool) m_explorerTool->SetRoot(root);
+	ProjectExplorerFolders(root);
 	if (m_searchTool) m_searchTool->SetRoot(root);
 	if (!SynchronizeSenpWindowExtensions()) StopSenpWindowExtensions();
 	if (m_scmTool) {
@@ -8767,7 +9284,10 @@ void CEditWnd::UpdateWorkspaceFromDocument()
 	// same canonical file URI the task problem matchers produce, never a raw path.
 	if (m_bottomPanelTool != nullptr) {
 		std::optional<std::wstring> resourceUri;
-		if (GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath()) {
+		if (m_remoteWindow) {
+			auto remoteUri = RemoteDocumentResourceUri();
+			if (!remoteUri.empty()) resourceUri = std::move(remoteUri);
+		} else if (GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath()) {
 			const auto uri = platform::uri::Uri::FromWindowsPath(
 				GetDocument()->m_cDocFile.GetFilePath());
 			if (uri.value) resourceUri = uri.value->ToString();
@@ -8899,6 +9419,11 @@ bool CEditWnd::ActivateBuiltinWorkbenchView(std::string_view viewId, bool reques
 		|| viewId == workbench::layout::ids::view::Search
 		|| viewId == workbench::layout::ids::view::SourceControl
 		|| viewId == workbench::layout::ids::view::ExtensionsInstalled
+		|| viewId == workbench::layout::ids::view::DebugVariables
+		|| viewId == workbench::layout::ids::view::DebugBreakpoints
+		|| viewId == workbench::layout::ids::view::DebugCallStack
+		|| viewId == workbench::layout::ids::view::DebugConsole
+		|| (viewId == workbench::layout::ids::view::Ports && m_portsTool && m_portsTool->IsConnected())
 		|| viewId == workbench::layout::ids::view::Terminal
 		|| viewId == workbench::layout::ids::view::Problems
 		|| viewId == workbench::layout::ids::view::Output
@@ -9183,7 +9708,8 @@ workbench::commands::WorkbenchScmCommandContext CEditWnd::BuildWorkbenchScmComma
 	// not rendered.
 	workbench::commands::WorkbenchScmCommandContext scm;
 	if (m_scmTool != nullptr) {
-		scm.gitOpenRepositoryCount = static_cast<std::int64_t>(m_scmTool->OpenRepositoryCount());
+		scm.gitOpenRepositoryCount = !RemoteName().empty() ? (m_scmTool->HasRemoteRepository() ? 1 : 0)
+			: static_cast<std::int64_t>(m_scmTool->OpenRepositoryCount());
 	}
 	return scm;
 }
@@ -9191,15 +9717,16 @@ workbench::commands::WorkbenchScmCommandContext CEditWnd::BuildWorkbenchScmComma
 workbench::commands::WorkbenchEditorCommandContext CEditWnd::BuildWorkbenchEditorCommandContext() const
 {
 	workbench::commands::WorkbenchEditorCommandContext editor;
-	// The retained endpoints are set only after the surface accepted a
-	// comparison and cleared when it is retracted, so they are the one fact that
-	// says a comparison is on screen. Set before the early returns below, because
-	// a diff is shown precisely when no document input is active.
+	editor.debugState = FocusedDebugState();
+	editor.remoteName = RemoteName();
+	// Local staging uses the transient surface without an active input.
+	// Remote comparisons use a readonly input and never publish staging endpoints.
 	editor.inDiffEditor = m_diffSurface != nullptr && m_diffSurface->HasDiff() && !m_diffModifiedUri.empty();
 	if (m_editorServiceAdapter != nullptr) {
 		const auto editorSnapshot = m_editorServiceAdapter->Snapshot();
 		editor.hasActiveEditor = editorSnapshot.group.activeInputId.has_value();
 		if (!editorSnapshot.group.activeInputId) return editor;
+		editor.inDiffEditor = m_senpReadonlyEditors && m_senpReadonlyEditors->IsGitDiff(*editorSnapshot.group.activeInputId);
 		const auto input = std::ranges::find_if(editorSnapshot.group.inputs,
 			[&editorSnapshot](const auto& candidate) {
 				return candidate.descriptor.inputId == *editorSnapshot.group.activeInputId;
@@ -9208,6 +9735,10 @@ workbench::commands::WorkbenchEditorCommandContext CEditWnd::BuildWorkbenchEdito
 		const auto document = std::ranges::find(editorSnapshot.documents, input->documentKey,
 			&workbench::editor::EditorDocumentSnapshot::documentKey);
 		editor.activeEditorDirty = document != editorSnapshot.documents.end() && document->dirty;
+		editor.activeEditorCanRevert = !editor.inDiffEditor && document != editorSnapshot.documents.end()
+			&& input->descriptor.inputId == kLegacyEditorInputId && input->descriptor.documentIdentity.resource.has_value()
+			&& GetDocument() && (GetDocument()->m_cDocFile.GetFilePathClass().IsValidPath()
+				|| (ConnectedRemote() && GetDocument()->IsRemoteDocument()));
 		return editor;
 	}
 	editor.hasActiveEditor = HasActiveEditorInput();
@@ -9291,6 +9822,68 @@ bool CEditWnd::ExecuteShowOutputCommand(const bool requestFocus)
 	}
 	catch (...) {
 		return false;
+	}
+}
+
+std::string_view CEditWnd::FocusedDebugState() const noexcept
+{
+	using State = debug::runtime::LocalDebugState;
+	if (!m_debugService) return "inactive";
+	switch (m_debugService->State()) {
+	case State::Starting: return "initializing";
+	case State::Running: return "running";
+	case State::Paused: return "stopped";
+	default: return "inactive";
+	}
+}
+
+bool CEditWnd::ExecuteDebugCommand(std::string_view id)
+{
+	namespace command = workbench::editor::command_ids;
+	namespace view = workbench::layout::ids::view;
+	if (!m_debugService || !m_runAndDebug) return false;
+	if (id == command::ShowDebug) return ActivateBuiltinWorkbenchView(view::DebugVariables, true);
+	if (id == command::ToggleDebugConsole) {
+		if (IsBuiltinWorkbenchViewActive(view::DebugConsole)) {
+			return SetWorkbenchPanelVisible(workbench::WorkbenchEdge::Bottom, false, false);
+		}
+		return ActivateBuiltinWorkbenchView(view::DebugConsole, true);
+	}
+	bool accepted = false;
+	if (id == command::DebugStart) {
+		if (!ActivateBuiltinWorkbenchView(view::DebugVariables, false)) return false;
+		accepted = m_runAndDebug->StartSelected();
+	} else if (id == command::ToggleBreakpoint) {
+		accepted = m_runAndDebug->ToggleBreakpointAtCursor();
+		if (accepted) (void)ActivateBuiltinWorkbenchView(view::DebugBreakpoints, false);
+	} else if (id == command::DebugContinue) accepted = m_debugService->Continue();
+	else if (id == command::DebugStop) accepted = m_debugService->Stop();
+	else if (id == command::DebugRestart) accepted = m_debugService->Restart();
+	else return false;
+	m_runAndDebug->Refresh();
+	m_debugConsole->Refresh();
+	PollWorkbenchSessions();
+	(void)RefreshWorkbenchCommandContext();
+	return accepted;
+}
+
+void CEditWnd::PollWorkbenchSessions()
+{
+	const bool remotePending = PollRemoteWindow();
+	if (!m_debugService) return;
+	if (m_debugService->Poll()) {
+		m_runAndDebug->Refresh();
+		m_debugConsole->Refresh();
+		(void)RefreshWorkbenchCommandContext();
+	}
+	const bool ports = m_portsTool && m_portsTool->IsConnected();
+	if (ports) m_portsTool->Poll();
+	const bool busy = remotePending || ports || m_debugService->NeedsPolling();
+	if (busy && !m_workbenchSessionTimer) {
+		m_workbenchSessionTimer = ::SetTimer(GetHwnd(), IDT_WORKBENCH_SESSION, 50, nullptr) != 0;
+	} else if (!busy && m_workbenchSessionTimer) {
+		::KillTimer(GetHwnd(), IDT_WORKBENCH_SESSION);
+		m_workbenchSessionTimer = false;
 	}
 }
 
@@ -10260,8 +10853,7 @@ minimap::Options CEditWnd::ReadMiniMapSettings() const
 			"editor.minimap.maxColumn",
 			"editor.minimap.scale",
 		};
-		const auto read = m_workbenchRuntime->Configuration().ReadSnapshot(
-			keys, BuildWorkbenchConfigurationTarget());
+		const auto read = ReadEditorAppearance(keys);
 		if (!read.snapshot || read.snapshot->values.size() != keys.size()) return options;
 		const auto& values = read.snapshot->values;
 		const auto boolAt = [&values](std::size_t index, bool fallback) {
@@ -10300,20 +10892,7 @@ minimap::Options CEditWnd::ReadMiniMapSettings() const
 
 void CEditWnd::ApplyMiniMapSettings()
 {
-	const auto next = ReadMiniMapSettings();
-	const bool layoutChanged = next.enabled != m_miniMapOptions.enabled
-		|| next.side != m_miniMapOptions.side
-		|| next.maxColumn != m_miniMapOptions.maxColumn
-		|| next.scale != m_miniMapOptions.scale;
-	m_miniMapOptions = next;
-	m_pShareData->m_Common.m_sWindow.m_bDispMiniMap = next.enabled;
-	LayoutMiniMap();
-	if (m_cMiniMapView.GetHwnd() != nullptr) {
-		m_cMiniMapView.SetMiniMapOptions(next);
-	}
-	if (layoutChanged && m_dispatchReady && GetHwnd() != nullptr) {
-		EndLayoutBars();
-	}
+	CommitMiniMapOptions(ReadMiniMapSettings());
 }
 
 void CEditWnd::ApplyIndentGuideSettings()
@@ -10321,10 +10900,9 @@ void CEditWnd::ApplyIndentGuideSettings()
 	bool enabled = true;
 	if( m_workbenchRuntime != nullptr ){
 		try {
-			const auto lookup = m_workbenchRuntime->Configuration().GetValue(
-				"editor.guides.indentation", BuildWorkbenchConfigurationTarget());
-			if( lookup.value ){
-				if( const auto* value = std::get_if<bool>(&lookup.value->Value()) ){
+			const auto lookup = ReadEditorAppearance({ "editor.guides.indentation" });
+			if( lookup.snapshot && lookup.snapshot->values.size() == 1 ){
+				if( const auto* value = std::get_if<bool>(&lookup.snapshot->values.front().Value()) ){
 					enabled = *value;
 				}
 			}
@@ -10417,7 +10995,8 @@ void CEditWnd::CommitMiniMapOptions(const minimap::Options& options)
 		|| options.maxColumn != m_miniMapOptions.maxColumn
 		|| options.scale != m_miniMapOptions.scale;
 	m_miniMapOptions = options;
-	m_pShareData->m_Common.m_sWindow.m_bDispMiniMap = options.enabled;
+	// A Linux folder must not change the global Win32 fallback or its INI.
+	if (!m_remoteWindow) m_pShareData->m_Common.m_sWindow.m_bDispMiniMap = options.enabled;
 	LayoutMiniMap();
 	if (m_cMiniMapView.GetHwnd() != nullptr) {
 		m_cMiniMapView.SetMiniMapOptions(m_miniMapOptions);
@@ -10608,6 +11187,7 @@ void CEditWnd::ApplyOutputViewSettings()
 
 std::wstring CEditWnd::ActiveDocumentResourceUri() const
 {
+	if (m_remoteWindow) return RemoteDocumentResourceUri();
 	const CEditDoc* document = GetDocument();
 	if (document == nullptr || !document->m_cDocFile.GetFilePathClass().IsValidPath()) {
 		return {};
@@ -10725,7 +11305,7 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteMarkerNavi
 	}
 	CEditDoc* document = GetDocument();
 	if (!HasActiveEditorInput() || document == nullptr
-		|| !document->m_cDocFile.GetFilePathClass().IsValidPath()) {
+		|| (!m_remoteWindow && !document->m_cDocFile.GetFilePathClass().IsValidPath())) {
 		// upstream `navigate` が model/uri の無いエディタで即時 return する経路。
 		return { Status::NotApplicable, "active editor has no resource" };
 	}
@@ -10800,6 +11380,16 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteMarkerNavi
 			return { Status::Succeeded, {} };
 		}
 		const auto& marker = m_markerNavigation->MarkerAt(selected->markerIndex);
+		if (m_remoteWindow) {
+			if (!NavigateRemoteProblem(marker.resourceUri, marker.range.startLine, marker.range.startColumn)) {
+				return { Status::NotApplicable, "remote diagnostic is no longer available" };
+			}
+			if (marker.resourceUri != modelUri) {
+				m_markerNavigation.reset();
+				m_markerNavigationDocUri.clear();
+			}
+			return { Status::Succeeded, {} };
+		}
 		const auto markerUri = platform::uri::Uri::Parse(marker.resourceUri);
 		if (!markerUri.value) {
 			return { Status::Failed, "selected marker resource uri is unparsable" };
@@ -11385,6 +11975,19 @@ EWorkspaceWindowTransitionResult CEditWnd::DuplicateWorkspaceInNewWindow()
 
 EWorkspaceWindowTransitionResult CEditWnd::CloseWorkspaceWindow()
 {
+	if (!AllowRemoteTransition()) return EWorkspaceWindowTransitionResult::Cancelled;
+	if (m_remoteWindow) {
+		if (GetDocument()->IsRemoteDocument() &&
+			!ExecuteWorkbenchEditorCommand(workbench::editor::command_ids::CloseActiveEditor)) {
+			return EWorkspaceWindowTransitionResult::Cancelled;
+		}
+		if (GetDocument()->IsRemoteDocument()) return EWorkspaceWindowTransitionResult::Failed;
+		CloseRemoteWindow();
+		ApplyMiniMapSettings();
+		ApplyIndentGuideSettings();
+		UpdateCaption();
+		return EWorkspaceWindowTransitionResult::Succeeded;
+	}
 	if (m_workbenchRuntime == nullptr
 		|| m_workbenchRuntime->WorkspaceContext().Snapshot().kind == config::EWorkspaceKind::Empty) {
 		return EWorkspaceWindowTransitionResult::Cancelled;
@@ -11738,6 +12341,11 @@ EWorkspaceWindowTransitionResult CEditWnd::OpenRecentlyOpenedWorkspace(
 	const auto recent = m_workbenchRuntime->RecentlyOpenedWorkspaces();
 	const auto normalized = workbench::recent::CRecentlyOpenedWorkspaceService::Normalize(entry);
 	if (recent == nullptr || !normalized) return EWorkspaceWindowTransitionResult::Failed;
+	if (normalized->remoteIdentity) {
+		return ConnectRemoteFolder(&*normalized->remoteIdentity, false)
+			? EWorkspaceWindowTransitionResult::Succeeded : EWorkspaceWindowTransitionResult::Failed;
+	}
+	if (m_remoteWindow) return EWorkspaceWindowTransitionResult::Failed;
 	const auto localPath = normalized->uri.ToWindowsPath();
 	if (!localPath.value) return EWorkspaceWindowTransitionResult::Failed;
 	const DWORD attributes = ::GetFileAttributesW(localPath.value->c_str());
@@ -11853,10 +12461,41 @@ bool CEditWnd::IsMarkdownPreviewVisible() const noexcept
 	return m_markdownPreviewVisible;
 }
 
+workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteTexCommand(bool build)
+{
+	using Status = workbench::commands::EWorkbenchCommandExecutionStatus;
+	const auto notify = [this](UINT id) {
+		::MessageBoxW(GetHwnd(), std::wstring(CSelectLang::LoadStringW(id)).c_str(), GSTR_APPNAME, MB_OK | MB_ICONINFORMATION);
+	};
+	if (!HasActiveEditorInput() || (m_senpReadonlyEditors && m_senpReadonlyEditors->IsReadonlyActive())
+		|| tex::PdfName(GetDocument()->m_cDocType.LanguageFileName()).empty()
+		|| (build && GetDocument()->m_cDocEditor.IsModified())) {
+		notify(STR_WORKBENCH_TEX_SOURCE);
+		return { Status::NotApplicable, "a saved TeX document is required" };
+	}
+	if (GetDocument()->IsRemoteDocument()) {
+		if (!build) return PreviewRemoteTex();
+		notify(STR_WORKBENCH_TEX_REMOTE);
+		return { Status::Unsupported, "remote compilation requires a configured Linux build task" };
+	}
+	auto result = tex::PreviewLocal(m_texPreview, GetHwnd(), GetDocument()->m_cDocFile.GetFilePath(), build);
+	if (result == tex::PreviewResult::Started) return { Status::Succeeded, {} };
+	notify(result == tex::PreviewResult::Busy ? STR_WORKBENCH_TEX_BUSY : STR_WORKBENCH_TEX_INVALID);
+	return { Status::Failed, "could not start TeX preview" };
+}
+
+std::wstring CEditWnd::MarkdownSourceIdentity() const
+{
+	const auto* document = GetDocument();
+	return document->IsRemoteDocument() ? document->GetRemoteResourceUri()
+		: std::wstring(document->m_cDocFile.GetFilePath());
+}
+
 bool CEditWnd::IsMarkdownPreviewAvailable() const
 {
 	if (!HasActiveEditorInput()) return false;
-	const auto filePath = m_pcEditDoc->m_cDocFile.GetFilePath();
+	const auto name = m_pcEditDoc->m_cDocType.LanguageFileName();
+	const auto* filePath = name.c_str();
 	return CheckEXT(filePath, L"md") || CheckEXT(filePath, L"markdown")
 		|| CheckEXT(filePath, L"mdown") || CheckEXT(filePath, L"mkd");
 }
@@ -11890,9 +12529,12 @@ std::wstring CEditWnd::GetWorkspaceRootName() const
 
 bool CEditWnd::EnsureMarkdownPreview()
 {
-	if (m_markdownPreview && m_markdownPreview->IsCreated()) {
+	const bool remote = GetDocument()->IsRemoteDocument();
+	if (m_markdownPreview && m_markdownPreview->IsCreated() && m_markdownPreviewForRemote == remote) {
 		return true;
 	}
+	m_markdownPreview.reset();
+	m_markdownPreviewForRemote = remote;
 	std::shared_ptr<markdown::IMarkdownRemoteImageFetcher> remoteImageFetcher;
 	if (m_workbenchRuntime != nullptr) {
 		try {
@@ -11901,7 +12543,8 @@ bool CEditWnd::EnsureMarkdownPreview()
 				m_workbenchRuntime->Bootstrap().UserDataProfile().SelectedProfileId());
 			const auto snapshot = networkPolicy.Snapshot();
 			if (snapshot && snapshot.snapshot) {
-				remoteImageFetcher = markdown::CreateMarkdownRemoteImageFetcher(*snapshot.snapshot);
+				remoteImageFetcher = markdown::CreateMarkdownRemoteImageFetcher(*snapshot.snapshot,
+					remote ? markdown::ImageDocumentOrigin::RemoteWorkspace : markdown::ImageDocumentOrigin::Local);
 			}
 		}
 		catch (...) {
@@ -11920,10 +12563,24 @@ bool CEditWnd::EnsureMarkdownPreview()
 	m_markdownPreview->SetPalette(theme::CThemeService::EffectivePalette(mode));
 	const auto dpi = GetHwnd() == nullptr ? 96U : ::GetDpiForWindow(GetHwnd());
 	m_markdownPreview->SetEditorFont(GetLogfont(), dpi);
+	m_markdownPreview->SetPresentationBackpressureCheck([this](const auto& target) noexcept {
+		if (!m_frameRuntimeState || !m_frameRuntimeState->leaseHolder) return false;
+		const auto* runtime = m_frameRuntimeState->leaseHolder->RuntimePointer();
+		if (!runtime) return false;
+		const auto state = runtime->PresentationSurfaceSnapshot(target.surfaceId);
+		return state && state->visible && state->surfaceLifetimeEpoch == target.surfaceLifetimeEpoch
+			&& state->deviceEpoch == target.deviceEpoch && state->layoutEpoch == target.layoutEpoch
+			&& state->state == workbench::rendering::EFramePresentationSurfaceState::Backpressured;
+	});
+	if (remote) {
+		m_markdownPreview->SetWorkspaceLinkCallback([this](std::wstring path) {
+			OpenMarkdownWorkspaceLink(std::move(path));
+		});
+	}
 	m_markdownPreview->SetSourceLineCallback([this](std::size_t sourceLine) {
 		if (!HasActiveEditorInput()) return;
 		if (m_markdownPreviewCommandState.SourceIdentity()
-			!= GetDocument()->m_cDocFile.GetFilePath()) return;
+			!= MarkdownSourceIdentity()) return;
 		const auto boundedLine = static_cast<int>((std::min)(sourceLine,
 			static_cast<std::size_t>(std::numeric_limits<int>::max())));
 		CLayoutPoint layoutPosition;
@@ -11948,7 +12605,7 @@ void CEditWnd::SyncMarkdownPreviewToEditorScroll(const CEditView& view)
 	if (m_markdownPreviewScrollSyncing) return;
 	if (!HasActiveEditorInput()) return;
 	if (m_markdownPreviewCommandState.SourceIdentity()
-		!= GetDocument()->m_cDocFile.GetFilePath()) return;
+		!= MarkdownSourceIdentity()) return;
 	CLogicPoint logicPosition;
 	GetDocument()->m_cLayoutMgr.LayoutToLogic(
 		CLayoutPoint(CLayoutInt(0), view.GetTextArea().GetViewTopLine()), &logicPosition);
@@ -11967,7 +12624,7 @@ void CEditWnd::CloseMarkdownPreview() noexcept
 	m_markdownPreviewCommandState.Reset();
 	m_markdownPreviewVisible = false;
 	m_markdownPreviewDirty = false;
-	m_markdownPreviewRevision = -1;
+	m_markdownPreviewRevision.reset();
 	m_markdownPreviewGeneration = 0;
 	if (m_markdownPreview) m_markdownPreview->Close();
 	m_markdownPreview.reset();
@@ -12011,21 +12668,48 @@ std::wstring CEditWnd::GetMarkdownPreviewSource(bool* truncated)
 	return source;
 }
 
+void CEditWnd::ObserveMarkdownPreviewSource()
+{
+	if (m_markdownPreviewVisible) {
+		const auto sourceIdentity = MarkdownSourceIdentity();
+		const bool sourceIsMarkdown = IsMarkdownPreviewAvailable();
+		const bool wasLocked = m_markdownPreviewCommandState.IsLocked();
+		const bool sameIdentity = m_markdownPreviewCommandState.SourceIdentity() == sourceIdentity;
+		(void)m_markdownPreviewCommandState.ObserveActiveSource(sourceIdentity, sourceIsMarkdown);
+		m_markdownPreviewVisible = m_markdownPreviewCommandState.IsVisible();
+		if (m_markdownPreviewVisible && sourceIsMarkdown && (!wasLocked || sameIdentity)) {
+			if (!EnsureMarkdownPreview()) {
+				CloseMarkdownPreview();
+				return;
+			}
+			if (!sameIdentity || m_markdownPreviewForRemote) m_markdownPreview->SetDocument({});
+			m_markdownPreviewDirty = true;
+			m_markdownPreviewRevision.reset();
+			RefreshMarkdownPreview();
+		} else if (!m_markdownPreviewVisible && m_markdownPreview) {
+			m_markdownPreview->Show(false);
+		}
+		if (GetHwnd() != nullptr) {
+			RECT client{};
+			::GetClientRect(GetHwnd(), &client);
+			(void)OnSize2(m_nWinSizeType, MAKELONG(client.right - client.left, client.bottom - client.top), false);
+		}
+	}
+}
+
 void CEditWnd::RefreshMarkdownPreview()
 {
 	if (!m_markdownPreviewVisible || !m_markdownPreview) {
 		return;
 	}
-	const auto activeSourceIdentity = GetDocument()->m_cDocFile.GetFilePath();
+	const auto activeSourceIdentity = MarkdownSourceIdentity();
 	if (m_markdownPreviewCommandState.IsLocked()
 		&& m_markdownPreviewCommandState.SourceIdentity() != activeSourceIdentity) {
 		return;
 	}
 	bool truncated = false;
 	markdown::ParseOptions parseOptions;
-	parseOptions.documentPath = GetDocument()->m_cDocFile.GetFilePath();
-	parseOptions.workspaceRoot = GetSemanticWorkspaceRoot();
-	const auto revision = GetDocument()->m_cDocEditor.m_cOpeBuf.GetCurrentPointer();
+	const auto revision = GetDocument()->m_cDocLineMgr.GetTextRevision();
 	auto source = GetMarkdownPreviewSource(&truncated);
 	if (m_markdownPreviewGeneration == std::numeric_limits<std::uint64_t>::max()) {
 		// Stop and join the old worker before restarting the generation space, so
@@ -12039,9 +12723,11 @@ void CEditWnd::RefreshMarkdownPreview()
 			return;
 		}
 	}
-	const markdown::PreviewRenderKey key{ ++m_markdownPreviewGeneration, revision };
+	const markdown::PreviewRenderKey key{ ++m_markdownPreviewGeneration,
+		GetDocument()->m_cDocEditor.m_cOpeBuf.GetCurrentPointer() };
+	auto workspaceImages = PrepareMarkdownResources(parseOptions);
 	if (m_markdownPreview->QueueDocument(
-		std::move(source), std::move(parseOptions), truncated, key)) {
+		std::move(source), std::move(parseOptions), truncated, key, std::move(workspaceImages))) {
 		m_markdownPreviewRevision = revision;
 		m_markdownPreviewDirty = false;
 		const int caretLine = static_cast<int>(Int(GetActiveView().GetCaret().GetCaretLogicPos().y));
@@ -12055,7 +12741,7 @@ void CEditWnd::UpdateMarkdownPreviewIfNeeded()
 	if (!m_markdownPreviewVisible || !m_markdownPreview) {
 		return;
 	}
-	const auto activeSourceIdentity = GetDocument()->m_cDocFile.GetFilePath();
+	const auto activeSourceIdentity = MarkdownSourceIdentity();
 	if (m_markdownPreviewCommandState.IsLocked()
 		&& m_markdownPreviewCommandState.SourceIdentity() != activeSourceIdentity) {
 		// The locked projection owns its previous immutable render. Never refresh
@@ -12069,7 +12755,7 @@ void CEditWnd::UpdateMarkdownPreviewIfNeeded()
 		m_markdownPreview->Show(false);
 		return;
 	}
-	const auto revision = GetDocument()->m_cDocEditor.m_cOpeBuf.GetCurrentPointer();
+	const auto revision = GetDocument()->m_cDocLineMgr.GetTextRevision();
 	if (revision != m_markdownPreviewRevision) {
 		m_markdownPreviewRevision = revision;
 		m_markdownPreviewDirty = true;
@@ -12162,6 +12848,7 @@ RECT CEditWnd::LayoutMarkdownPreview(int left, int top, int right, int bottom, u
 	// The minimap travels with the editor half, so the view keeps the region left
 	// of it. The split was calculated over the region including the minimap's
 	// column, which is why no width is lost when the preview is hidden.
+	minimapWidth = std::min(minimapWidth, layout.EditorWidth());
 	minimapBounds = minimapOnLeft
 		? RECT{ layout.editorLeft, top, layout.editorLeft + minimapWidth, bottom }
 		: RECT{ layout.editorRight - minimapWidth, top, layout.editorRight, bottom };
@@ -12294,7 +12981,7 @@ void CEditWnd::AbortMarkdownPreviewResize() noexcept
 
 void CEditWnd::ToggleMarkdownPreview()
 {
-	const auto sourceIdentity = GetDocument()->m_cDocFile.GetFilePath();
+	const auto sourceIdentity = MarkdownSourceIdentity();
 	const auto result = m_markdownPreviewCommandState.ToggleNativeSibling(
 		sourceIdentity, IsMarkdownPreviewAvailable());
 	(void)ApplyMarkdownPreviewCommandResult(result);
@@ -12303,7 +12990,7 @@ void CEditWnd::ToggleMarkdownPreview()
 workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ExecuteMarkdownPreviewCommand(
 	markdown::MarkdownPreviewCommand command)
 {
-	const auto sourceIdentity = GetDocument()->m_cDocFile.GetFilePath();
+	const auto sourceIdentity = MarkdownSourceIdentity();
 	return ApplyMarkdownPreviewCommandResult(m_markdownPreviewCommandState.Apply(
 		command, sourceIdentity, IsMarkdownPreviewAvailable()));
 }
@@ -12337,9 +13024,11 @@ workbench::commands::WorkbenchCommandExecutionResult CEditWnd::ApplyMarkdownPrev
 			m_markdownPreviewVisible = false;
 			return { Status::Failed, "native Markdown preview window could not be created" };
 		}
-		const auto revision = GetDocument()->m_cDocEditor.m_cOpeBuf.GetCurrentPointer();
+		const auto revision = GetDocument()->m_cDocLineMgr.GetTextRevision();
 		if (!hadReusablePreview || result.identityChanged || m_markdownPreviewDirty
+			|| (!wasPreviewVisible && m_markdownPreviewForRemote)
 			|| m_markdownPreviewRevision != revision) {
+			if (result.identityChanged && m_markdownPreviewForRemote) m_markdownPreview->SetDocument({});
 			m_markdownPreviewDirty = true;
 			RefreshMarkdownPreview();
 		}
@@ -12397,6 +13086,7 @@ bool CEditWnd::PreTranslateWorkbenchMessage(MSG& message)
 		ClearWorkbenchKeybindingChord();
 	}
 	if (m_commandPaletteOverlay && m_commandPaletteOverlay->PreTranslateMessage(message)) return true;
+	if (m_debugConsole && m_debugConsole->PreTranslateMessage(message)) return true;
 	if (m_emptyEditorSurface && m_emptyEditorSurface->PreTranslateMessage(message)) return true;
 	if (message.message == WM_KEYDOWN) {
 		const workbench::editor::WorkbenchKeyModifiers modifiers{
@@ -12410,6 +13100,8 @@ bool CEditWnd::PreTranslateWorkbenchMessage(MSG& message)
 		// PreTranslateMessage would claim it further down this chain.
 		const workbench::editor::WorkbenchKeyFocusContext focusContext{
 			.terminalFocus = m_terminalTool != nullptr && m_terminalTool->IsTerminalInstanceMessage(message),
+			.debugState = FocusedDebugState(),
+			.editorTextFocus = HasActiveEditorInput() && chordFocusWindow == GetActiveView().GetHwnd(),
 		};
 		const auto input = m_workbenchKeybindingState.HandleKeyDown(
 			static_cast<std::uint32_t>(message.wParam), modifiers, ::GetTickCount64(),
@@ -12421,6 +13113,11 @@ bool CEditWnd::PreTranslateWorkbenchMessage(MSG& message)
 			});
 		switch (input.decision) {
 		case workbench::editor::EWorkbenchKeyInputDecision::PassThrough:
+			// A legacy accelerator addressed to a child window can consume
+			// Escape or navigation keys without dispatching WM_KEYDOWN.
+			if (m_senpReadonlyEditors && m_presentedEditorInputId && message.hwnd == focusWindow && !modifiers.alt
+				&& m_senpReadonlyEditors->HandleGitDiffKey(*m_presentedEditorInputId,
+					static_cast<std::uint32_t>(message.wParam), modifiers.shift, modifiers.control)) return true;
 			break;
 		case workbench::editor::EWorkbenchKeyInputDecision::BeginOrRestartChordAndConsume:
 			// The first stroke and a repeated Ctrl+K are terminal as soon as the
@@ -12489,12 +13186,13 @@ bool CEditWnd::EnsureQuickInputOverlay()
 
 bool CEditWnd::ShowCommandPalette()
 {
-	if (!GetHwnd() || !m_workbenchCommandRegistry) return false;
+	if (!GetHwnd() || !m_workbenchCommandRegistry || !RefreshWorkbenchCommandContext()) return false;
+	const auto paletteContext = m_workbenchContextKeyService->Snapshot();
 	const auto titleResolver = [](const workbench::commands::WorkbenchCommandDescriptor& descriptor) {
 		return ResolveLocalizedWorkbenchCommandTitle(descriptor);
 	};
 	const auto registeredCommands =
-		workbench::editor::SearchRegisteredCommandPalette(*m_workbenchCommandRegistry, L"", titleResolver);
+		workbench::editor::SearchRegisteredCommandPalette(*m_workbenchCommandRegistry, L"", titleResolver, &paletteContext);
 	if (registeredCommands.empty()) {
 		m_cStatusBar.SetStatusText(0, SBT_NOBORDERS,
 			LocalizedWorkbenchString(STR_WORKBENCH_COMMAND_PALETTE_NO_RESULTS).c_str());
@@ -12519,12 +13217,12 @@ bool CEditWnd::ShowCommandPalette()
 			.noResults = LocalizedWorkbenchString(STR_WORKBENCH_COMMAND_PALETTE_NO_RESULTS),
 		};
 	});
-	m_commandPaletteOverlay->SetSearchCallback([this, convertItems, titleResolver](std::wstring_view query) {
+	m_commandPaletteOverlay->SetSearchCallback([this, convertItems, titleResolver, paletteContext](std::wstring_view query) {
 		if (!m_workbenchCommandRegistry) {
 			return std::vector<workbench::quickinput::CommandPaletteItem>{};
 		}
 		return convertItems(workbench::editor::SearchRegisteredCommandPalette(
-			*m_workbenchCommandRegistry, query, titleResolver));
+			*m_workbenchCommandRegistry, query, titleResolver, &paletteContext));
 	});
 	m_commandPaletteOverlay->SetSelectionCallback({});
 	m_commandPaletteOverlay->SetAcceptCallback([this](std::wstring commandId) {
@@ -12606,26 +13304,7 @@ bool CEditWnd::FinalizeSuccessfulLegacyLoad()
 		m_startupOutlineReloadPending =
 			m_pShareData->m_Common.m_sWorkbench.m_bRightPanelVisible != FALSE;
 	}
-	if (m_markdownPreviewVisible) {
-		const auto sourceIdentity = GetDocument()->m_cDocFile.GetFilePath();
-		const bool sourceIsMarkdown = IsMarkdownPreviewAvailable();
-		const bool wasLocked = m_markdownPreviewCommandState.IsLocked();
-		const bool sameIdentity = m_markdownPreviewCommandState.SourceIdentity() == sourceIdentity;
-		(void)m_markdownPreviewCommandState.ObserveActiveSource(sourceIdentity, sourceIsMarkdown);
-		m_markdownPreviewVisible = m_markdownPreviewCommandState.IsVisible();
-		if (m_markdownPreviewVisible && sourceIsMarkdown && (!wasLocked || sameIdentity)) {
-			m_markdownPreviewDirty = true;
-			m_markdownPreviewRevision = -1;
-			RefreshMarkdownPreview();
-		} else if (!m_markdownPreviewVisible && m_markdownPreview) {
-			m_markdownPreview->Show(false);
-		}
-		if (GetHwnd() != nullptr) {
-			RECT client{};
-			::GetClientRect(GetHwnd(), &client);
-			(void)OnSize2(m_nWinSizeType, MAKELONG(client.right - client.left, client.bottom - client.top), false);
-		}
-	}
+	ObserveMarkdownPreviewSource();
 	m_cTabWnd.RefreshDocumentActionState();
 	// Complete the pre-load persistence token only after the authoritative core
 	// input and every native projection step reached their success terminal.  A
@@ -12715,6 +13394,14 @@ void CEditWnd::UpdateCaption()
 	// caption now so ShowWindow never exposes the class-name bootstrap caption.
 	// Outside that bounded transaction, preserve the historical draw-switch gate.
 	if( !GetActiveView().GetDrawSwitch() && !IsStartupDrawSuppressed() )return;
+	if (m_cTabWnd.HasEditorProjection()) {
+		const bool dirty = m_remoteWindow && GetDocument()->IsRemoteDocument() && GetDocument()->m_cDocEditor.IsModified();
+		m_cTabWnd.SetProjectedDirtyInput(dirty ? kLegacyEditorInputId : std::string_view{});
+	}
+	if (m_remoteWindow) {
+		UpdateRemoteCaption();
+		return;
+	}
 	if (!HasActiveEditorInput()) {
 		::SetWindowText(GetHwnd(), GSTR_APPNAME);
 		return;
@@ -13298,7 +13985,7 @@ void CEditWnd::LayoutMainMenu()
 	const auto hMenu = ::CreateMenu();
 
 	for (int i = 0; i < MAX_MAINMENU_TOP && pcMenu->m_nMenuTopIdx[i] >= 0; i++) {
-		nCount = ( i >= MAX_MAINMENU_TOP || pcMenu->m_nMenuTopIdx[i+1] < 0 ? pcMenu->m_nMainMenuNum : pcMenu->m_nMenuTopIdx[i+1] )
+		nCount = ( i + 1 >= MAX_MAINMENU_TOP || pcMenu->m_nMenuTopIdx[i+1] < 0 ? pcMenu->m_nMainMenuNum : pcMenu->m_nMenuTopIdx[i+1] )
 				- pcMenu->m_nMenuTopIdx[i];		// メニュー項目数
 		const auto cMainMenu = &pcMenu->m_cMainMenuTbl[pcMenu->m_nMenuTopIdx[i]];
 		switch (cMainMenu->m_nType) {
@@ -13536,7 +14223,7 @@ void CEditWnd::EndLayoutBars( BOOL bAdjust/* = TRUE*/ )
 		::SetWindowPos( m_cDlgFuncList.GetHwnd(), HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE );
 	}
 	if( m_cMiniMapView.GetHwnd() ){
-		::ShowWindow( m_cMiniMapView.GetHwnd(), nCmdShow );
+		::ShowWindow( m_cMiniMapView.GetHwnd(), m_markdownPreviewCommandState.ReplacesSource() ? SW_HIDE : nCmdShow );
 	}
 	if (m_markdownPreview) {
 		m_markdownPreview->Show(nCmdShow == SW_SHOW && m_markdownPreviewVisible);
@@ -14047,7 +14734,8 @@ LRESULT CEditWnd::DispatchEvent(
 		/* ファイルがドロップされた */
 		OnDropFiles( (HDROP) wParam );
 		return 0L;
-	case WM_QUERYENDSESSION:	//OSの終了
+	case WM_QUERYENDSESSION: {	//OSの終了
+		ScopedWorkingCopyValue closing(m_closeTarget, CloseTarget::NoResume);
 		if( OnClose( nullptr, false ) ){
 			::DestroyWindow( hwnd );
 			return TRUE;
@@ -14055,10 +14743,12 @@ LRESULT CEditWnd::DispatchEvent(
 		else{
 			return FALSE;
 		}
+	}
 	case WM_DESTROY:
 		AbortStartupDrawTransaction();
 		m_dispatchReady = false;
 		AbortMarkdownPreviewResize();
+		m_texPreview.reset();
 		CloseMarkdownPreview();
 		CloseWorkbench();
 		if (m_customFrame) {
@@ -14124,7 +14814,33 @@ LRESULT CEditWnd::DispatchEvent(
 		/* エディタ－トレイ間でのUI特権分離の確認メッセージ */	// 2007.06.07 ryoji
 		return LRESULT(lParam);
 
-	case MYWM_CLOSE:
+	case MYWM_WORKBENCH_SAVE_DIRTY: {
+		const auto& tabs = m_pShareData->m_Common.m_sTabBar;
+		if (!tabs.m_bDispTabWnd || tabs.m_bDispTabWndMultiWin || m_saveAllInProgress
+			|| m_workingCopyBackendEffectInProgress || !workbench::window::MatchesSaveTarget(
+				CAppNodeManager::getInstance()->GetEditNode(hwnd), static_cast<int>(wParam), static_cast<DWORD>(lParam))) {
+			return static_cast<LRESULT>(workbench::window::SaveReply::Failed);
+		}
+		ScopedWorkingCopyValue saving(m_saveAllInProgress, true);
+		return SaveDirtyWorkbenchEditor();
+	}
+
+	case MYWM_WORKBENCH_RESUME_REMOTE_CLOSE:
+	case MYWM_CLOSE: {
+		const bool resumed = uMsg == MYWM_WORKBENCH_RESUME_REMOTE_CLOSE;
+		if (resumed) {
+			switch (TakeRemoteCloseTarget()) {
+			case CloseTarget::NoResume: return FALSE;
+			case CloseTarget::Editor:
+				return ExecuteActiveWorkingCopyCommand(workbench::editor::command_ids::CloseActiveEditor);
+			case CloseTarget::Frame:
+				return ::SendMessageW(hwnd, WM_CLOSE, 0, 0);
+			case CloseTarget::TabWindow:
+				// Reuse the merged-tab policy below, including retain-empty.
+				wParam = 0;
+				break;
+			}
+		}
 		/* エディタへの終了要求 */
 		// Closing the last window of a merged-tab group with the retain-empty
 		// option used to launch a replacement editor process and destroy this
@@ -14147,10 +14863,13 @@ LRESULT CEditWnd::DispatchEvent(
 				return ExecuteActiveWorkingCopyCommand(
 					workbench::editor::command_ids::CloseActiveEditor,
 					PM_CLOSE_GREPNOCONFIRM == (PM_CLOSE_GREPNOCONFIRM & wParam),
-					false ) ? TRUE : FALSE;
+					CloseTarget::Editor ) ? TRUE : FALSE;
 			}
 		}
-		if( FALSE != ( nRet = OnClose( (HWND)lParam,
+		ScopedWorkingCopyValue closing(m_closeTarget,
+			(wParam & PM_CLOSE_EXIT) ? CloseTarget::NoResume : CloseTarget::TabWindow);
+		const auto activate = resumed ? CAppNodeManager::getInstance()->GetNextTab(hwnd) : (HWND)lParam;
+		if( FALSE != ( nRet = OnClose( activate,
 				PM_CLOSE_GREPNOCONFIRM == (PM_CLOSE_GREPNOCONFIRM & wParam) )) ){	// Jan. 23, 2002 genta 警告抑制
 			//プラグイン：DocumentCloseイベント実行
 			if (HasActiveEditorInput()) {
@@ -14189,6 +14908,7 @@ LRESULT CEditWnd::DispatchEvent(
 			::DestroyWindow( hwnd );
 		}
 		return nRet;
+	}
 	case MYWM_ALLOWACTIVATE:
 		::AllowSetForegroundWindow((DWORD)wParam);
 		return 0L;
@@ -14721,12 +15441,14 @@ sakura::editor::EditorFrameEffect CEditWnd::HandleEditorFrameEvent(
 		UpdateFrameRuntimeCadence();
 		return { EditorFrameEffectKind::ForwardToDefault, 0 };
 
-	case EditorFrameEventKind::CloseRequested:
+	case EditorFrameEventKind::CloseRequested: {
+		ScopedWorkingCopyValue closing(m_closeTarget, CloseTarget::Frame);
 		if (OnClose(nullptr, false)) {
 			::DestroyWindow(GetHwnd());
 			return { EditorFrameEffectKind::CloseAccepted, 0 };
 		}
 		return { EditorFrameEffectKind::CloseRefused, 0 };
+	}
 
 	case EditorFrameEventKind::DpiChanged:
 		UpdateFrameRuntimeCadence();
@@ -14743,6 +15465,7 @@ sakura::editor::EditorFrameEffect CEditWnd::HandleEditorFrameEvent(
 */
 int	CEditWnd::OnClose(HWND hWndActive, bool bGrepNoConfirm )
 {
+	if (!AllowRemoteTransition()) return FALSE;
 	/* ファイルを閉じるときのMRU登録 & 保存確認 & 保存実行 */
 	int nRet = TRUE;
 	const bool workspacePreflightAccepted = std::exchange(m_workspaceReplacementClosePreflightAccepted, false);
@@ -14756,7 +15479,7 @@ int	CEditWnd::OnClose(HWND hWndActive, bool bGrepNoConfirm )
 	else if (HasActiveEditorInput()) {
 		nRet = m_workingCopyCoordinator
 			? (ExecuteActiveWorkingCopyCommand(
-				workbench::editor::command_ids::CloseActiveEditor, bGrepNoConfirm, true) ? TRUE : FALSE)
+				workbench::editor::command_ids::CloseActiveEditor, bGrepNoConfirm, m_closeTarget) ? TRUE : FALSE)
 			: GetDocument()->OnFileClose(bGrepNoConfirm);
 	}
 	if( !nRet ) return nRet;
@@ -14968,7 +15691,7 @@ void CEditWnd::InitMenu( HMENU hMenu, UINT uPos, BOOL fSystemMenu )
 	mi.dwStyle = MNS_CHECKORBMP;
 	SetMenuInfo(hMenu, &mi);
 
-	if( hMenu == ::GetSubMenu( GetMainMenuHandle(), uPos )
+	if( uPos < MAX_MAINMENU_TOP && hMenu == ::GetSubMenu( GetMainMenuHandle(), uPos )
 		&& !fSystemMenu ){
 		// 情報取得
 		const CommonSetting_MainMenu*	pcMenu = &m_pShareData->m_Common.m_sMainMenu;
@@ -14981,7 +15704,7 @@ void CEditWnd::InitMenu( HMENU hMenu, UINT uPos, BOOL fSystemMenu )
 		const wchar_t *pMenuName;
 
 		nIdxStr = pcMenu->m_nMenuTopIdx[uPos];
-		nIdxEnd = (uPos < MAX_MAINMENU_TOP) ? pcMenu->m_nMenuTopIdx[uPos+1] : -1;
+		nIdxEnd = (uPos + 1 < MAX_MAINMENU_TOP) ? pcMenu->m_nMenuTopIdx[uPos+1] : -1;
 		if (nIdxEnd < 0) {
 			nIdxEnd = pcMenu->m_nMainMenuNum;
 		}
@@ -15624,7 +16347,11 @@ LRESULT CEditWnd::OnTimer( WPARAM wParam, [[maybe_unused]] LPARAM lParam )
 	switch( wParam )
 	{
 	case IDT_EDIT:
+		if (!m_workbenchSessionTimer) PollWorkbenchSessions();
 		OnEditTimer();
+		break;
+	case IDT_WORKBENCH_SESSION:
+		if (m_workbenchSessionTimer) PollWorkbenchSessions();
 		break;
 	case IDT_TOOLBAR:
 		m_cToolbar.OnToolbarTimer();
@@ -15735,7 +16462,7 @@ void CEditWnd::PrintPreviewModeONOFF( void )
 			}
 		}
 		if( m_cMiniMapView.GetHwnd() ){
-			::ShowWindow( m_cMiniMapView.GetHwnd(), SW_SHOW );
+			::ShowWindow( m_cMiniMapView.GetHwnd(), m_markdownPreviewCommandState.ReplacesSource() ? SW_HIDE : SW_SHOW );
 		}
 		if (!HasActiveEditorInput()) {
 			::ShowWindow(m_cSplitterWnd.GetHwnd(), SW_HIDE);
@@ -15850,7 +16577,7 @@ void CEditWnd::LayoutStatusBarParts()
 	// Before the caret publishes its first snapshot, retain conservative widths.
 	// Subsequent updates use only the visible strings, so an empty character-code
 	// item no longer leaves a large hole in the right-aligned group.
-	if (!hasCurrentText && HasActiveEditorInput()) {
+	if (!hasCurrentText && ShowsDocumentEditor()) {
 		labels[1] = L"99999 行 9999 列";
 		labels[2] = L"CRLF";
 		labels[3] = L"AAAAAAAAAAAA";
@@ -16050,8 +16777,8 @@ LRESULT CEditWnd::OnSize2( WPARAM wParam, LPARAM lParam, bool bUpdateStatus )
 		? m_bottomWorkbenchPanel->GetState() : workbench::WorkbenchPanelState::Hidden;
 	layoutRequest.bottomPaneMaximized = m_bottomWorkbenchMaximized
 		&& layoutRequest.bottomPane != workbench::WorkbenchPanelState::Hidden;
-	layoutRequest.showMinimap = HasActiveEditorInput() && !layoutRequest.bottomPaneMaximized
-		&& m_cMiniMapView.GetHwnd() != nullptr;
+	layoutRequest.showMinimap = ShowsDocumentEditor() && !layoutRequest.bottomPaneMaximized
+		&& !m_markdownPreviewCommandState.ReplacesSource() && m_cMiniMapView.GetHwnd() != nullptr;
 	layoutRequest.minimapOnLeft = m_miniMapOptions.side == minimap::Side::Left;
 	layoutRequest.leftPaneWidthDip = m_leftWorkbenchPanel
 		? m_leftWorkbenchPanel->GetPendingExtentDip() : m_pShareData->m_Common.m_sWorkbench.m_nLeftPanelExtent96;
@@ -16255,8 +16982,7 @@ LRESULT CEditWnd::OnSize2( WPARAM wParam, LPARAM lParam, bool bUpdateStatus )
 
 	if( m_cMiniMapView.GetHwnd() ){
 		::ShowWindow(m_cMiniMapView.GetHwnd(),
-			layoutRequest.showMinimap && !m_pPrintPreview
-				&& !(m_senpReadonlyEditors && m_senpReadonlyEditors->IsReadonlyActive()) ? SW_SHOWNA : SW_HIDE);
+			layoutRequest.showMinimap && !m_pPrintPreview ? SW_SHOWNA : SW_HIDE);
 		(void)PositionChildForFrame(m_cMiniMapView.GetHwnd(), minimapBounds.left,
 			minimapBounds.top, std::max(0L, minimapBounds.right - minimapBounds.left),
 			std::max(0L, minimapBounds.bottom - minimapBounds.top));
@@ -17592,7 +18318,7 @@ bool CEditWnd::CreateEditViewBySplit(int nViewCount )
 	ビューの再初期化
 	@date 2010.04.10 CEditDoc::InitAllViewから移動
 */
-void CEditWnd::InitAllViews()
+void CEditWnd::InitAllViews(bool keepCaret)
 {
 	/* 先頭へカーソルを移動 */
 	for( int i = 0; i < GetAllViewCount(); ++i ){
@@ -17603,11 +18329,19 @@ void CEditWnd::InitAllViews()
 		/* 現在の選択範囲を非選択状態に戻す */
 		GetView(i).GetSelectionInfo().DisableSelectArea( false );
 
+		auto& caret = GetView(i).GetCaret();
+		const auto position = caret.GetCaretLayoutPos();
 		GetView(i).OnChangeSetting();
-		GetView(i).GetCaret().MoveCursor( CLayoutPoint(0, 0), true );
-		GetView(i).GetCaret().m_nCaretPosX_Prev = CLayoutInt(0);
+		if (keepCaret) {
+			GetView(i).AdjustScrollBars(FALSE);
+			caret.MoveCursorProperly(position, true);
+		} else {
+			caret.MoveCursor(CLayoutPoint(0, 0), true);
+		}
+		caret.m_nCaretPosX_Prev = caret.GetCaretLayoutPos().GetX2();
 	}
 	m_cMiniMapView.OnChangeSetting();
+	if (keepCaret) m_cMiniMapView.AdjustScrollBars(FALSE);
 }
 
 void CEditWnd::Views_RedrawAll()

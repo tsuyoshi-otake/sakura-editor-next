@@ -84,7 +84,8 @@ void CDocOutline::MakeTopicList_txt( CFuncInfoArr* pcFuncInfoArr )
 	//見出し記号
 	const wchar_t*	pszStarts = GetDllShareData().m_Common.m_sFormat.m_szMidashiKigou;
 	auto nStartsLen = int(wcslen(pszStarts));
-	const wchar_t* filePath = m_pcDocRef->m_cDocFile.GetFilePath();
+	const auto name = m_pcDocRef->m_cDocType.LanguageFileName();
+	const wchar_t* filePath = name.c_str();
 	const bool isMarkdown = CheckEXT(filePath, L"md")
 		|| CheckEXT(filePath, L"markdown")
 		|| CheckEXT(filePath, L"mdown")

@@ -97,6 +97,8 @@ public:
 		std::optional<std::string> activeInputId,
 		std::function<void(std::string_view)> select,
 		std::function<void(std::string_view)> close);
+	//! The retained remote document can be dirty even while a revision is active.
+	void SetProjectedDirtyInput(std::string_view inputId);
 	void ClearEditorProjection();
 	[[nodiscard]] bool HasEditorProjection() const noexcept { return !m_editorProjection.empty(); }
 	[[nodiscard]] std::wstring GetCurrentProcessTabTitle(bool full = false);
@@ -133,8 +135,8 @@ protected:
 	LRESULT OnDrawItem( HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam ) override;		/*!< WM_DRAWITEM処理 */
 	// 2005.09.01 ryoji ドラッグアンドドロップでタブの順序変更を可能に
 	/* サブクラス化した Tab でのメッセージ処理 */
-	LRESULT OnTabLButtonDown( WPARAM wParam, LPARAM lParam );	/*!< タブ部 WM_LBUTTONDOWN 処理 */
-	LRESULT OnTabLButtonUp( WPARAM wParam, LPARAM lParam );		/*!< タブ部 WM_LBUTTONUP 処理 */
+	LRESULT OnTabLButtonDown( POINTS point );	/*!< タブ部 WM_LBUTTONDOWN 処理 */
+	LRESULT OnTabLButtonUp( POINTS point );		/*!< タブ部 WM_LBUTTONUP 処理 */
 	LRESULT OnTabMouseMove( WPARAM wParam, LPARAM lParam );		/*!< タブ部 WM_MOUSEMOVE 処理 */
 	LRESULT OnTabTimer( WPARAM wParam, LPARAM lParam );			/*!< タブ部 WM_TIMER処理 */
 	LRESULT OnTabCaptureChanged( WPARAM wParam, LPARAM lParam );	/*!< タブ部 WM_CAPTURECHANGED 処理 */
@@ -239,6 +241,7 @@ private:
 	int			m_nBreadcrumbHeight = 0;
 	std::vector<EditorTabProjectionItem> m_editorProjection;
 	std::optional<std::string> m_editorProjectionActive;
+	std::string m_projectedDirtyInput;
 	std::function<void(std::string_view)> m_selectProjectedEditor;
 	std::function<void(std::string_view)> m_closeProjectedEditor;
 

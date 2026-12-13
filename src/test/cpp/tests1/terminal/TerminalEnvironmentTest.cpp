@@ -74,6 +74,30 @@ TEST(TerminalEnvironment, RejectsDuplicateCaseInsensitiveOverrides)
 	const auto result = BuildTerminalEnvironmentBlock(options, std::span<const std::wstring>{});
 	EXPECT_EQ(TerminalEnvironmentBuildStatus::InvalidOverride, result.status);
 	EXPECT_TRUE(result.block.empty());
+	options.environmentOverrides = { { L"\u00c4_VAR", L"one" }, { L"\u00e4_var", L"two" } };
+	EXPECT_EQ(TerminalEnvironmentBuildStatus::InvalidOverride,
+		BuildTerminalEnvironmentBlock(options, std::span<const std::wstring>{}).status);
+}
+
+TEST(TerminalEnvironment, ChildOverlayReplacesInheritedUnicodeNamesAndSortsByKey)
+{
+	const std::vector<std::wstring> inherited{
+		L"\u00c4_VAR=parent", L"\u00e4_var=duplicate", L"BUILD0=keep", L"BUILD=old"
+	};
+	TerminalLaunchOptions options;
+	options.environmentOverrides = { { L"\u00e4_var", L"child=value" }, { L"Build", L"" } };
+
+	const auto result = BuildTerminalEnvironmentBlock(options, inherited);
+	ASSERT_TRUE(result.Succeeded());
+	const auto entries = DecodeBlock(result.block);
+	ASSERT_GE(entries.size(), 2U);
+	EXPECT_EQ(L"Build=", entries[0]);
+	EXPECT_EQ(L"BUILD0=keep", entries[1]);
+	EXPECT_EQ(nullptr, FindBlockEntry(entries, L"\u00c4_VAR"));
+	const auto* child = FindBlockEntry(entries, L"\u00e4_var");
+	ASSERT_NE(nullptr, child);
+	EXPECT_EQ(L"\u00e4_var=child=value", *child);
+	EXPECT_EQ(L"\u00c4_VAR=parent", inherited[0]);
 }
 
 TEST(TerminalEnvironment, RejectsRelativeOrDelimitedPathDirectories)

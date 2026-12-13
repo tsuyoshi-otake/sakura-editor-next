@@ -99,11 +99,15 @@ public:
 		std::wstring processName,
 		std::wstring profileLabel,
 		std::wstring sequenceTitle,
-		std::wstring initialWorkingDirectory )
+		std::wstring initialWorkingDirectory,
+		std::wstring taskLabel = {},
+		std::wstring taskStatus = {} )
 		: m_processName(std::move(processName))
 		, m_profileLabel(std::move(profileLabel))
 		, m_sequenceTitle(std::move(sequenceTitle))
 		, m_initialWorkingDirectory(std::move(initialWorkingDirectory))
+		, m_taskLabel(std::move(taskLabel))
+		, m_taskStatus(std::move(taskStatus))
 	{
 	}
 
@@ -111,12 +115,16 @@ public:
 	[[nodiscard]] const std::wstring& ProfileLabel() const noexcept { return m_profileLabel; }
 	[[nodiscard]] const std::wstring& SequenceTitle() const noexcept { return m_sequenceTitle; }
 	[[nodiscard]] const std::wstring& InitialWorkingDirectory() const noexcept { return m_initialWorkingDirectory; }
+	[[nodiscard]] const std::wstring& TaskLabel() const noexcept { return m_taskLabel; }
+	[[nodiscard]] const std::wstring& TaskStatus() const noexcept { return m_taskStatus; }
 
 private:
 	std::wstring m_processName;
 	std::wstring m_profileLabel;
 	std::wstring m_sequenceTitle;
 	std::wstring m_initialWorkingDirectory;
+	std::wstring m_taskLabel;
+	std::wstring m_taskStatus;
 };
 
 struct ResolvedTerminalTabPresentation final {

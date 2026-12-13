@@ -9,6 +9,9 @@
 #include "CSelectLang.h"
 #include "sakura_rc.h"
 
+#include "remote/identity/RemoteIdentity.h"
+#include "remote/terminal/RemoteTerminalBackend.h"
+#include "remote/terminal/RemoteTransfer.h"
 #include "terminal/DefaultTerminalLaunchProfileService.h"
 #include "terminal/input/TerminalShortcutPreset.h"
 #include "terminal/window/TerminalClipboardPaste.h"
@@ -35,6 +38,7 @@
 #include <unordered_set>
 #include <utility>
 #include <imm.h>
+#include <shellapi.h>
 #include <windowsx.h>
 
 namespace terminal {
@@ -55,6 +59,7 @@ constexpr UINT kProtocolInputRetryMilliseconds = 30;
 //! the list autoscroll while the pointer rests at the list's top or bottom edge.
 constexpr UINT_PTR kTerminalDropHoverTimer = 0x5348;
 constexpr UINT_PTR kTerminalDragAutoScrollTimer = 0x5349;
+constexpr UINT_PTR kRemoteTransferTimer = 0x534a;
 constexpr UINT kTerminalDragAutoScrollMilliseconds = 100;
 //! The dragged pane is dimmed with the panel background at this alpha.
 constexpr std::uint8_t kTerminalDragSourceDimAlpha = 0x80;
@@ -69,6 +74,8 @@ constexpr UINT kCommandSplitTerminalDown = 7;
 constexpr UINT kCommandRunTask = 8;
 constexpr UINT kCommandRunBuildTask = 9;
 constexpr UINT kCommandUnsplitTerminal = 10;
+constexpr UINT kCommandPastePaths = 11;
+constexpr UINT kCommandCancelTransfer = 12;
 constexpr UINT kCommandProfileFirst = 1000;
 constexpr UINT kCommandTabFirst = 2000;
 constexpr UINT kCommandShortcutPresetFirst = 3000;
@@ -110,6 +117,7 @@ bool EnsureToolClass( HINSTANCE instance )
 
 struct NotificationGate {
 	std::mutex mutex;
+	UINT_PTR authority{};
 	HWND window{};
 	bool alive{ true };
 	bool stateWakePending{};
@@ -122,6 +130,160 @@ struct NotificationGate {
 	//! exit, or the start of an agent image, wakes the UI thread, so a build that
 	//! spawns hundreds of compilers costs one image-name check per process here.
 	std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> agentProcessIds;
+};
+
+using TransferPhase = remote::RemoteTransferPhase;
+
+//! One capture or published batch at a time per remote panel. The status
+//! object belongs to a single PTY lifetime, including across tab-id reuse.
+struct RemotePaste {
+	std::shared_ptr<remote::RemoteTerminalStatus> source;
+	std::uint64_t tabId{};
+	std::uint64_t captureId{};
+	std::uint64_t inputRevision{};
+	remote::RemoteTransferStamp stamp;
+	remote::RemoteTransferSnapshot snapshot;
+	int notice{};
+	bool confirming{};
+
+	bool Pending() const noexcept { return snapshot.phase == TransferPhase::PastePending; }
+	bool CanCancel() const noexcept
+	{
+		return captureId || snapshot.phase == TransferPhase::Transferring || Pending();
+	}
+	bool Active() const noexcept
+	{
+		return CanCancel() || snapshot.phase == TransferPhase::Submitting || snapshot.phase == TransferPhase::Cancelling;
+	}
+
+	std::wstring Label( std::optional<std::uint64_t> selected ) const
+	{
+		if( notice ) return LS(notice);
+		if( captureId ) return LS(STR_TERMINAL_TRANSFER_CAPTURE);
+		switch( snapshot.phase ) {
+		case TransferPhase::Idle: return {};
+		case TransferPhase::Transferring:
+			return std::wstring(LS(STR_TERMINAL_TRANSFER_PROGRESS)) + L" " +
+				std::to_wstring(snapshot.totalBytes ? 100ULL * snapshot.completedBytes / snapshot.totalBytes : 0) + L"%";
+		case TransferPhase::PastePending:
+			if( snapshot.errorCode == L"path_too_long" ) return LS(STR_TERMINAL_TRANSFER_PATH_LIMIT);
+			return LS(selected == tabId && snapshot.errorCode.empty()
+				? STR_TERMINAL_TRANSFER_PENDING : STR_TERMINAL_TRANSFER_FENCED);
+		case TransferPhase::Submitting: return LS(STR_TERMINAL_TRANSFER_SUBMITTING);
+		case TransferPhase::InputAccepted: return LS(STR_TERMINAL_TRANSFER_ACCEPTED);
+		case TransferPhase::InputOutcomeUnknown: return LS(STR_TERMINAL_TRANSFER_UNKNOWN);
+		case TransferPhase::TransferFailed:
+			return LS(snapshot.errorCode == L"quota_exceeded" || snapshot.errorCode == L"quota"
+				|| snapshot.errorCode == L"too_large"
+				? STR_TERMINAL_TRANSFER_LIMIT : STR_TERMINAL_TRANSFER_FAILED);
+		case TransferPhase::Cancelled: return LS(STR_TERMINAL_TRANSFER_CANCELLED);
+		case TransferPhase::Expired: return LS(STR_TERMINAL_TRANSFER_EXPIRED);
+		case TransferPhase::Cancelling: return LS(STR_TERMINAL_TRANSFER_CANCELLING);
+		}
+		return {};
+	}
+};
+
+//! The Linux runtime is private to a single binding. Its instances cannot be
+//! enumerated, addressed or injected into by the Windows Harness Bridge.
+struct RemotePanel {
+	remote::RemoteSessionSnapshot connection;
+	std::optional<remote::RemoteProjectIdentity> identity;
+	std::shared_ptr<CTerminalRuntimeService> runtime;
+	// Interactive creation is synchronous from the panel. Tasks may start
+	// concurrently and be attached later, in a different order. Only the
+	// runtime's assigned instance ID associates a task with its PTY status.
+	std::mutex launchMutex;
+	bool retired{};
+	std::shared_ptr<remote::RemoteTerminalStatus> starting;
+	std::unordered_map<std::uint64_t, std::shared_ptr<remote::RemoteTerminalStatus>> taskSources;
+	struct TaskTab {
+		TerminalInstanceId instanceId;
+		std::wstring label;
+	};
+	std::unordered_map<std::uint64_t, TaskTab> taskTabs;
+	std::unordered_map<std::uint64_t, std::shared_ptr<remote::RemoteTerminalStatus>> tabs;
+	RemotePaste paste;
+	int notice{};
+
+	void Retire() noexcept
+	{
+		{
+			const std::lock_guard lock(launchMutex);
+			retired = true;
+			taskSources.clear();
+			starting.reset();
+		}
+		if( auto service = std::exchange(runtime, {}) ) service->BeginClose();
+	}
+
+	void RemoveTab( std::uint64_t id )
+	{
+		tabs.erase(id);
+		if( const auto task = taskTabs.find(id); task != taskTabs.end() ) {
+			const std::lock_guard lock(launchMutex);
+			taskSources.erase(task->second.instanceId.value);
+			taskTabs.erase(task);
+		}
+	}
+
+	[[nodiscard]] bool Matches( const remote::RemoteSessionSnapshot& other ) const
+	{
+		return identity && connection.epoch == other.epoch && connection.sessionId == other.sessionId
+			&& remote::MatchesRemoteReconnect(*identity, other);
+	}
+
+	[[nodiscard]] bool CanWrite( std::uint64_t tabId ) const
+	{
+		const auto tab = tabs.find(tabId);
+		return identity && tab != tabs.end() &&
+			tab->second->phase.load() == remote::RemoteTerminalPhase::Running;
+	}
+
+	[[nodiscard]] std::wstring Label() const
+	{
+		if( !identity ) return LS(STR_TERMINAL_REMOTE_OFFLINE);
+		return (connection.options.kind == remote::RemoteKind::Wsl ? L"WSL: " : L"SSH: ")
+			+ connection.options.target;
+	}
+
+	[[nodiscard]] std::wstring Status( std::optional<std::uint64_t> active ) const
+	{
+		auto text = Label();
+		if( const auto transfer = paste.Label(active); !transfer.empty() ) {
+			// Keep the operation and percentage visible for a long SSH alias.
+			text = transfer + L"   " + text;
+			if( paste.tabId ) text += L"   #" + std::to_wstring(paste.tabId);
+		}
+		if( !identity ) {
+			if( std::any_of(tabs.begin(), tabs.end(), [](const auto& tab) {
+				return !tab.second->stopConfirmed.load();
+			}) ) {
+				text += L"   ";
+				text += LS(STR_TERMINAL_REMOTE_UNCONFIRMED);
+			}
+			return text;
+		}
+		const auto entry = tabs.find(active.value_or(0));
+		if( entry == tabs.end() ) return text;
+		const auto& status = *entry->second;
+		text += L"   ";
+		switch( status.phase.load() ) {
+		case remote::RemoteTerminalPhase::Starting: return text + LS(STR_TERMINAL_REMOTE_STARTING);
+		case remote::RemoteTerminalPhase::Running:
+			if( notice ) return text + LS(notice);
+			if( const auto task = taskTabs.find(entry->first); task != taskTabs.end() ) return text + task->second.label;
+			return paste.tabId ? text : text + L"/bin/bash";
+		case remote::RemoteTerminalPhase::Closing:
+		case remote::RemoteTerminalPhase::Failed:
+		case remote::RemoteTerminalPhase::Exited:
+			if( !status.stopConfirmed.load() ) return text + LS(STR_TERMINAL_REMOTE_UNCONFIRMED);
+			text += LS(STR_TERMINAL_REMOTE_EXITED);
+			if( const auto signal = status.signal.load() ) text += L" (SIG " + std::to_wstring(signal) + L")";
+			break;
+		}
+		return text;
+	}
 };
 
 //! Runs on the backend notification worker with the gate locked.
@@ -336,15 +498,21 @@ struct CTerminalTool::Impl {
 				return profiles->Resolve(size, workingDirectory);
 			};
 		}
+		manager = MakeManager(std::move(dependencies), 0);
+	}
+
+	std::unique_ptr<TerminalTabManager> MakeManager(
+		TerminalTabManagerDependencies dependencies, UINT_PTR authority )
+	{
 		const std::weak_ptr<NotificationGate> weakGate = gate;
-		manager = std::make_unique<TerminalTabManager>(std::move(dependencies), [weakGate](const TerminalTabEvent& event) {
+		return std::make_unique<TerminalTabManager>(std::move(dependencies), [weakGate, authority](const TerminalTabEvent& event) {
 			const auto gate = weakGate.lock();
 			if( !gate ) return;
 			HWND target = nullptr;
 			bool post = false;
 			{
 				const std::lock_guard lock(gate->mutex);
-				if( gate->alive ) {
+				if( gate->alive && gate->authority == authority ) {
 					target = gate->window;
 					if( event.kind == TerminalTabEventKind::OutputAvailable ) {
 						post = gate->outputWakePending.insert(event.tabId).second;
@@ -366,8 +534,9 @@ struct CTerminalTool::Impl {
 				: event.kind == TerminalTabEventKind::JobProcess ? kJobProcessMessage
 				: event.kind == TerminalTabEventKind::TopologyChanged ? kTopologyChangedMessage
 				: kStateChangedMessage;
-			if( ::PostMessageW(target, message, static_cast<WPARAM>(event.tabId), 0) ) return;
+			if( ::PostMessageW(target, message, static_cast<WPARAM>(event.tabId), static_cast<LPARAM>(authority)) ) return;
 			const std::lock_guard lock(gate->mutex);
+			if( gate->authority != authority ) return;
 			if( event.kind == TerminalTabEventKind::OutputAvailable ) {
 				gate->outputWakePending.erase(event.tabId);
 			} else if( event.kind == TerminalTabEventKind::JobProcess ) {
@@ -383,6 +552,18 @@ struct CTerminalTool::Impl {
 	std::shared_ptr<NotificationGate> gate;
 	std::shared_ptr<CDefaultTerminalLaunchProfileService> profileService;
 	std::unique_ptr<TerminalTabManager> manager;
+	std::shared_ptr<RemotePanel> remotePanel;
+	TerminalRemotePortResolver remotePorts;
+	HWND pasteButton{};
+	HWND cancelTransferButton{};
+	LONG transferButtonsWidth{};
+	UINT transferTimerInterval{};
+	std::wstring accessibleRemoteStatus;
+	UINT_PTR nextAuthority{};
+	std::unique_ptr<TerminalTabManager> suspendedLocal;
+	TerminalGroupLayout localLayout;
+	std::wstring localDirectory;
+	std::size_t localFirstVisible{};
 	TerminalNativeFrameBridgePtr nativeFrameBridge;
 	std::uint64_t nativeDeviceEpoch = 1;
 	//! Which tabs host an AI agent CLI (#402). Updated only by events: a title
@@ -390,15 +571,26 @@ struct CTerminalTool::Impl {
 	//! a session/tab-set change re-observes a job. Nothing here polls.
 	TerminalAgentPresenceTracker agentPresence;
 	std::function<void()> agentPresenceSink;
+	std::function<void()> taskFailureRevealSink;
 
 	// A terminal session belongs to exactly one group; only the selected group
 	// owns native viewport HWNDs at a time. The ordered groups and each group's
 	// recursive split tree live in groupLayout, the HWND-free model.
 	struct TerminalPane final {
 		std::uint64_t tabId{};
+		// Outlive the window's borrowed pointers, including during a delayed
+		// tmux close notification and across a replacement of the same tab.
+		std::shared_ptr<TerminalInstance> projection;
 		std::unique_ptr<CTerminalWnd> window;
 		bool needsFullRepaint{};
 		ULONGLONG synchronizedOutputSince{};
+
+		void Bind( std::shared_ptr<TerminalInstance> next )
+		{
+			window->SetInputAdapter(next ? next->InputAdapter() : nullptr);
+			window->SetModel(next ? next->Model() : nullptr);
+			projection = std::move(next);
+		}
 	};
 
 	struct WorkspaceProjectionState final {
@@ -568,11 +760,11 @@ struct CTerminalTool::Impl {
 		destroyingPaneRenderers = true;
 		for( auto& pane : panes ) {
 			if( !pane.window ) continue;
+			if( remotePanel && remotePanel->paste.tabId == pane.tabId ) FenceTransfer();
 			pane.window->SetNativeFrameReadySink({});
 			pane.window->SetFocusSink(nullptr);
 			pane.window->SetPaneGrabHandler({});
-			pane.window->SetInputAdapter(nullptr);
-			pane.window->SetModel(nullptr);
+			pane.Bind(nullptr);
 			pane.window->Close();
 		}
 		panes.clear();
@@ -606,6 +798,7 @@ struct CTerminalTool::Impl {
 
 	void SetScrollbackLimit( std::size_t lines )
 	{
+		if( suspendedLocal ) static_cast<void>(suspendedLocal->SetScrollbackLimit(lines));
 		for( const auto& mutation : manager->SetScrollbackLimit(lines) ) {
 			if( auto* pane = FindPane(mutation.tabId); pane && pane->window ) {
 				pane->window->ApplyScrollbackChange(mutation.change);
@@ -616,7 +809,9 @@ struct CTerminalTool::Impl {
 	void OnPaneFocused( std::uint64_t tabId )
 	{
 		terminalTabsFocused = false;
+		if( manager->ActiveTabId() != tabId ) FenceTransfer();
 		if( manager->SelectTab(tabId) ) {
+			InvalidateRemoteStatus();
 			EnsureTerminalTabVisible(tabId);
 			InvalidateTabs();
 			InvalidateTerminalTabs();
@@ -630,15 +825,39 @@ struct CTerminalTool::Impl {
 		// preserving the no-session-until-activation contract.  tabId == 0 is that
 		// intentionally unbound viewport and is never a TerminalTabManager id.
 		const bool unboundViewport = tabId == 0;
-		if( !window || !instance || closed || (!unboundViewport && !manager->Model(tabId)) ) return false;
+		if( !window || !instance || closed ) return false;
+		auto projection = unboundViewport ? nullptr : manager->AcquireProjection(tabId);
+		if( !unboundViewport && !projection ) return false;
 		auto candidate = std::make_unique<CTerminalWnd>(TerminalSurfaceIdForTab(tabId));
 		if( !candidate->Create(window, instance) ) return false;
+		if( remotePanel ) {
+			candidate->SetRemoteFilePasteSink([this, tabId, renderer = candidate.get()](TerminalRemotePaste captured) {
+				return HandleRemoteCapture(tabId, renderer, std::move(captured));
+			});
+			candidate->SetRemoteInputFence([this, tabId] {
+				if( remotePanel && remotePanel->paste.tabId == tabId ) FenceTransfer();
+			});
+			candidate->SetLinkOpener([this, tabId](std::wstring_view uri) {
+				if( !remotePanel || !remotePanel->identity || !remotePanel->tabs.contains(tabId) ) return false;
+				const auto target = ResolveRemoteTerminalWebLink(uri, remotePorts);
+				remotePanel->notice = target ? 0 : STR_TERMINAL_REMOTE_FORWARD;
+				InvalidateRemoteStatus();
+				return target && reinterpret_cast<INT_PTR>(::ShellExecuteW(window, L"open",
+					target->c_str(), nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+			});
+		}
 		candidate->SetInputSink([this, tabId](std::span<const std::uint8_t> bytes) {
+			if( remotePanel ) {
+				if( !remotePanel->CanWrite(tabId) ) return TerminalQueueInputResult::NotRunning;
+				if( remotePanel->paste.tabId == tabId ) FenceTransfer();
+				if( std::exchange(remotePanel->notice, 0) ) InvalidateRemoteStatus();
+			}
 			return tabId == 0 ? TerminalQueueInputResult::NotRunning : manager->QueueInput(tabId, bytes);
 		});
 		// Focus reports reach ConPTY, never the prompt: a shell that was only
 		// focused is still at its first prompt (#415).
 		candidate->SetReportSink([this, tabId](std::span<const std::uint8_t> bytes) {
+			if( remotePanel && !remotePanel->CanWrite(tabId) ) return TerminalQueueInputResult::NotRunning;
 			return tabId == 0 ? TerminalQueueInputResult::NotRunning
 				: manager->QueueInput(tabId, bytes, TerminalInputSource::Protocol);
 		});
@@ -658,9 +877,9 @@ struct CTerminalTool::Impl {
 				[this, tabId](POINT screenPoint) { GrabTerminalPane(tabId, screenPoint); } });
 		}
 		candidate->SetPalette(palette);
-		candidate->SetInputAdapter(unboundViewport ? nullptr : manager->InputAdapter(tabId));
-		candidate->SetModel(unboundViewport ? nullptr : manager->Model(tabId));
-		panes.push_back({ tabId, std::move(candidate), true, 0 });
+		TerminalPane pane{ tabId, nullptr, std::move(candidate), true, 0 };
+		pane.Bind(std::move(projection));
+		panes.push_back(std::move(pane));
 		AttachNativeFrameBridge(panes.back());
 		return true;
 	}
@@ -722,6 +941,181 @@ struct CTerminalTool::Impl {
 		protocolInputRetryScheduled = false;
 		draggingPaneDivider.reset();
 	}
+
+	void SwitchAuthority( UINT_PTR authority )
+	{
+		EndRemoteTransfer();
+		PrepareProjectionDetach();
+		shortcutPrefixArmed = false;
+		profileCommandPaths.clear();
+		tabCommandIds.clear();
+		const std::lock_guard lock(gate->mutex);
+		gate->authority = authority;
+		gate->stateWakePending = false;
+		gate->topologyWakePending = false;
+		gate->outputWakePending.clear();
+		gate->jobWakePending.clear();
+		gate->agentProcessIds.clear();
+	}
+
+	void RefreshAuthority()
+	{
+		if( window ) {
+			if( HasVisibleContentBounds() ) static_cast<void>(EnsureTerminalWindow());
+			LayoutChildren();
+			InvalidateRemoteStatus();
+			::InvalidateRect(window, nullptr, FALSE);
+		}
+		InvalidateTabs();
+		InvalidateTerminalTabs();
+		if( ReconcileAgentPresence(true) ) NotifyAgentPresence();
+	}
+
+	bool BindRemoteWorkspace( const remote::RemoteSessionSnapshot& connected, RemoteBackendFactory factory,
+		RemoteBackendFactory taskFactory = {} )
+	{
+		if( closed ) return false;
+		if( remotePanel && remotePanel->Matches(connected) ) return true;
+		auto binding = std::make_shared<RemotePanel>();
+		if( connected.epoch && !connected.sessionId.empty() ) {
+			binding->identity = remote::BuildRemoteProjectIdentity(connected);
+		}
+		if( binding->identity ) binding->connection = connected;
+		// Resolve only the negotiated Linux profile. Never inherit the local
+		// executable, directory, child environment or Harness launch decorator.
+		TerminalRuntimeServiceDependencies runtimeDependencies;
+		runtimeDependencies.resolveLaunch = [](TerminalSize size, std::wstring_view) {
+			TerminalLaunchOptions launch;
+			launch.executablePath = L"/bin/bash";
+			launch.initialSize = size;
+			return std::optional<TerminalLaunchOptions>(std::move(launch));
+		};
+		const auto authority = ++nextAuthority;
+		const std::weak_ptr<NotificationGate> weakGate = gate;
+		const auto create = [weak = std::weak_ptr(binding), weakGate, authority](
+			TerminalInstanceId task, TerminalSessionCallbacks callbacks, const RemoteBackendFactory& backendFactory )
+			-> std::unique_ptr<CTerminalSession> {
+			const auto owner = weak.lock();
+			if( !owner || !owner->connection.epoch ) return {};
+			{
+				const std::lock_guard lock(owner->launchMutex);
+				if( owner->retired ) return {};
+			}
+			auto status = std::make_shared<remote::RemoteTerminalStatus>();
+			// Session::Start hands control back before the Linux exec completes.
+			// Refresh the banner on confirmation without an idle poll timer.
+			status->onReady = [weakGate, authority] {
+				const auto gate = weakGate.lock();
+				if( !gate ) return;
+				const std::lock_guard lock(gate->mutex);
+				if( gate->alive && gate->authority == authority && gate->window && !gate->stateWakePending ) {
+					gate->stateWakePending = ::PostMessageW(gate->window, kStateChangedMessage,
+						0, static_cast<LPARAM>(authority)) != FALSE;
+				}
+			};
+			auto backend = backendFactory ? backendFactory(owner->connection, status)
+				: task ? remote::CreateRemoteTaskBackend(owner->connection, status)
+				: remote::CreateRemoteTerminalBackend(owner->connection, status);
+			if( !backend ) {
+				status->phase.store(remote::RemoteTerminalPhase::Failed);
+				return {};
+			}
+			auto session = std::make_unique<CTerminalSession>(std::move(backend), std::move(callbacks));
+			const std::lock_guard lock(owner->launchMutex);
+			if( owner->retired ) return {};
+			if( task ) owner->taskSources.emplace(task.value, std::move(status));
+			else owner->starting = std::move(status);
+			return session;
+		};
+		runtimeDependencies.createSession = [create, factory = std::move(factory)](TerminalSessionCallbacks callbacks) {
+			return create({}, std::move(callbacks), factory);
+		};
+		runtimeDependencies.createTaskSession = [create, factory = std::move(taskFactory)](
+			TerminalInstanceId task, TerminalSessionCallbacks callbacks) {
+			return task ? create(task, std::move(callbacks), factory) : nullptr;
+		};
+		binding->runtime = std::make_shared<CTerminalRuntimeService>(
+			std::move(runtimeDependencies), TerminalRuntimeGeneration{ authority });
+		TerminalTabManagerDependencies linuxDependencies;
+		linuxDependencies.runtimeService = binding->runtime;
+		auto replacement = MakeManager(std::move(linuxDependencies), authority);
+		replacement->ContinueTabIdsAfter(*manager);
+		static_cast<void>(replacement->SetScrollbackLimit(
+			suspendedLocal ? suspendedLocal->ScrollbackLimit() : manager->ScrollbackLimit()));
+		SwitchAuthority(authority);
+		if( !suspendedLocal ) {
+			suspendedLocal = std::move(manager);
+			localLayout = std::move(groupLayout);
+			localDirectory = std::move(workingDirectory);
+			localFirstVisible = terminalTabsFirstVisible;
+		} else {
+			manager->Close();
+			remotePanel->Retire();
+		}
+		groupLayout.Clear();
+		terminalTabsFirstVisible = 0;
+		workingDirectory.clear();
+		manager = std::move(replacement);
+		remotePanel = std::move(binding);
+		RefreshAuthority();
+		if( !remotePanel->identity ) return false;
+		if( active ) static_cast<void>(EnsureSessionStarted());
+		return true;
+	}
+
+	void DisconnectRemoteWorkspace()
+	{
+		if( closed ) return;
+		if( !remotePanel ) {
+			// A restored but offline workspace may have no previous Ready epoch.
+			static_cast<void>(BindRemoteWorkspace({}, {}));
+			return;
+		}
+		if( !remotePanel->identity ) return;
+		remotePanel->identity.reset();
+		SwitchAuthority(++nextAuthority);
+		manager->Close();
+		remotePanel->Retire();
+		// Keep only bounded status records until the next binding. Asynchronous
+		// local cleanup cannot prove an exit of the Linux shell.
+		groupLayout.Clear();
+		terminalTabsFirstVisible = 0;
+		RefreshAuthority();
+	}
+
+	void ReturnToLocalWorkspace( bool render )
+	{
+		if( !suspendedLocal ) return;
+		SwitchAuthority(0);
+		suspendedLocal->ContinueTabIdsAfter(*manager);
+		manager->Close();
+		remotePanel->Retire();
+		manager = std::move(suspendedLocal);
+		remotePanel.reset();
+		groupLayout = std::move(localLayout);
+		workingDirectory = std::move(localDirectory);
+		terminalTabsFirstVisible = localFirstVisible;
+		if( !render ) return;
+		ReconcileTopology();
+		ApplyTaskCompletions();
+		RefreshAuthority();
+	}
+
+	void TrackRemoteStart( std::optional<std::uint64_t> id )
+	{
+		if( !remotePanel ) return;
+		std::shared_ptr<remote::RemoteTerminalStatus> status;
+		{
+			const std::lock_guard lock(remotePanel->launchMutex);
+			status = std::move(remotePanel->starting);
+		}
+		if( !id || !status ) return;
+		remotePanel->tabs[*id] = std::move(status);
+		remotePanel->notice = 0;
+		InvalidateRemoteStatus();
+	}
+
+	bool CanLaunch() const noexcept { return !remotePanel || remotePanel->identity.has_value(); }
 
 	WorkspaceProjectionState DetachCurrentProjection() noexcept
 	{
@@ -818,8 +1212,7 @@ struct CTerminalTool::Impl {
 	{
 		for( auto& pane : panes ) {
 			if( !pane.window ) continue;
-			pane.window->SetInputAdapter(manager->InputAdapter(pane.tabId));
-			pane.window->SetModel(manager->Model(pane.tabId));
+			pane.Bind(manager->AcquireProjection(pane.tabId));
 			static_cast<void>(pane.window->NotifyFrameContent());
 			pane.needsFullRepaint = true;
 		}
@@ -888,11 +1281,21 @@ struct CTerminalTool::Impl {
 
 	TerminalTabPresentationSnapshot PresentationSnapshot( const TerminalTabSnapshot& tab ) const
 	{
+		std::wstring status;
+		if( tab.taskOutcome ) {
+			if( tab.taskOutcome->kind == TerminalInstanceOutcomeKind::Exited && tab.taskOutcome->processExitCode ) {
+				status = L" [" + std::to_wstring(*tab.taskOutcome->processExitCode) + L"]";
+			} else {
+				status = tab.Failed() ? L" [!]" : L" [\u00D7]";
+			}
+		}
 		return TerminalTabPresentationSnapshot(
 			tab.processName,
 			tab.profileLabel,
 			tab.sequenceTitle,
-			tab.initialWorkingDirectory);
+			tab.initialWorkingDirectory,
+			tab.taskLabel,
+			std::move(status));
 	}
 
 	//! Both native consumers project the same raw snapshot through the typed
@@ -973,6 +1376,7 @@ struct CTerminalTool::Impl {
 
 	std::wstring HeaderProfileLabel()
 	{
+		if( remotePanel ) return remotePanel->Label();
 		const auto tabs = manager->Snapshot();
 		const auto focused = FocusedTabId();
 		const auto found = std::find_if(tabs.begin(), tabs.end(), [focused](const auto& tab) {
@@ -996,6 +1400,8 @@ struct CTerminalTool::Impl {
 
 	bool IsHeaderTargetEnabled( TerminalHeaderTarget target ) const noexcept
 	{
+		if( !CanLaunch() && target != TerminalHeaderTarget::Maximize &&
+			target != TerminalHeaderTarget::Close && target != TerminalHeaderTarget::More ) return false;
 		// A hidden action is absent, never a disabled placeholder. More stays: VS
 		// Code always keeps the view-title overflow menu.
 		const auto visibility = HeaderActionVisibility();
@@ -1023,11 +1429,257 @@ struct CTerminalTool::Impl {
 		InvalidateTabs();
 	}
 
+	RECT RemoteStatusRect() const noexcept
+	{
+		RECT status{};
+		if( !window || !remotePanel ) return status;
+		::GetClientRect(window, &status);
+		if( panelActions.renderHeader ) status.top = HeaderLayout().header.bottom;
+		status.bottom = std::min(status.bottom, status.top + ScaleDip(22, dpi));
+		return status;
+	}
+
+	void FenceTransfer() noexcept
+	{
+		if( remotePanel && remotePanel->paste.source ) remotePanel->paste.source->transfer.FenceInput();
+	}
+
+	bool TransferReady( std::uint64_t tabId, const CTerminalWnd* renderer ) const noexcept
+	{
+		const auto* pane = FindPane(tabId);
+		return active && !closed && remotePanel && remotePanel->CanWrite(tabId)
+			&& !remotePanel->taskTabs.contains(tabId)
+			&& FocusedTabId() == tabId && manager->ActiveTabId() == tabId
+			&& pane && pane->window && pane->window.get() == renderer && pane->projection
+			&& pane->projection->SessionState() == TerminalSessionState::Running
+			&& !shortcutPrefixArmed && !destroyingPaneRenderers
+			&& renderer->CanPasteRemoteFiles() && !pane->projection->HasQueuedInput();
+	}
+
+	void StopTransferTimer() noexcept
+	{
+		if( window && transferTimerInterval ) ::KillTimer(window, kRemoteTransferTimer);
+		transferTimerInterval = 0;
+	}
+
+	void RefreshTransfer()
+	{
+		if( !remotePanel ) return;
+		auto& paste = remotePanel->paste;
+		if( !paste.source || paste.captureId ) return;
+		auto snapshot = paste.source->transfer.Snapshot();
+		const bool changed = snapshot.phase != paste.snapshot.phase || snapshot.transferId != paste.snapshot.transferId
+			|| snapshot.errorCode != paste.snapshot.errorCode || snapshot.completedBytes != paste.snapshot.completedBytes;
+		paste.snapshot = std::move(snapshot);
+		if( !paste.Active() ) {
+			StopTransferTimer();
+			paste.source.reset();
+		} else {
+			// No idle polling. A published batch needs only a lease-expiry check.
+			const UINT interval = paste.Pending() ? 1000 : 120;
+			if( interval != transferTimerInterval && ::SetTimer(window, kRemoteTransferTimer, interval, nullptr) ) {
+				transferTimerInterval = interval;
+			}
+		}
+		if( changed ) {
+			paste.notice = 0;
+			remotePanel->notice = 0;
+			InvalidateRemoteStatus();
+		}
+	}
+
+	bool HandleRemoteCapture( std::uint64_t tabId, const CTerminalWnd* renderer, TerminalRemotePaste captured )
+	{
+		if( !remotePanel || !window || closed ) return false;
+		const auto* pane = FindPane(tabId);
+		if( !pane || pane->window.get() != renderer ) return false;
+		auto& paste = remotePanel->paste;
+		using Capture = TerminalRemotePasteStatus;
+		const auto reject = [&](int notice) {
+			if( paste.Active() ) remotePanel->notice = STR_TERMINAL_TRANSFER_BUSY;
+			else {
+				paste = {};
+				paste.notice = notice;
+				paste.tabId = tabId;
+				remotePanel->notice = 0;
+			}
+			InvalidateRemoteStatus();
+			return false;
+		};
+		if( captured.status == Capture::Capturing ) {
+			if( paste.Active() || !captured.captureId || !TransferReady(tabId, renderer) )
+				return reject(STR_TERMINAL_TRANSFER_NOT_READY);
+			const auto& source = remotePanel->tabs.at(tabId);
+			const auto stamp = source->transfer.Capture();
+			if( !stamp.Available() || stamp.epoch != remotePanel->connection.epoch )
+				return reject(STR_TERMINAL_TRANSFER_NOT_READY);
+			paste = {};
+			paste.source = source;
+			paste.stamp = stamp;
+			paste.tabId = tabId;
+			paste.captureId = captured.captureId;
+			paste.inputRevision = captured.inputRevision;
+			remotePanel->notice = 0;
+			InvalidateRemoteStatus();
+			return true;
+		}
+		if( !paste.captureId || captured.captureId != paste.captureId || tabId != paste.tabId ) {
+			if( captured.status == Capture::Busy ) return reject(STR_TERMINAL_TRANSFER_BUSY);
+			if( !captured.captureId && (captured.status == Capture::TooLarge || captured.status == Capture::Failed) )
+				return reject(captured.status == Capture::TooLarge ? STR_TERMINAL_TRANSFER_LIMIT : STR_TERMINAL_TRANSFER_CAPTURE_FAILED);
+			return false;
+		}
+		paste.captureId = 0;
+		if( captured.status == Capture::Busy ) return reject(STR_TERMINAL_TRANSFER_BUSY);
+		if( captured.status == Capture::Cancelled ) return reject(STR_TERMINAL_TRANSFER_CANCELLED);
+		if( captured.status == Capture::TooLarge ) return reject(STR_TERMINAL_TRANSFER_LIMIT);
+		if( captured.status != Capture::Ready ) return reject(STR_TERMINAL_TRANSFER_CAPTURE_FAILED);
+		if( !TransferReady(tabId, renderer) || paste.source != remotePanel->tabs.at(tabId)
+			|| paste.inputRevision != renderer->RemoteInputRevision()
+			|| paste.stamp.epoch != remotePanel->connection.epoch )
+			return reject(STR_TERMINAL_TRANSFER_NOT_READY);
+		if( !::SetTimer(window, kRemoteTransferTimer, 120, nullptr) ) return reject(STR_TERMINAL_TRANSFER_FAILED);
+		transferTimerInterval = 120;
+		bool began = false;
+		try { began = paste.source->transfer.Begin(paste.stamp, std::move(captured.request)); }
+		catch( ... ) { /* No admission. Never reread or resubmit a clipboard payload. */ }
+		if( !began ) {
+			StopTransferTimer();
+			return reject(STR_TERMINAL_TRANSFER_FAILED);
+		}
+		RefreshTransfer();
+		return true;
+	}
+
+	void CancelTransfer()
+	{
+		if( !remotePanel ) return;
+		auto& paste = remotePanel->paste;
+		if( !paste.source || !paste.CanCancel() ) return;
+		if( paste.captureId ) {
+			if( auto* pane = FindPane(paste.tabId); pane && pane->window ) pane->window->CancelRemoteFilePaste();
+			return;
+		}
+		(void)paste.source->transfer.Cancel(paste.snapshot.transferId);
+		RefreshTransfer();
+	}
+
+	void EndRemoteTransfer()
+	{
+		StopTransferTimer();
+		if( !remotePanel || !remotePanel->paste.source ) return;
+		auto& paste = remotePanel->paste;
+		FenceTransfer();
+		if( paste.captureId ) {
+			CancelTransfer();
+			return;
+		}
+		const auto snapshot = paste.source->transfer.Snapshot();
+		if( paste.CanCancel() ) (void)paste.source->transfer.Cancel(snapshot.transferId);
+		paste.snapshot = snapshot;
+		// The old PTY is being retired. Never present a possibly dispatched
+		// input as cancelled or allow the replacement to replay its paths.
+		if( paste.snapshot.phase == TransferPhase::Submitting ) paste.snapshot.phase = TransferPhase::InputOutcomeUnknown;
+		else if( paste.Active() ) paste.snapshot.phase = TransferPhase::TransferFailed;
+		paste.source.reset();
+		paste.notice = 0;
+		paste.confirming = false;
+		InvalidateRemoteStatus();
+	}
+
+	void ConfirmTransfer()
+	{
+		RefreshTransfer();
+		const auto panel = remotePanel;
+		if( !panel || !panel->paste.Pending() || panel->paste.confirming ) return;
+		auto& paste = panel->paste;
+		const auto source = paste.source;
+		const auto tabId = paste.tabId;
+		const auto transferId = paste.snapshot.transferId;
+		const auto* pane = FindPane(tabId);
+		const auto* renderer = pane ? pane->window.get() : nullptr;
+		const auto ready = [&] {
+			return remotePanel == panel && paste.source == source && paste.tabId == tabId
+				&& paste.Pending() && paste.snapshot.transferId == transferId
+				&& TransferReady(tabId, renderer) && panel->tabs.at(tabId) == source;
+		};
+		const auto refused = [&] {
+			if( remotePanel == panel && paste.source == source && paste.Pending() ) {
+				paste.notice = STR_TERMINAL_TRANSFER_FENCED;
+				InvalidateRemoteStatus();
+			}
+		};
+		if( !source || !ready() ) return refused();
+		const auto stamp = source->transfer.Capture();
+		if( !stamp.Available() || stamp.epoch != panel->connection.epoch || stamp.receiver != paste.stamp.receiver )
+			return refused();
+		const auto revision = renderer->RemoteInputRevision();
+		auto text = panel->Label() + L"   #" + std::to_wstring(tabId) + L"\n\n" + LS(STR_TERMINAL_TRANSFER_CONFIRM);
+		for( const auto& path : paste.snapshot.paths ) text += L"\n" + path;
+		paste.confirming = true;
+		bool accepted = false;
+		try {
+			const auto confirm = panelActions.confirmRemotePaste;
+			accepted = confirm ? confirm(text) : ::MessageBoxW(window, text.c_str(), LS(STR_TERMINAL_TRANSFER_PASTE),
+				MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES;
+		} catch( ... ) { /* A failed prompt never grants consent. */ }
+		paste.confirming = false;
+		// The modal loop can pump timer, focus, process-exit and workspace
+		// changes. The fresh stamp and ID are checked atomically by the PTY.
+		if( !accepted ) return;
+		if( !ready() || revision != renderer->RemoteInputRevision()
+			|| !source->transfer.ConfirmPaste(stamp, transferId) ) return refused();
+		RefreshTransfer();
+	}
+
+	void LayoutTransferButtons()
+	{
+		transferButtonsWidth = 0;
+		const auto area = RemoteStatusRect();
+		const auto id = FocusedTabId();
+		const auto place = [&](HWND& button, UINT command, int label, int dip, bool show) {
+			if( !show || area.bottom <= area.top ) {
+				if( button && (::GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE) ) ::ShowWindow(button, SW_HIDE);
+				return;
+			}
+			if( !button ) {
+				button = ::CreateWindowExW(0, L"BUTTON", LS(label), WS_CHILD | WS_TABSTOP | BS_PUSHBUTTON,
+					0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(command)), instance, nullptr);
+			}
+			if( !button ) return;
+			::SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(chromeFont.Get()), FALSE);
+			const auto width = std::min<LONG>(ScaleDip(dip, dpi), std::max<LONG>(0, area.right - transferButtonsWidth));
+			transferButtonsWidth += width;
+			::SetWindowPos(button, nullptr, area.right - transferButtonsWidth, area.top, width,
+				area.bottom - area.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+		};
+		place(cancelTransferButton, kCommandCancelTransfer, STR_TERMINAL_TRANSFER_CANCEL, 88,
+			remotePanel && remotePanel->paste.CanCancel());
+		place(pasteButton, kCommandPastePaths, STR_TERMINAL_TRANSFER_PASTE, 126,
+			remotePanel && remotePanel->paste.Pending() && id == remotePanel->paste.tabId);
+	}
+
+	void InvalidateRemoteStatus()
+	{
+		if( !window ) return;
+		LayoutTransferButtons();
+		const auto label = remotePanel ? remotePanel->Status(FocusedTabId()) : std::wstring{};
+		if( label != accessibleRemoteStatus ) {
+			accessibleRemoteStatus = label;
+			::SetWindowTextW(window, label.c_str());
+			::NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, window, OBJID_CLIENT, CHILDID_SELF);
+		}
+		if( !remotePanel ) return;
+		const RECT bounds = RemoteStatusRect();
+		::InvalidateRect(window, &bounds, FALSE);
+	}
+
 	RECT ContentRect() const noexcept
 	{
 		RECT content{};
 		if( window ) ::GetClientRect(window, &content);
 		content.top = panelActions.renderHeader ? HeaderLayout().header.bottom : content.top;
+		if( remotePanel ) content.top = RemoteStatusRect().bottom;
 		return content;
 	}
 
@@ -1069,6 +1721,7 @@ struct CTerminalTool::Impl {
 	void LayoutChildren()
 	{
 		if( !window ) return;
+		LayoutTransferButtons();
 		paneLayout = {};
 		if( !EnsureTerminalWindow() ) return;
 		const auto groupIndex = groupLayout.ActiveGroupIndex();
@@ -1198,6 +1851,18 @@ struct CTerminalTool::Impl {
 		if( panelActions.renderHeader ) {
 			PaintHeaderTo(dc, client, dpi, panelActions.renderPanelActions, true, 30);
 		}
+		if( remotePanel ) {
+			auto rect = RemoteStatusRect();
+			rect.left += ScaleDip(8, dpi);
+			rect.right = std::max(rect.left, rect.right - transferButtonsWidth);
+			const auto previous = ::SelectObject(dc, chromeFont.Get());
+			::SetTextColor(dc, palette.primaryText.ToColorRef());
+			::SetBkMode(dc, TRANSPARENT);
+			const auto label = remotePanel->Status(FocusedTabId());
+			::DrawTextW(dc, label.c_str(), -1, &rect,
+				DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
+			if( previous ) ::SelectObject(dc, previous);
+		}
 		for( const auto& divider : paneLayout.paneDividers ) {
 			FillSolidRect(dc, divider, palette.border.ToColorRef());
 		}
@@ -1322,7 +1987,7 @@ struct CTerminalTool::Impl {
 			const TerminalTabRowLayoutInput geometryInput {
 				{ static_cast<int>(label.left), static_cast<int>(label.top),
 					static_cast<int>(label.right), static_cast<int>(label.bottom) }, dpi, split, true,
-				!row.description.empty(), row.tab.state == TerminalSessionState::Failed };
+				!row.description.empty(), row.tab.Failed() };
 			const auto geometry = CalculateTerminalTabRowLayout(geometryInput);
 			const auto toNativeRect = [](const TerminalTabPresentationRect& rect) {
 				return RECT { rect.left, rect.top, rect.right, rect.bottom };
@@ -1333,7 +1998,7 @@ struct CTerminalTool::Impl {
 			}
 			if( geometry.Title().Width() > 0 ) {
 				RECT titleRect = toNativeRect(geometry.Title());
-				::SetTextColor(dc, row.tab.state == TerminalSessionState::Failed
+				::SetTextColor(dc, row.tab.Failed()
 					? palette.danger.ToColorRef()
 					: (selected ? palette.primaryText : palette.secondaryText).ToColorRef());
 				::DrawTextW(dc, row.label.c_str(), -1, &titleRect,
@@ -1345,7 +2010,7 @@ struct CTerminalTool::Impl {
 				::DrawTextW(dc, row.description.c_str(), -1, &descriptionRect,
 					DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX);
 			}
-			if( geometry.Status().Width() > 0 && row.tab.state == TerminalSessionState::Failed ) {
+			if( geometry.Status().Width() > 0 && row.tab.Failed() ) {
 				RECT statusRect = toNativeRect(geometry.Status());
 				::SetTextColor(dc, palette.danger.ToColorRef());
 				::DrawTextW(dc, L"!", 1, &statusRect,
@@ -1492,6 +2157,7 @@ struct CTerminalTool::Impl {
 	//! each bounded by the tab count, never on a timer.
 	bool ReconcileAgentPresence( bool observe )
 	{
+		if( remotePanel ) return agentPresence.Retain({});
 		const auto tabs = manager->Snapshot();
 		std::vector<std::uint64_t> live;
 		live.reserve(tabs.size());
@@ -1512,6 +2178,7 @@ struct CTerminalTool::Impl {
 
 	void OnAgentTitleChanged( std::uint64_t tabId )
 	{
+		if( remotePanel ) return;
 		const auto tabs = manager->Snapshot();
 		const auto found = std::find_if(tabs.begin(), tabs.end(), [tabId](const TerminalTabSnapshot& tab) { return tab.id == tabId; });
 		if( found != tabs.end() && agentPresence.ApplyTitle(tabId, found->sequenceTitle) ) NotifyAgentPresence();
@@ -1629,6 +2296,17 @@ struct CTerminalTool::Impl {
 		if( window ) ::ScreenToClient(window, &clientPoint);
 		const auto rowId = window ? TerminalTabAtPoint(clientPoint) : std::nullopt;
 		const auto contextId = rowId ? rowId : focusedId;
+		const bool transferMenu = remotePanel && remotePanel->paste.CanCancel()
+			&& contextId && contextId == focusedId && remotePanel->paste.tabId == *contextId;
+		const auto transferSource = transferMenu ? remotePanel->paste.source : nullptr;
+		const auto transferId = transferMenu ? remotePanel->paste.snapshot.transferId : std::string{};
+		const auto captureId = transferMenu ? remotePanel->paste.captureId : 0;
+		if( transferMenu ) {
+			if( remotePanel->paste.Pending() )
+				::AppendMenuW(menu, MF_STRING, kCommandPastePaths, LS(STR_TERMINAL_TRANSFER_PASTE));
+			::AppendMenuW(menu, MF_STRING, kCommandCancelTransfer, LS(STR_TERMINAL_TRANSFER_CANCEL));
+			::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+		}
 		const auto tabs = OrderedListTabs();
 		const HMENU sessionsMenu = ::CreatePopupMenu();
 		tabCommandIds.clear();
@@ -1648,8 +2326,8 @@ struct CTerminalTool::Impl {
 			::AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sessionsMenu), LS(STR_TERMINAL_SESSIONS));
 			::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 		}
-		::AppendMenuW(menu, MF_STRING, kCommandNewTerminal, LS(STR_TERMINAL_NEW));
-		if( panelActions.runCommand ) {
+		::AppendMenuW(menu, MF_STRING | (CanLaunch() ? 0 : MF_GRAYED), kCommandNewTerminal, LS(STR_TERMINAL_NEW));
+		if( panelActions.runCommand && CanLaunch() ) {
 			::AppendMenuW(menu, MF_STRING, kCommandRunTask, LS(STR_TERMINAL_RUN_TASK));
 			::AppendMenuW(menu, MF_STRING, kCommandRunBuildTask, LS(STR_TERMINAL_RUN_BUILD_TASK));
 		}
@@ -1673,7 +2351,7 @@ struct CTerminalTool::Impl {
 			::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 			::AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(shortcutsMenu), LS(STR_TERMINAL_SHORTCUTS));
 		}
-		if( profileService ) {
+		if( profileService && !remotePanel ) {
 			const HMENU profilesMenu = ::CreatePopupMenu();
 			if( profilesMenu ) {
 				profileCommandPaths.clear();
@@ -1698,15 +2376,27 @@ struct CTerminalTool::Impl {
 		// that window's WM_COMMAND handler does not know these IDs. Take the chosen
 		// ID back synchronously and dispatch it here so every owner reaches the same
 		// terminal commands.
+		const auto authority = gate->authority;
 		const UINT command = static_cast<UINT>(::TrackPopupMenu(menu,
 			TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, x, y, 0, menuOwner, nullptr));
 		::DestroyMenu(menu);
-		if( command != 0 ) ExecuteContextMenuCommand(command, contextId);
+		if( command == kCommandPastePaths || command == kCommandCancelTransfer ) {
+			if( gate->authority != authority || !transferSource || !remotePanel
+				|| remotePanel->paste.source != transferSource || remotePanel->paste.snapshot.transferId != transferId
+				|| remotePanel->paste.captureId != captureId ) return;
+			if( command == kCommandPastePaths ) ConfirmTransfer();
+			else CancelTransfer();
+			return;
+		}
+		if( command != 0 && gate->authority == authority ) ExecuteContextMenuCommand(command, contextId);
 	}
 
 	void ExecuteContextMenuCommand( UINT command, std::optional<std::uint64_t> contextId )
 	{
 		if( closed ) return;
+		if( (command == kCommandRunTask || command == kCommandRunBuildTask) && !CanLaunch() ) return;
+		if( remotePanel && (command == kCommandRedetectPowerShell ||
+			(command >= kCommandProfileFirst && command < kCommandTabFirst)) ) return;
 		if( command >= kCommandProfileFirst && command < kCommandProfileFirst + profileCommandPaths.size() ) {
 			if( profileService ) {
 				const auto index = static_cast<std::size_t>(command - kCommandProfileFirst);
@@ -1878,12 +2568,27 @@ struct CTerminalTool::Impl {
 
 	LRESULT HandleMessage( UINT message, WPARAM wParam, LPARAM lParam )
 	{
+		if( message >= kOutputAvailableMessage && message <= kTopologyChangedMessage
+			&& static_cast<UINT_PTR>(lParam) != gate->authority ) return 0;
 		switch( message ) {
 		case WM_ERASEBKGND:
 			return 1;
 		case WM_PAINT:
 			Paint();
 			return 0;
+		case WM_COMMAND:
+			if( HIWORD(wParam) == BN_CLICKED && lParam ) {
+				const auto source = reinterpret_cast<HWND>(lParam);
+				if( source == pasteButton && LOWORD(wParam) == kCommandPastePaths ) {
+					ConfirmTransfer();
+					return 0;
+				}
+				if( source == cancelTransferButton && LOWORD(wParam) == kCommandCancelTransfer ) {
+					CancelTransfer();
+					return 0;
+				}
+			}
+			break;
 		case WM_SIZE:
 			LayoutChildren();
 			return 0;
@@ -2056,6 +2761,10 @@ struct CTerminalTool::Impl {
 			ScheduleOutputFrame(static_cast<std::uint64_t>(wParam));
 			return 0;
 		case WM_TIMER:
+			if( wParam == kRemoteTransferTimer ) {
+				if( transferTimerInterval ) RefreshTransfer();
+				return 0;
+			}
 			if( wParam == kSynchronizedOutputTimer ) {
 				// Broken or very long synchronized updates still present a bounded-rate
 				// preview instead of freezing indefinitely.
@@ -2082,6 +2791,9 @@ struct CTerminalTool::Impl {
 			return ::DefWindowProcW(window, message, wParam, lParam);
 		case kStateChangedMessage:
 			ConsumeStateWake();
+			RefreshTransfer();
+			InvalidateRemoteStatus();
+			ApplyTaskCompletions();
 			InvalidateTabs();
 			InvalidateTerminalTabs();
 			if( ReconcileAgentPresence(true) ) NotifyAgentPresence();
@@ -2100,8 +2812,66 @@ struct CTerminalTool::Impl {
 		return ::DefWindowProcW(window, message, wParam, lParam);
 	}
 
+	std::optional<std::uint64_t> ProjectTask( TerminalInstanceId instanceId, std::wstring_view label,
+		bool reveal, bool closeOnExit, bool revealOnFailure )
+	{
+		std::shared_ptr<remote::RemoteTerminalStatus> source;
+		if( remotePanel ) {
+			const std::lock_guard lock(remotePanel->launchMutex);
+			const auto found = remotePanel->taskSources.find(instanceId.value);
+			if( remotePanel->retired || found == remotePanel->taskSources.end() ) return std::nullopt;
+			source = found->second;
+		}
+		const auto id = manager->AttachTaskTab(instanceId, label, reveal, closeOnExit, revealOnFailure);
+		if( !id ) return std::nullopt;
+		if( remotePanel ) {
+			remotePanel->tabs[*id] = std::move(source);
+			remotePanel->taskTabs.try_emplace(*id, RemotePanel::TaskTab{ instanceId, std::wstring(label) });
+		}
+		auto group = groupLayout.FindGroup(*id);
+		if( !group ) group = groupLayout.AppendGroup(*id);
+		if( manager->ActiveTabId() == id ) {
+			groupLayout.SetActiveGroup(group);
+			if( window && HasVisibleContentBounds() ) {
+				if( !EnsureTerminalWindow() ) return std::nullopt;
+				LayoutChildren();
+			}
+			EnsureTerminalTabVisible(*id);
+			InvalidateRemoteStatus();
+		}
+		HandleOutput(*id);
+		InvalidateTabs();
+		InvalidateTerminalTabs();
+		return id;
+	}
+
+	void ApplyTaskCompletions()
+	{
+		// A coalesced wake can cover multiple terminal exits. Prefer the last
+		// failed silent task and invoke the host outside the projection loop.
+		std::optional<std::uint64_t> reveal;
+		for( const auto& snapshot : manager->Snapshot() ) {
+			if( !snapshot.taskOutcome ) continue;
+			switch( manager->TakeTaskCompletionAction(snapshot) ) {
+			case TerminalTabManager::TaskCompletionAction::Close:
+				static_cast<void>(DeleteTerminal(snapshot.id));
+				break;
+			case TerminalTabManager::TaskCompletionAction::Reveal:
+				reveal = snapshot.id;
+				break;
+			case TerminalTabManager::TaskCompletionAction::None:
+				break;
+			}
+		}
+		if( reveal && SelectTerminal(*reveal, false) && taskFailureRevealSink ) {
+			const auto sink = taskFailureRevealSink;
+			sink();
+		}
+	}
+
 	std::optional<std::uint64_t> AddTerminal( std::wstring_view directory = {} )
 	{
+		if( !CanLaunch() || (remotePanel && !directory.empty()) ) return std::nullopt;
 		// New Terminal creates a separate terminal group.  A group is the unit
 		// shown in the workbench panel; only Split Terminal adds another pane to
 		// the currently active group.  Keeping this distinction also means that
@@ -2109,6 +2879,7 @@ struct CTerminalTool::Impl {
 		// newly-created terminal unexpectedly resize the active pane.
 		const auto id = manager->AddTab(CurrentSize(),
 			directory.empty() ? std::wstring_view(workingDirectory) : directory);
+		TrackRemoteStart(id);
 		if( !id ) return std::nullopt;
 		const auto group = groupLayout.AppendGroup(*id);
 		groupLayout.SetActiveGroup(group);
@@ -2125,7 +2896,9 @@ struct CTerminalTool::Impl {
 
 	std::optional<std::uint64_t> EnsureSessionStarted()
 	{
+		if( !CanLaunch() ) return std::nullopt;
 		const auto id = manager->Activate(CurrentSize(), workingDirectory);
+		TrackRemoteStart(id);
 		if( !id ) return std::nullopt;
 		const auto group = groupLayout.EnsureGroupForTab(*id);
 		groupLayout.SetActiveGroup(group);
@@ -2143,7 +2916,9 @@ struct CTerminalTool::Impl {
 	{
 		const auto group = groupLayout.FindGroup(tabId);
 		if( !group ) return false;
+		if( manager->ActiveTabId() != tabId ) FenceTransfer();
 		if( !manager->SelectTab(tabId) ) return false;
+		InvalidateRemoteStatus();
 		const bool groupChanged = groupLayout.ActiveGroupIndex() != group;
 		groupLayout.SetActiveGroup(group);
 		if( window ) {
@@ -2163,10 +2938,17 @@ struct CTerminalTool::Impl {
 
 	bool RestartTerminal( std::uint64_t tabId )
 	{
+		if( !CanLaunch() ) return false;
+		if( remotePanel ) {
+			if( remotePanel->taskTabs.contains(tabId) ) return false;
+			if( remotePanel->paste.tabId == tabId ) EndRemoteTransfer();
+			shortcutPrefixArmed = false;
+			if( auto* pane = FindPane(tabId); pane && pane->window ) pane->window->ResetSessionInputState();
+		}
 		const bool restarted = manager->RestartTab(tabId, SizeForTab(tabId), workingDirectory);
+		TrackRemoteStart(restarted ? std::optional(tabId) : std::nullopt);
 		if( auto* pane = FindPane(tabId); pane && pane->window ) {
-			pane->window->SetInputAdapter(manager->InputAdapter(tabId));
-			pane->window->SetModel(manager->Model(tabId));
+			pane->Bind(manager->AcquireProjection(tabId));
 			// RestartTab may retain the model object while replacing its semantic
 			// generation. Fence that replacement even when the pointer is unchanged.
 			static_cast<void>(pane->window->NotifyFrameContent());
@@ -2191,11 +2973,14 @@ struct CTerminalTool::Impl {
 			removedIndex = static_cast<std::size_t>(found - remainingInGroup.begin());
 			if( found != remainingInGroup.end() ) remainingInGroup.erase(found);
 		}
+		if( remotePanel && remotePanel->paste.tabId == tabId ) EndRemoteTransfer();
 		DestroyPaneRenderers();
 		if( !manager->DeleteTab(tabId) ) {
 			if( window ) static_cast<void>(RebuildPaneRenderers());
 			return false;
 		}
+		if( remotePanel ) remotePanel->RemoveTab(tabId);
+		InvalidateRemoteStatus();
 		static_cast<void>(groupLayout.RemoveTab(tabId));
 		// VS Code TerminalGroup: removing the active instance activates the one now
 		// at the same index in that group, or the last one when it was last. Only
@@ -2532,10 +3317,11 @@ struct CTerminalTool::Impl {
 
 	bool SplitTerminal( TerminalPaneOrientation orientation )
 	{
-		if( closed ) return false;
+		if( closed || !CanLaunch() ) return false;
 		auto primaryId = FocusedTabId();
 		if( !primaryId ) {
 			primaryId = manager->Activate(CurrentSize(), workingDirectory);
+			TrackRemoteStart(primaryId);
 			if( !primaryId ) return false;
 		}
 		const auto groupIndex = groupLayout.EnsureGroupForTab(*primaryId);
@@ -2547,13 +3333,16 @@ struct CTerminalTool::Impl {
 		groupLayout.NormalizeGroup(groupIndex);
 		const auto originalGroup = *group;
 		const auto newId = manager->AddTab(SizeForTab(*primaryId), workingDirectory);
+		TrackRemoteStart(newId);
 		if( !newId ) return false;
 		if( !groupLayout.ActiveGroup() ) {
 			static_cast<void>(manager->DeleteTab(*newId));
+			if( remotePanel ) remotePanel->tabs.erase(*newId);
 			return false;
 		}
 		if( !groupLayout.InsertPaneSplit(groupIndex, *primaryId, *newId, orientation) ) {
 			static_cast<void>(manager->DeleteTab(*newId));
+			if( remotePanel ) remotePanel->tabs.erase(*newId);
 			return false;
 		}
 		if( window ) {
@@ -2562,6 +3351,7 @@ struct CTerminalTool::Impl {
 				// session.  Restore the group before returning so a failed UI operation
 				// never leaves an unowned terminal or a phantom split in the model.
 				if( manager->DeleteTab(*newId) ) {
+					if( remotePanel ) remotePanel->tabs.erase(*newId);
 					groupLayout.ReplaceGroup(groupIndex, originalGroup);
 					groupLayout.SetActiveGroup(originalActiveGroup);
 					if( originalActiveTab ) static_cast<void>(manager->SelectTab(*originalActiveTab));
@@ -3063,6 +3853,14 @@ struct CTerminalTool::Impl {
 		const bool control = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
 		const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
 		const bool alt = (static_cast<ULONG_PTR>(message.lParam) & (1ULL << 29)) != 0;
+		if( remotePanel && remotePanel->paste.CanCancel() && FocusedTabId() == remotePanel->paste.tabId
+			&& !control && !alt && (message.wParam == VK_APPS || (shift && message.wParam == VK_F10)) ) {
+			const auto bounds = RemoteStatusRect();
+			POINT origin{ bounds.left, bounds.bottom };
+			::ClientToScreen(window, &origin);
+			ShowContextMenu(origin.x, origin.y, window, false);
+			return true;
+		}
 		// Stable VS Code terminal command IDs: workbench.action.terminal.split,
 		// focusPreviousPane, focusNextPane, focusTabs, focusPrevious, and focusNext.
 		// Ctrl+Alt+5 is Sakura's orthogonal (vertical) split; upstream Panel stays
@@ -3138,6 +3936,7 @@ void CTerminalTool::Deactivate()
 {
 	// Deliberately preserve every tab, session, pipe and parser while hidden.
 	m_impl->active = false;
+	m_impl->FenceTransfer();
 	static_cast<void>(m_impl->CancelTerminalDrag());
 }
 
@@ -3207,6 +4006,8 @@ void CTerminalTool::Close()
 		m_impl->gate->agentProcessIds.clear();
 	}
 	m_impl->agentPresenceSink = {};
+	m_impl->taskFailureRevealSink = {};
+	m_impl->ReturnToLocalWorkspace(false);
 	static_cast<void>(m_impl->CancelTerminalDrag());
 	m_impl->dragSourceOverlay.Destroy();
 	m_impl->dragTargetOverlay.Destroy();
@@ -3227,14 +4028,51 @@ void CTerminalTool::Close()
 
 void CTerminalTool::SetWorkingDirectory( std::wstring workingDirectory )
 {
+	if( m_impl->remotePanel ) return;
 	// Existing sessions keep their original CWD. This value is used only by a
 	// subsequently created or explicitly restarted tab.
 	m_impl->workingDirectory = std::move(workingDirectory);
 }
 
+bool CTerminalTool::BindRemoteWorkspace( const remote::RemoteSessionSnapshot& connected,
+	RemoteBackendFactory factory, RemoteBackendFactory taskFactory )
+{
+	return m_impl->BindRemoteWorkspace(connected, std::move(factory), std::move(taskFactory));
+}
+
+std::shared_ptr<CTerminalRuntimeService> CTerminalTool::RemoteTaskRuntime( std::uint64_t epoch ) const
+{
+	const auto& panel = m_impl->remotePanel;
+	if( m_impl->closed || !epoch || !panel || !panel->identity || panel->connection.epoch != epoch ) return {};
+	return panel->runtime;
+}
+
+std::optional<std::uint64_t> CTerminalTool::AttachRemoteTaskTerminal( std::uint64_t epoch,
+	TerminalInstanceId instanceId, std::wstring_view label, bool reveal, bool closeOnExit, bool revealOnFailure )
+{
+	if( !RemoteTaskRuntime(epoch) ) return std::nullopt;
+	return m_impl->ProjectTask(instanceId, label, reveal, closeOnExit, revealOnFailure);
+}
+
+void CTerminalTool::DisconnectRemoteWorkspace()
+{
+	m_impl->DisconnectRemoteWorkspace();
+}
+
+void CTerminalTool::ReturnToLocalWorkspace()
+{
+	if( !m_impl->closed ) m_impl->ReturnToLocalWorkspace(true);
+}
+
+void CTerminalTool::SetRemotePortResolver( TerminalRemotePortResolver resolve )
+{
+	m_impl->remotePorts = std::move(resolve);
+}
+
 TerminalWorkspaceSwitchResult CTerminalTool::SwitchWorkspace(
 	TerminalWorkspaceSwitchRequest request )
 {
+	if( m_impl->remotePanel ) return {};
 	auto result = m_impl->SwitchWorkspace(std::move(request));
 	// The visible tab set is now another workspace's projection; agents of the
 	// detached one are no longer this window's current project's agents.
@@ -3245,6 +4083,7 @@ TerminalWorkspaceSwitchResult CTerminalTool::SwitchWorkspace(
 TerminalWorkspaceResetResult CTerminalTool::ResetForWorkspace(
 	std::wstring workingDirectory, bool recreateSession )
 {
+	if( m_impl->remotePanel ) return {};
 	auto result = m_impl->ResetForWorkspace(std::move(workingDirectory), recreateSession);
 	if( !m_impl->closed && m_impl->ReconcileAgentPresence(true) ) m_impl->NotifyAgentPresence();
 	return result;
@@ -3296,11 +4135,15 @@ bool CTerminalTool::EnsureSessionStarted()
 	if( m_impl->closed ) return false;
 	const auto id = m_impl->EnsureSessionStarted();
 	if( !id ) return false;
+	// An exited task still has a real presentation, including its diagnostics
+	// and exit code. Input remains gated on the backend's Running state.
+	if( m_impl->remotePanel && !m_impl->remotePanel->taskTabs.contains(*id)
+		&& !m_impl->remotePanel->CanWrite(*id) ) return false;
 	// AddTab deliberately retains a Failed tab so the user can see/restart it.
 	// Do not mistake that visible tab identifier for a successful first launch.
 	const auto tabs = m_impl->manager->Snapshot();
 	const auto found = std::find_if(tabs.begin(), tabs.end(), [id](const auto& tab) { return tab.id == *id; });
-	return found != tabs.end() && found->state == TerminalSessionState::Running;
+	return found != tabs.end() && (found->state == TerminalSessionState::Running || found->taskOutcome);
 }
 
 std::optional<std::uint64_t> CTerminalTool::AddTerminal()
@@ -3308,10 +4151,22 @@ std::optional<std::uint64_t> CTerminalTool::AddTerminal()
 	return m_impl->closed ? std::nullopt : m_impl->AddTerminal();
 }
 
+std::optional<std::uint64_t> CTerminalTool::AttachTaskTerminal( TerminalInstanceId instanceId,
+	std::wstring_view label, bool reveal, bool closeOnExit, bool revealOnFailure )
+{
+	if( m_impl->closed || m_impl->remotePanel ) return std::nullopt;
+	return m_impl->ProjectTask(instanceId, label, reveal, closeOnExit, revealOnFailure);
+}
+
+void CTerminalTool::SetTaskFailureRevealSink( std::function<void()> sink )
+{
+	if( !m_impl->closed ) m_impl->taskFailureRevealSink = std::move(sink);
+}
+
 std::optional<std::uint64_t> CTerminalTool::AddTerminalWithInput(
 	std::wstring_view workingDirectory, std::string_view input )
 {
-	if( m_impl->closed ) return std::nullopt;
+	if( m_impl->closed || m_impl->remotePanel ) return std::nullopt;
 	const auto id = m_impl->AddTerminal(workingDirectory);
 	if( !id ) return std::nullopt;
 	// The session is Running once AddTab returns a started tab, and ConPTY
@@ -3324,7 +4179,7 @@ std::optional<std::uint64_t> CTerminalTool::AddTerminalWithInput(
 std::optional<TerminalInputTarget> CTerminalTool::RunInFirstPromptTerminalOrAdd(
 	std::wstring_view workingDirectory, std::string_view input )
 {
-	if( m_impl->closed ) return std::nullopt;
+	if( m_impl->closed || m_impl->remotePanel ) return std::nullopt;
 	const std::wstring directory = workingDirectory.empty()
 		? m_impl->workingDirectory : std::wstring(workingDirectory);
 	// A job observation is bounded by the tab count. Like AgentPresence(true),
@@ -3346,6 +4201,7 @@ std::optional<TerminalInputTarget> CTerminalTool::RunInFirstPromptTerminalOrAdd(
 
 TerminalGroupLayoutSnapshot CTerminalTool::GroupLayoutSnapshot() const
 {
+	if( m_impl->remotePanel ) return {};
 	return m_impl->GroupLayoutSnapshot();
 }
 
@@ -3353,6 +4209,7 @@ TerminalRestoreResult CTerminalTool::RestoreTerminalGroupLayout(
 	std::vector<TerminalRestoreGroup> groups,
 	std::optional<std::pair<std::size_t, std::size_t>> activeLeaf )
 {
+	if( m_impl->remotePanel ) return {};
 	return m_impl->RestoreTerminalGroupLayout(std::move(groups), activeLeaf);
 }
 
@@ -3396,7 +4253,7 @@ bool CTerminalTool::DispatchShortcutPresetKey( const TerminalPresetKey& key )
 
 void CTerminalTool::RedetectPowerShell()
 {
-	if( !m_impl->closed && m_impl->profileService ) {
+	if( !m_impl->closed && !m_impl->remotePanel && m_impl->profileService ) {
 		m_impl->profileService->Redetect();
 	}
 }
@@ -3552,6 +4409,7 @@ bool CTerminalTool::HasCreatedRenderer() const noexcept
 
 std::vector<TerminalTabProjectionRecord> CTerminalTool::TerminalProjectionSnapshot() const
 {
+	if( m_impl->remotePanel ) return {};
 	return m_impl->manager->ProjectionSnapshot();
 }
 

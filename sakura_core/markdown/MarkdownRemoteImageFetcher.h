@@ -21,6 +21,9 @@
 
 namespace markdown {
 
+//! Remote documents must not silently resolve Linux localhost on Windows.
+enum class ImageDocumentOrigin { Local, RemoteWorkspace };
+
 enum class ERemoteImageFetchOutcome : std::uint8_t {
 	Loaded,
 	InvalidUrl,
@@ -62,12 +65,14 @@ public:
 	platform::request::IRequestService& requestService,
 	platform::request::EProxySupport proxySupport,
 	std::wstring_view url,
-	const platform::request::IRequestCancellation* cancellation = nullptr);
+	const platform::request::IRequestCancellation* cancellation = nullptr,
+	ImageDocumentOrigin origin = ImageDocumentOrigin::Local);
 
 //! Owns the complete detached WinHTTP/request-service stack and a bounded
 //! successful-response cache. A non-strict TLS policy fails closed.
 [[nodiscard]] std::shared_ptr<IMarkdownRemoteImageFetcher>
 	CreateMarkdownRemoteImageFetcher(
-		config::ConfigurationNetworkPolicySnapshot networkPolicy);
+		config::ConfigurationNetworkPolicySnapshot networkPolicy,
+		ImageDocumentOrigin origin = ImageDocumentOrigin::Local);
 
 } // namespace markdown

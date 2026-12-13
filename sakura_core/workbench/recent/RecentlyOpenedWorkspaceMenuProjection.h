@@ -8,6 +8,7 @@
 #pragma once
 
 #include "workbench/recent/RecentlyOpenedWorkspaceService.h"
+#include "workbench/projects/RemoteProjectCatalogIdentity.h"
 
 #include <cstdint>
 #include <optional>
@@ -83,6 +84,13 @@ public:
 	[[nodiscard]] static std::wstring FormatEntryLabel(const RecentlyOpenedWorkspaceEntry& entry,
 		std::wstring_view workspaceLabelFormat)
 	{
+		if (entry.remoteIdentity) {
+			std::wstring display = entry.label.value_or(entry.uri.Path());
+			if (!entry.label && entry.kind == ERecentlyOpenedWorkspaceKind::Workspace) {
+				display = ApplyWorkspaceLabelFormat(workspaceLabelFormat, StripWorkspaceExtension(std::move(display)));
+			}
+			return project_catalog::RemoteLabel(std::move(display), *entry.remoteIdentity);
+		}
 		if (entry.label.has_value()) return *entry.label;
 		std::wstring display = UriDisplayLabel(entry.uri);
 		if (entry.kind != ERecentlyOpenedWorkspaceKind::Workspace) return display;

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace workbench::tasks {
@@ -87,8 +88,14 @@ struct ProblemMatcherLookupResult final {
 class BuiltinProblemMatchers final {
 public:
 	//! `name` is matched exactly, including the leading `$` (e.g. `L"$msCompile"`).
-	[[nodiscard]] static ProblemMatcherLookupResult Resolve(std::wstring_view name);
+	//! Linux PTYs also produce GCC fatal diagnostics and TypeScript's pretty format.
+	[[nodiscard]] static ProblemMatcherLookupResult Resolve(std::wstring_view name, bool remotePty = false);
 };
+
+//! Resolve decoded Linux diagnostic text against an exact vscode-remote root.
+//! No disk lookup, authority folding, Windows conversion or percent decoding.
+[[nodiscard]] std::optional<platform::uri::Uri> ResolveRemoteTaskFile(
+	const platform::uri::Uri& root, std::wstring_view file);
 
 enum class EProblemMatchStatus : std::uint8_t {
 	Ok,
@@ -141,6 +148,8 @@ struct ProblemMatcherRunContext final {
 	problems::MarkerOwner owner;
 	//! Matches `MarkerCollectionIdentity::id` (a stable narrow-string collection id, e.g. the task label).
 	std::string collectionId;
+	//! A vscode-remote root confines both absolute and relative captures to
+	//! that Linux folder, regardless of the matcher's local fileLocation.
 	std::optional<platform::uri::Uri> workspaceRoot;
 };
 

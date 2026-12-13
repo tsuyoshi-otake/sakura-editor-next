@@ -15,6 +15,37 @@
   bind executors and integer compatibility aliases, but the pure registry does
   not dispatch legacy commands itself.
 
+## Remote window authority (#318)
+
+`WorkbenchContextKeyService` reserves VS Code's `remoteName` key. A local
+projection supplies the upstream default empty string. A WSL or SSH window
+supplies `wsl` or `ssh-remote` throughout its connection lifecycle. Losing
+connectivity cannot authorize local operations.
+
+- The live `SearchRegisteredCommandPalette` receives a context snapshot and
+  evaluates the same `whenClause` used at dispatch. A context-free call lists
+  the full registered inventory. Executing a selection always evaluates a
+  current snapshot again, including after the user switched connections.
+- Local workspace descriptors, recent files, local creation and debug
+  adapters require `!remoteName`. Direct stable IDs and native aliases use
+  the same checks. Remote tasks and SCM have their own connection gates.
+- `workbench.action.files.openFile` (Ctrl+O) and the Open File alias
+  require `remoteOpenFile` on WSL and SSH, including in an empty editor.
+  Reject path operands. The [Linux Open File picker](../../remote/editor/CLAUDE.md#open-file-within-the-connected-workspace)
+  owns selection. Never fall through to the Windows executor on cancellation,
+  denial or disconnect. See `WorkbenchCommandRegistry.LinuxOpenFile*`.
+- `workbench.action.files.saveAs` and its alias are available on a remote
+  connection only with the explicit `remoteSaveAs` executor. It uses the
+  [Linux picker and save contract](../../remote/editor/CLAUDE.md#save-as-within-the-connected-workspace).
+  Cancellation or failure cannot invoke the Windows executor. Cover both
+  executor configurations with `WorkbenchCommandRegistry.LinuxSaveAs*`.
+- Opening a folder, saving and reverting, refreshing and collapsing Explorer,
+  and rearranging existing terminals remain host-routed. `git.refresh` can
+  request the first remote SCM snapshot before the provider has published
+  any repository. Terminal profile creation is outside this registry.
+- `WorkbenchCommandRegistry.RemoteNameScopesLocalExecutorsAndTheLivePaletteTogether`
+  exercises both remote names and switching back to a local context.
+
 ## API Commands and Their Argument Lists
 
 VS Code's *API commands* (`workbench/api/common/apiCommands.ts`) are a distinct
@@ -23,7 +54,15 @@ kind of command and must be registered as one.
 - Upstream registers `vscode.diff` and `vscode.open` in `CommandsRegistry` only:
   no `MenuRegistry` contribution, no category, and no keybinding. They therefore
   carry **no surface bindings** here — no Command Palette slot, no menu, no
-  Activity Bar entry — and their `when` clause is `workbenchReady`. A command an
+  Activity Bar entry. Windows handlers for `vscode.open`, `vscode.diff`
+  and `vscode.openFolder` require `workbenchReady && !remoteName`.
+  `remoteVscodeOpen` and `remoteVscodeDiff` are independent opt-in handlers
+  for `vscode.open` and `vscode.diff`. WSL and SSH route those arguments
+  exclusively to the active Linux Git provider, which checks the path,
+  authority and workspace boundary for every endpoint. `git.openChange`
+  takes the selected resource from the current authorized SCM publication.
+  A synchronous success acknowledges submission. The remote session delivers
+  the terminal read result on the UI thread, as it does for a patch. A command an
   extension calls is not a command a user finds, and giving one a palette slot
   upstream does not have would invent a surface.
 - They belong to the workbench, not to a feature, so they are registered in
@@ -72,12 +111,12 @@ file-operation commands (`explorer.newFile`, `explorer.newFolder`,
   supports per-surface titles, the menu title is the one registered here. This
   is a known divergence, not an accident; remove it by adding per-surface
   titles, not by renaming the menu entries.
-- **`workbenchReady` clauses.** Upstream gates these commands on Explorer
-  focus/visibility context keys (`filesExplorerFocus` etc.) that this native
-  provider does not publish. Following the `MakeGitAlwaysAvailableDescriptor`
-  precedent, the batch uses `workbenchReady` alone rather than fabricating
-  conjuncts over keys that never become true; add the real keys before adding
-  the real clauses.
+- **Resource scope.** Upstream gates these commands on Explorer focus and
+  visibility keys such as `filesExplorerFocus`, which the native provider
+  does not publish yet. The eight Windows resource handlers use
+  `workbenchReady && !remoteName`. The four Files title actions resolve
+  their targets in the active Explorer projection. Its New File and New
+  Folder actions create exclusively through the connected provider (#462).
 - **`moveFileToTrash` and `deleteFile` are two commands.** Upstream registers
   trash deletion and permanent deletion as separate command IDs, so this
   registry does too — never one executor reading a "permanent" flag.

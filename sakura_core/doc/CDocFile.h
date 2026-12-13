@@ -36,11 +36,18 @@ public:
 	void	SetCodeSet(ECodeType eSet, bool bBom)	{ eCharCode = eCharCodeLoad = eSet; bBomExist = bBomExistLoad = bBom; }	//!< 文字コードセットを設定
 	void	SetBomExist(bool bBom)					{ bBomExist = bBomExistLoad = bBom; }	//!< BOM付加を設定
 	void	SetFileTime( FILETIME& Time )			{ cFileTime.SetFILETIME( Time ); }
+	bool Matches(const SFileInfo& other) const noexcept
+	{
+		return eCharCode == other.eCharCode && bBomExist == other.bBomExist &&
+			eCharCodeLoad == other.eCharCodeLoad && bBomExistLoad == other.bBomExistLoad &&
+			::CompareFileTime(&cFileTime.GetFILETIME(), &other.cFileTime.GetFILETIME()) == 0;
+	}
 };
 
 class CDocFile : public CFile{
 public:
 	CDocFile(CEditDoc* pcDoc) : m_pcDocRef(pcDoc) {}
+	ECodeType GetLoadedCodeSet() const noexcept { return m_sFileInfo.eCharCodeLoad; }
 
 	void			SetCodeSet(ECodeType eCodeSet , bool bBomExist)	{ m_sFileInfo.SetCodeSet(eCodeSet, bBomExist); }	//!< 文字コードセットを設定
 	void			SetCodeSetChg(ECodeType eCodeSet , bool bBomExist)	{ m_sFileInfo.eCharCode = eCodeSet; m_sFileInfo.bBomExist = bBomExist; }	//!< 文字コードセットを設定(文字コード指定用)
@@ -48,7 +55,7 @@ public:
 	void			SetBomDefoult()				{ m_sFileInfo.bBomExist= CCodeTypeName( m_sFileInfo.eCharCode ).IsBomDefOn(); }	//!< BOM付加のデフォルト値を設定する
 	void			CancelChgCodeSet()			{ m_sFileInfo.eCharCode = m_sFileInfo.eCharCodeLoad; m_sFileInfo.bBomExist = m_sFileInfo.bBomExistLoad; }		//!< 文字コードセット1の変更をキャンセルする
 	bool			IsBomExist() const			{ return m_sFileInfo.bBomExist; }		//!< 保存時にBOMを付加するかどうかを取得
-	bool			IsChgCodeSet() const		{ return (!IsFileTimeZero()) && ((m_sFileInfo.eCharCode != m_sFileInfo.eCharCodeLoad) || (m_sFileInfo.bBomExist != m_sFileInfo.bBomExistLoad)); }		//!< 文字コードセットが変更されたか？
+	bool			IsChgCodeSet() const;		//!< 文字コードセットが変更されたか？
 
 	CFileTime&		GetFileTime()				{ return m_sFileInfo.cFileTime; }
 	void			ClearFileTime()				{ m_sFileInfo.cFileTime.ClearFILETIME(); }

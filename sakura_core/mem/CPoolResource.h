@@ -9,7 +9,9 @@
 #define SAKURA_CPOOLRESOURCE_4DEA6BEC_4D80_408F_9AEE_67AAF95BFE90_H_
 #pragma once
 
+#include <cassert>
 #include <memory_resource>
+#include <mutex>
 #include <Windows.h>
 
 // std::pmr::unsynchronized_pool_resource だとメモリ使用量が大きい為、自前実装を用意
@@ -28,15 +30,9 @@ public:
 	CPoolResource(Me&&) noexcept = delete;
 	Me& operator = (Me&&) noexcept = delete;
 
-	virtual ~CPoolResource()
+	~CPoolResource() override
 	{
-		// メモリ確保した領域の連結リストを辿って全てのブロック分のメモリ解放
-		Node* curr = m_currentBlock;
-		while (curr) {
-			Node* next = curr->next;
-			VirtualFree(curr, 0, MEM_RELEASE);
-			curr = next;
-		}
+		ReleaseBlocks(m_currentBlock);
 	}
 
 protected:
@@ -48,10 +44,10 @@ protected:
 		std::lock_guard lock(m_mtx);
 
 		// メモリ確保時には未割当領域から使用していく
+		Node* node;
 		if (m_unassignedNode) {
-			T* ret = reinterpret_cast<T*>(m_unassignedNode);
+			node = m_unassignedNode;
 			m_unassignedNode = m_unassignedNode->next;
-			return ret;
 		}
 		else {
 			// 未割当領域が無い場合は、ブロックの中から切り出す
@@ -61,8 +57,10 @@ protected:
 				AllocateBlock();
 			}
 			// 要素の領域のポインタを返すと同時にポインタを次に進めて切り出す位置を更新する
-			return reinterpret_cast<T*>(m_currentNode++);
+			node = m_currentNode++;
 		}
+		++m_liveNodes;
+		return node;
 	}
 
 	// メモリ解放処理、要素の領域のポインタを受け取る
@@ -72,15 +70,24 @@ protected:
 					   [[maybe_unused]] std::size_t bytes,
 					   [[maybe_unused]] std::size_t alignment) override
 	{
-		if (p) {
-			std::lock_guard lock(m_mtx);
+		if (!p) return;
 
-			// メモリ解放した領域を未割当領域として自己参照共用体の片方向連結リストで繋げる
-			// 次回のメモリ確保時にその領域を再利用する
-			Node* next = m_unassignedNode;
-			m_unassignedNode = reinterpret_cast<Node*>(p);
-			m_unassignedNode->next = next;
+		Node* retired;
+		{
+			std::lock_guard lock(m_mtx);
+			assert(m_liveNodes > 0);
+			// Managers can share this pool. Wait for the last node across
+			// all of them, and keep a single-block pool hot for small edits.
+			if (--m_liveNodes != 0 || !m_currentBlock->next) {
+				auto* node = static_cast<Node*>(p);
+				node->next = m_unassignedNode;
+				m_unassignedNode = node;
+				return;
+			}
+			retired = m_currentBlock;
+			m_currentBlock = m_currentNode = m_unassignedNode = nullptr;
 		}
+		ReleaseBlocks(retired);
 	}
 
 	bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override
@@ -101,6 +108,15 @@ private:
 	};
 	
 	static_assert(2 * sizeof(Node) <= BlockSize, "sizeof(T) too big.");
+
+	static void ReleaseBlocks(Node* block) noexcept
+	{
+		while (block) {
+			Node* next = block->next;
+			VirtualFree(block, 0, MEM_RELEASE);
+			block = next;
+		}
+	}
 
 	// 呼び出しの度にメモリの動的確保を細かく行う事を避ける為に、一括でブロック領域を確保
 	// ブロックの先頭(head)にはブロックの連結用のポインタが配置され、残る領域（body）には要素が記録される
@@ -125,6 +141,7 @@ private:
 	Node* m_currentBlock = nullptr; // 現在のブロック
 	Node* m_currentNode = nullptr; // 要素確保処理時に現在のブロックの中から切り出すNodeを指すポインタ、メモリ確保時に未割当領域が無い場合はここを使う
 
+	std::size_t m_liveNodes = 0;
 	std::mutex m_mtx;
 };
 #endif /* SAKURA_CPOOLRESOURCE_4DEA6BEC_4D80_408F_9AEE_67AAF95BFE90_H_ */

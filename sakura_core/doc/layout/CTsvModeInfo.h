@@ -25,6 +25,7 @@ class CDocLineMgr;
 class CTsvModeInfo {
 	
 public:
+	void SwapTabLengths(CTsvModeInfo& other) noexcept { m_tabLength.swap(other.m_tabLength); }
 	void CalcTabLength(CDocLineMgr* cDocLineMgr);	// タブ位置を再計算する
 	void CalcTabLength(LPCWSTR pLine);	// タブ位置を再計算する（一行）
 	CLayoutInt GetActualTabLength(CLayoutInt pos, CLayoutInt px) const;	// 指定したレイアウト位置のタブ幅を取得（折り返しは考慮しない）

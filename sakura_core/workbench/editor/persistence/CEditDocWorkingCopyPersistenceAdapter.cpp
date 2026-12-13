@@ -275,41 +275,6 @@ struct NativeTextMetadata final {
 		&& left.backup.content == right.backup.content;
 }
 
-[[nodiscard]] bool AppendDecodedLines(CDocLineMgr& lines, std::wstring_view content)
-{
-	CDocEditAgent editor(&lines);
-	const bool extendedEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
-	std::size_t lineStart = 0;
-	std::size_t index = 0;
-	while (index < content.size()) {
-		std::size_t delimiterLength = 0;
-		const wchar_t character = content[index];
-		if (character == WCODE::CR) {
-			delimiterLength = index + 1 < content.size() && content[index + 1] == WCODE::LF ? 2 : 1;
-		} else if (character == WCODE::LF
-			|| (extendedEol && (character == WCODE::NEL
-				|| character == WCODE::LS_ || character == WCODE::PS_))) {
-			delimiterLength = 1;
-		}
-		if (delimiterLength == 0) {
-			++index;
-			continue;
-		}
-
-		const std::size_t lineLength = index + delimiterLength - lineStart;
-		if (lineLength > static_cast<std::size_t>((std::numeric_limits<int>::max)())) return false;
-		editor.AddLineStrX(content.data() + lineStart, static_cast<int>(lineLength));
-		index += delimiterLength;
-		lineStart = index;
-	}
-	if (lineStart < content.size()) {
-		const std::size_t lineLength = content.size() - lineStart;
-		if (lineLength > static_cast<std::size_t>((std::numeric_limits<int>::max)())) return false;
-		editor.AddLineStrX(content.data() + lineStart, static_cast<int>(lineLength));
-	}
-	return true;
-}
-
 } // namespace
 
 struct CEditDocWorkingCopyPersistenceAdapter::PreparedDocument final {
@@ -341,6 +306,9 @@ CEditDocWorkingCopyPersistenceAdapter::~CEditDocWorkingCopyPersistenceAdapter() 
 
 EditorWorkingCopySnapshotResult CEditDocWorkingCopyPersistenceAdapter::Capture()
 {
+	// A remote draft belongs exclusively to the scoped, encrypted recovery
+	// store. The generic Win32 backup cannot authenticate its Linux binding.
+	if (m_document.IsRemoteDocument()) return { .status = EEditorWorkingCopySnapshotStatus::Unsupported };
 	try {
 		const auto context = m_contextSource.CurrentCaptureContext();
 		if (!context) {
@@ -458,7 +426,7 @@ EditorWorkingCopyRecoveryPrepareResult CEditDocWorkingCopyPersistenceAdapter::Pr
 			request, coreIdentity, m_document.m_cDocLineMgr.GetMemoryResource());
 		prepared->filePath = std::move(filePath);
 		prepared->metadata = *metadata;
-		if (!AppendDecodedLines(prepared->lines, decoded)) {
+		if (!CDocEditAgent(&prepared->lines).AppendDecodedLines(decoded)) {
 			return { .status = EEditorWorkingCopyRecoveryStatus::Failed };
 		}
 
@@ -505,7 +473,8 @@ EEditorWorkingCopyRecoveryCommitStatus CEditDocWorkingCopyPersistenceAdapter::Co
 
 bool CEditDocWorkingCopyPersistenceAdapter::IsInertTarget() const noexcept
 {
-	return m_document.m_cDocLineMgr.GetLineCount() == CLogicInt(0)
+	return !m_document.IsRemoteDocument()
+		&& m_document.m_cDocLineMgr.GetLineCount() == CLogicInt(0)
 		&& !m_document.m_cDocFile.GetFilePathClass().IsValidPath()
 		&& !m_document.m_cDocFile.IsFileLocking()
 		&& m_document.m_cDocFile.IsFileTimeZero()

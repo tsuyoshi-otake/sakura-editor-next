@@ -103,6 +103,23 @@ TEST(TerminalTabPresentation, DropdownAndTabListUseSameResolvedTitle)
 	EXPECT_EQ(L"pwsh", dropdownPresentation.description);
 }
 
+TEST(TerminalTabPresentation, TaskLabelIsLiteralAndKeepsTheExitCodeAcrossSurfaces)
+{
+	const TerminalTabPresentationSettings settings;
+	const TerminalTabPresentationSnapshot task {
+		L"cmd", L"cmd", L"spoofed caption", L"", L"build\r\n ${process}", L" [37]" };
+	const auto list = ResolveTerminalTabListPresentation(settings, task);
+	EXPECT_EQ(L"build ${process} [37]", list.title);
+	EXPECT_TRUE(list.description.empty());
+	EXPECT_EQ(list, ResolveTerminalTabDropdownPresentation(settings, task));
+
+	const TerminalTabPresentationSnapshot longTask {
+		L"cmd", L"cmd", L"", L"", std::wstring(512, L'a'), L" [0]" };
+	const auto title = ResolveTerminalTabListPresentation(settings, longTask).title;
+	EXPECT_EQ(terminal::kMaximumTerminalTabTextLength, title.size());
+	EXPECT_TRUE(title.ends_with(L" [0]"));
+}
+
 TEST(TerminalTabPresentation, TemplateControlCharactersAreRemoved)
 {
 	TerminalTabPresentationSettings settings;

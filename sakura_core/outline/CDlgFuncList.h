@@ -98,6 +98,8 @@ public:
 	*/
 	HWND DoModeless( HINSTANCE, HWND, LPARAM, CFuncInfoArr*, CLayoutInt, CLayoutInt, int, int, bool );/* モードレスダイアログの表示 */
 	void ChangeView(LPARAM pcEditView);	/* モードレス時：検索対象となるビューの変更 */
+	//! The editor can adopt another resource without changing CEditDoc*.
+	void ResetWorkbenchInput() noexcept;
 	void SetWorkbenchParent( HWND parent ) noexcept;
 	void SetWorkbenchMode( bool enabled ) noexcept;
 	void SetWorkbenchNativeSurfaceSubmitter( WorkbenchNativeSurfaceSubmitter submitter ) noexcept;
@@ -286,7 +288,10 @@ private:
 	static constexpr UINT kWorkbenchApplyMessage = WM_APP + 0x573;
 	[[nodiscard]] bool UsesCompactPanelLayout() const noexcept { return m_bWorkbenchMode || IsDocking(); }
 	void ApplyWorkbenchAppearance() noexcept;
+	void RememberDockedOutline(const CEditDoc& document);
 	void DisarmWorkbenchRefreshTimer() noexcept;
+	[[nodiscard]] bool RefreshesWorkbenchEdits() const noexcept;
+	void RefreshWorkbenchEdits();
 	void BeginWorkbenchApply( std::unique_ptr<workbench::outline::OutlineWorkerResult> result ) noexcept;
 	void HandleWorkbenchApplyStep() noexcept;
 	void CancelWorkbenchApply() noexcept;

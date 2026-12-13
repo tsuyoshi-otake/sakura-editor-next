@@ -35,8 +35,12 @@ destruction, or reopen cannot invalidate an existing reader's mapping.
 Prepare validates source ownership and range before replacing the destination;
 self-Prepare and invalid slices are rejected without changing the old reader.
 Open/Prepare failure guards close partial reader state before propagating.
-The lease does not provide a stable file-content snapshot against external
-writers. Each reader owns a separate converter constructed from the inherited
+Ordinary shared leases permit external writers. `OpenMode::StableSnapshot`
+denies new write/delete handles and fails on an incompatible open handle.
+Use this mode for Revert (#451) and retain the lease through Core commit.
+It throws on conversion errors before stripping a leading BOM, so a BOM-only
+file has normal EOF and a corrupt final line cannot be mistaken for EOF.
+Each reader owns a separate converter constructed from the inherited
 encoding and MIME options. Prepare never shares mutable converter instances.
 This isolates instance state, not any process-wide state inside encoding backends.
 Prepared partitions copy the encoded NEL/LS/PS byte sequences along with the

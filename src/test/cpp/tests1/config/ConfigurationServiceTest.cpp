@@ -95,6 +95,31 @@ TEST(ConfigurationService, ReturnsDescriptorDefaultAndDetailedInspection)
 	EXPECT_EQ("descriptor", inspected.provenance.front().sourceId);
 }
 
+TEST(ConfigurationService, GitAutoStashIsBooleanAndScopedToTheRepositoryFolder)
+{
+	CConfigurationService service(BuiltinConfigurationDescriptors());
+	const auto workspace = Target(L"default", L"file:///C:/work/project.code-workspace");
+	const auto first = Target(L"default", L"file:///C:/work/project.code-workspace", L"file:///C:/work/one");
+	const auto second = Target(L"default", L"file:///C:/work/project.code-workspace", L"file:///C:/work/two");
+	const auto enabled = [&](const ConfigurationTarget& target) {
+		const auto result = service.GetValue("git.autoStash", target);
+		EXPECT_EQ(EConfigurationOutcome::Applied, result.outcome);
+		return result.value && std::get<bool>(result.value->Value());
+	};
+	EXPECT_FALSE(enabled(first));
+	ASSERT_EQ(EConfigurationOutcome::Applied, service.Update({
+		Source(EConfigurationScope::Workspace, workspace, "workspace"), "git.autoStash",
+		ConfigurationValue(true), "auto-stash-workspace" }).outcome);
+	ASSERT_EQ(EConfigurationOutcome::Applied, service.Update({
+		Source(EConfigurationScope::Folder, first, "one"), "git.autoStash",
+		ConfigurationValue(false), "auto-stash-folder" }).outcome);
+	EXPECT_FALSE(enabled(first));
+	EXPECT_TRUE(enabled(second));
+	EXPECT_EQ(EConfigurationOutcome::InvalidValue, service.Update({
+		Source(EConfigurationScope::Folder, second, "two"), "git.autoStash",
+		ConfigurationValue(L"true"), "auto-stash-not-boolean" }).outcome);
+}
+
 TEST(ConfigurationService, BuiltinTerminalTabSettingsReadAsOneCoherentSnapshot)
 {
 	CConfigurationService service(BuiltinConfigurationDescriptors());

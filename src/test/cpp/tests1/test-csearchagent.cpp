@@ -9,6 +9,7 @@
 
 #include "agent/CSearchAgent.h"
 #include "cmd/COpeBlk.h"
+#include "cmd/COpeBuf.h"
 #include "util/CpuDispatch.h"
 #include "util/string_ex.h"
 
@@ -93,6 +94,36 @@ TEST(COpeBlk, AppendOpe101)
 	COpeBlk blk;
 	auto pOpe = new CMoveCaretOpe();
 	blk.AppendOpe(pOpe);
+}
+
+TEST(COpeBuf, RevertRollbackRestoresUndoRedoAndSavePoint)
+{
+	COpeBuf live, staged;
+	auto block = std::make_unique<COpeBlk>();
+	ASSERT_TRUE(live.AppendOpeBlk(block.get()));
+	auto* first = block.release();
+	block = std::make_unique<COpeBlk>();
+	ASSERT_TRUE(live.AppendOpeBlk(block.get()));
+	auto* second = block.release();
+	live.SetNoModified();
+	bool modified = false;
+	ASSERT_EQ(live.DoUndo(&modified), second);
+	ASSERT_TRUE(modified);
+
+	live.SwapRevertHistory(staged);
+	EXPECT_FALSE(live.IsEnableUndo());
+	EXPECT_FALSE(live.IsEnableRedo());
+	EXPECT_EQ(live.GetCurrentPointer(), 0);
+	EXPECT_EQ(live.GetNoModifiedSeq(), 0);
+
+	live.SwapRevertHistory(staged);
+	EXPECT_EQ(live.GetCurrentPointer(), 1);
+	EXPECT_EQ(live.GetNoModifiedSeq(), 2);
+	EXPECT_EQ(live.DoRedo(&modified), second);
+	EXPECT_FALSE(modified);
+	EXPECT_EQ(live.DoUndo(&modified), second);
+	EXPECT_TRUE(modified);
+	EXPECT_EQ(live.DoUndo(&modified), first);
 }
 
 /*!
@@ -1051,6 +1082,63 @@ TEST(CDocLineMgrTextEditLog, DeleteAllLineRecordsFull)
 	const auto edits = CollectTextEditsOrFail(m, seen);
 	ASSERT_GE(edits.size(), 1u);
 	EXPECT_TRUE(edits.back().full);
+}
+
+TEST(CDocLineMgrTextEditLog, RevertSwapsCursorsAndRestoresFullHistory)
+{
+	CDocLineMgr live, staged;
+	staged.SetMemoryResource(live.GetMemoryResource());
+	SetLines(live, 1, {L"one\n", L"two\n", L"three"});
+	SetLines(staged, 0, {L"new\n", L"text"});
+	const auto beforeEdits = live.GetTextRevision();
+	for (int i = 0; i < 64; ++i) {
+		live.RecordTextEdit(CLogicInt(1), CLogicInt(1), CLogicInt(1));
+	}
+	const auto seen = live.GetTextRevision();
+	auto* original = live.GetLine(CLogicInt(1));
+	auto* replacement = staged.GetLine(CLogicInt(0));
+
+	ASSERT_TRUE(live.PrepareRevertLines(staged));
+	EXPECT_EQ(live.GetTextRevision(), seen);
+	live.SwapRevertLines(staged);
+	EXPECT_EQ(live.GetTextRevision(), seen + 1);
+	const auto edits = CollectTextEditsOrFail(live, seen);
+	ASSERT_EQ(edits.size(), 1u);
+	EXPECT_TRUE(edits.front().full);
+	EXPECT_EQ(int(live.GetLineCount()), 2);
+	EXPECT_EQ(live.GetDocLineTop(), replacement);
+	EXPECT_EQ(live.m_pCodePrevRefer, replacement);
+	EXPECT_EQ(int(live.m_nPrevReferLine), 0);
+	EXPECT_EQ(live.m_pDocLineCurrent, live.GetDocLineBottom());
+	EXPECT_STREQ(live.GetLine(CLogicInt(1))->GetPtr(), L"text");
+
+	live.SwapRevertLines(staged);
+	EXPECT_EQ(live.GetTextRevision(), seen);
+	const auto restored = CollectTextEditsOrFail(live, beforeEdits);
+	ASSERT_EQ(restored.size(), 64u);
+	EXPECT_FALSE(restored.front().full);
+	EXPECT_EQ(restored.front().revision, beforeEdits + 1);
+	EXPECT_EQ(int(live.GetLineCount()), 3);
+	EXPECT_EQ(live.m_pCodePrevRefer, original);
+	EXPECT_EQ(int(live.m_nPrevReferLine), 1);
+	EXPECT_EQ(live.m_pDocLineCurrent, live.GetDocLineBottom());
+	EXPECT_EQ(live.GetLine(CLogicInt(1)), original);
+}
+
+TEST(CDocLineMgrTextEditLog, RevertRejectsIncompatibleOrMutatingManagers)
+{
+	CDocLineMgr live, staged;
+	EXPECT_FALSE(live.PrepareRevertLines(live));
+	EXPECT_FALSE(live.PrepareRevertLines(staged));
+	staged.SetMemoryResource(live.GetMemoryResource());
+	DocLineReplaceArg arg{};
+	arg.sDelRange = CLogicRange(CLogicPoint(0, 0), CLogicPoint(0, 0));
+	{
+		CDocLineMgr::ScopedDocMutation mutation(live, arg);
+		EXPECT_FALSE(live.PrepareRevertLines(staged));
+		EXPECT_FALSE(staged.PrepareRevertLines(live));
+	}
+	EXPECT_TRUE(live.PrepareRevertLines(staged));
 }
 
 namespace {

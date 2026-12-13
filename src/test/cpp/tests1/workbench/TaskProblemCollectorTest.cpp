@@ -120,6 +120,135 @@ std::string TasksChannelText(const OutputService& output)
 	return {};
 }
 
+TaskConfigurationDefinition RemoteDefinition(std::vector<std::wstring> matchers = {})
+{
+	auto task = MatcherTask(L"linux-build", std::move(matchers));
+	task.command = L"/usr/bin/make";
+	task.folderUri = platform::uri::Uri::Parse(L"vscode-remote://ssh-remote+Build/My%20Repo").value;
+	task.sourceUri = platform::uri::Uri::Parse(L"vscode-remote://ssh-remote+Build/My%20Repo/.vscode/tasks.json").value;
+	task.generation = 12;
+	return task;
+}
+
+void EmitTaskText(ITaskRunObserver& observer, std::string_view text)
+{
+	observer.OnOutput({ reinterpret_cast<const std::uint8_t*>(text.data()), text.size() });
+}
+
+TEST(TaskProblemCollector, RemoteBindingRequiresTheExactEpochAuthorityFolderAndTaskArtifact)
+{
+	OutputService output;
+	MarkerService markers;
+	const auto book = std::make_shared<CTaskMarkerGenerationBook>();
+	const auto task = RemoteDefinition({ L"$msCompile" });
+	ASSERT_TRUE(task.folderUri);
+	const auto factory = MakeTaskRunObserverFactory(markers, output, book,
+		RemoteTaskObservation{ *task.folderUri, task.generation });
+	EXPECT_FALSE(MakeTaskRunObserverFactory(markers, output, book)(1, task));
+	EXPECT_FALSE(factory(2, MatcherTask(L"local", { L"$msCompile" })));
+	auto stale = task;
+	++stale.generation;
+	EXPECT_FALSE(factory(3, stale));
+	stale = task;
+	stale.folderUri.reset();
+	EXPECT_FALSE(factory(4, stale));
+	stale = task;
+	stale.sourceUri = platform::uri::Uri::Parse(L"vscode-remote://ssh-remote+build/My%20Repo/.vscode/tasks.json").value;
+	EXPECT_FALSE(factory(5, stale));
+	stale.folderUri = platform::uri::Uri::Parse(L"vscode-remote://ssh-remote+build/My%20Repo").value;
+	EXPECT_FALSE(factory(6, stale));
+	stale = task;
+	stale.sourceUri = platform::uri::Uri::Parse(L"vscode-remote://ssh-remote+Build/My%20Repo/.vscode/tasks.json?x").value;
+	EXPECT_FALSE(factory(7, stale));
+	EXPECT_TRUE(output.Snapshot().channels.empty());
+	EXPECT_TRUE(markers.Snapshot().resources.empty());
+	EXPECT_TRUE(factory(8, task));
+}
+
+TEST(TaskProblemCollector, RemoteSplitPtySequencesFeedLiveOutputAndTerminalProblemsOnce)
+{
+	OutputService output;
+	MarkerService markers;
+	const auto task = RemoteDefinition({ L"$gcc" });
+	ASSERT_TRUE(task.folderUri);
+	const auto factory = MakeTaskRunObserverFactory(markers, output, std::make_shared<CTaskMarkerGenerationBook>(),
+		RemoteTaskObservation{ *task.folderUri, task.generation });
+	const auto run = factory(17, task);
+	ASSERT_TRUE(run);
+	EmitTaskText(*run, "\x1b]0;hidden title\x1b");
+	EmitTaskText(*run, "\\\x1b[01;");
+	EmitTaskText(*run, "31m./Src/\xe6");
+	EmitTaskText(*run, "\x97\xa5 #.c:7:2:\x1b[0m error: \x1b]8;;https://hidden.invalid\a" "broken\x1b]8;;\a\r");
+	EmitTaskText(*run, "\n");
+	EXPECT_EQ("./Src/\xe6\x97\xa5 #.c:7:2: error: broken\n", TasksChannelText(output));
+	EXPECT_TRUE(markers.Snapshot().resources.empty());
+	run->OnTerminal(ETaskExecutionRunState::Exited, 2, {});
+	const auto snapshot = markers.Snapshot();
+	ASSERT_EQ(1U, snapshot.resources.size());
+	const auto& resource = snapshot.resources.front();
+	EXPECT_EQ(L"vscode-remote://ssh-remote+Build/My%20Repo/Src/%E6%97%A5%20%23.c", resource.resource.ToString());
+	ASSERT_EQ(1U, resource.markers.size());
+	EXPECT_EQ(6U, resource.markers.front().range.startLine);
+	EXPECT_EQ(1U, resource.markers.front().range.startColumn);
+	EXPECT_EQ("broken", resource.markers.front().message);
+	const auto text = TasksChannelText(output);
+	EXPECT_NE(std::string::npos, text.find("task #17 'linux-build': exited with code 2"));
+	run->OnTerminal(ETaskExecutionRunState::Exited, 0, {});
+	EmitTaskText(*run, "late\n");
+	EXPECT_EQ(text, TasksChannelText(output));
+}
+
+TEST(TaskProblemCollector, RemoteTaskWithoutMatchersStreamsBoundedCleanTextAndFinalFragment)
+{
+	OutputService output;
+	MarkerService markers;
+	const auto task = RemoteDefinition();
+	ASSERT_TRUE(task.folderUri);
+	const auto factory = MakeTaskRunObserverFactory(markers, output, std::make_shared<CTaskMarkerGenerationBook>(),
+		RemoteTaskObservation{ *task.folderUri, task.generation });
+	const auto run = factory(18, task);
+	ASSERT_TRUE(run);
+	const std::string large = std::string(65535, 'a') + "\xe6\x97\xa5\n";
+	EmitTaskText(*run, large);
+	EXPECT_EQ(large, TasksChannelText(output));
+	EmitTaskText(*run, "last\x1b[0m fragment");
+	run->OnTerminal(ETaskExecutionRunState::Cancelled, 130, L"stop\x1b[0m");
+	const auto text = TasksChannelText(output);
+	EXPECT_NE(std::string::npos, text.find("last fragment\ntask #18 'linux-build': cancelled stop\n"));
+	EXPECT_EQ(std::string::npos, text.find("130"));
+	EXPECT_EQ(std::string::npos, text.find('\x1b'));
+	EXPECT_TRUE(markers.Snapshot().resources.empty());
+}
+
+TEST(TaskProblemCollector, RemoteMalformedAndLateRunsCannotPublishCorruptOrObsoleteResources)
+{
+	OutputService output;
+	MarkerService markers;
+	const auto task = RemoteDefinition({ L"$gcc" });
+	ASSERT_TRUE(task.folderUri);
+	const auto factory = MakeTaskRunObserverFactory(markers, output, std::make_shared<CTaskMarkerGenerationBook>(),
+		RemoteTaskObservation{ *task.folderUri, task.generation });
+	const auto late = factory(19, task);
+	const auto clean = factory(20, task);
+	ASSERT_TRUE(late && clean);
+	EmitTaskText(*late, "old.cpp:1:2: warning: stale\n");
+	clean->OnTerminal(ETaskExecutionRunState::Exited, 0, {});
+	late->OnTerminal(ETaskExecutionRunState::Exited, 1, {});
+	EXPECT_TRUE(markers.Snapshot().resources.empty());
+	const auto invalid = factory(21, task);
+	ASSERT_TRUE(invalid);
+	EmitTaskText(*invalid, "bad\xff.cpp:2:3: error: malformed\n");
+	invalid->OnTerminal(ETaskExecutionRunState::Exited, 1, {});
+	EXPECT_TRUE(markers.Snapshot().resources.empty());
+	EXPECT_NE(std::string::npos, TasksChannelText(output).find("InvalidUtf8Line"));
+	const auto escaped = factory(22, task);
+	ASSERT_TRUE(escaped);
+	EmitTaskText(*escaped, "/My Repo2/f.cpp:1:1: error: outside");
+	escaped->OnTerminal(ETaskExecutionRunState::Exited, 1, {});
+	EXPECT_TRUE(markers.Snapshot().resources.empty());
+	EXPECT_NE(std::string::npos, TasksChannelText(output).find("InvalidFileLocation"));
+}
+
 TEST(TaskProblemCollector, TasksOutputChannelIsCreatedOnceAndAppendsLines)
 {
 	OutputService output;

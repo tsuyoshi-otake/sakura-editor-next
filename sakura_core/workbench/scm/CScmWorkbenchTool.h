@@ -17,6 +17,7 @@
 #include "workbench/scm/ScmNativeSurfaceAdapter.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -24,9 +25,29 @@
 #include <string_view>
 #include <vector>
 
+namespace remote {
+class RemoteDevelopment;
+struct RemoteGitDiff;
+struct RemoteSessionSnapshot;
+}
+
 namespace workbench::scm {
 
 struct GitOutputSink;
+
+//! Native UI services for a verified Linux repository. These callbacks run
+//! on the owning UI thread. None of them may resolve paths on Windows.
+struct RemoteGitViewActions final {
+	std::function<std::optional<std::wstring>(std::wstring_view title, std::wstring_view placeholder)> prompt;
+	std::function<void(std::wstring_view title, std::wstring_view body)> showText;
+	std::function<bool()> allowMutation;
+	std::function<void()> changed;
+	std::function<void()> contextChanged;
+	//! Current Linux profile/folder value. No value while changing connection or reloading.
+	std::function<std::optional<bool>()> autoStash;
+	//! Default presenter is a warning with No as its default button.
+	std::function<bool(std::wstring_view title, std::wstring_view prompt)> confirm;
+};
 
 //! The terminal destination for a wheel that reaches the SCM frame itself.
 //! `Consume` is also the explicit result for an unavailable or collapsed view.
@@ -114,6 +135,19 @@ public:
 	void Close() override;
 
 	void SetRoot(std::wstring root);
+	//! The borrowed service outlives the binding. Epoch zero keeps the local
+	//! provider fenced while offline. Only nullptr explicitly restores it.
+	//! The callback receives a successful nonempty patch for a read-only view.
+	//! Untracked files have no index comparison and open by relative path.
+	void SetRemoteSource(remote::RemoteDevelopment* source, std::uint64_t epoch,
+		std::function<void(remote::RemoteGitDiff)> openPatch,
+		std::function<void(std::wstring)> openUntracked = {},
+		const remote::RemoteSessionSnapshot* connected = nullptr, RemoteGitViewActions actions = {});
+	//! True means consumed, including explicit unsupported/denied outcomes.
+	//! No remote command may be retried through a Windows repository.
+	[[nodiscard]] bool RunRemoteGitCommand(std::string_view command);
+	[[nodiscard]] bool RemoteGitBusy() const noexcept;
+	[[nodiscard]] bool HasRemoteRepository() const noexcept;
 	//! Projects the runtime's explicit workspace kind into the Source Control
 	//! view. The distinction is observable in upstream's four Git welcome
 	//! variants, so a boolean "has folder" is insufficient here.
@@ -148,7 +182,8 @@ public:
 	void SetVisible(bool visible);
 	void Refresh();
 	[[nodiscard]] const GitScmState& State() const noexcept;
-	//! Providers currently published, i.e. upstream's `gitOpenRepositoryCount`.
+	//! Local providers eligible for the `gitOpenRepositoryCount` command gate.
+	//! A read-only remote provider cannot contribute local Git commands.
 	//! The composition root projects this into the command context so
 	//! `git.checkout` and friends are gated exactly as VS Code gates them.
 	[[nodiscard]] std::size_t OpenRepositoryCount() const noexcept;

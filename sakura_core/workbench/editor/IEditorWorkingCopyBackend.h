@@ -28,6 +28,7 @@ struct EditorWorkingCopyBackendRequest {
 	bool suppressCloseConfirmation = false;
 	//! Only meaningful for PrepareClose/CommitClose. The default is the normal File Close flow.
 	EEditorWorkingCopyCloseDisposition closeDisposition = EEditorWorkingCopyCloseDisposition::InitializeEmptyDocument;
+	std::optional<std::string> revertEncodingId;
 };
 
 //! successfulVersion is the version which may safely be published only after the coordinator revalidates the document.

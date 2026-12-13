@@ -89,12 +89,12 @@ bool TerminalRenderPlan::Build(const TerminalRenderPlanBuildInput& input)
 		const auto globalRow = input.viewport.topRow + visualRow;
 		const auto* row = GetTerminalRow(*input.model, globalRow);
 		if( row == nullptr ) continue;
-		// A terminal row normally has exactly Columns() entries.  Keep the plan
+		// A history row may omit its blank tail. Keep the visible plan
 		// bounded by model geometry even while a row is being reconstructed after
 		// a resize, rather than allowing malformed backing storage to grow a frame.
-		const auto rowColumns = std::min<std::size_t>(row->cells.size(), columns);
+		const auto rowColumns = std::min<std::size_t>(row->Columns(), columns);
 		for( std::size_t column = 0; column < rowColumns; ) {
-			const auto& cell = row->cells[column];
+			const auto& cell = row->CellAt(column);
 			if( cell.continuation ) {
 				++column;
 				continue;

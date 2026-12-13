@@ -22,6 +22,17 @@ bool CEditDocLegacyEditorBackend::PrepareFileInput() noexcept
 	ClearInput();
 	try {
 		const auto& file = m_document.m_cDocFile;
+		if (m_document.IsRemoteDocument()) {
+			const auto& remote = m_document.GetRemoteResourceUri();
+			auto uri = platform::uri::Uri::Parse(remote);
+			if (!uri || uri.value->ToString() != remote || file.GetFilePathClass().IsValidPath()) return false;
+			m_preparedInput = PreparedInput{
+				.kind = EPreparedInputKind::Remote,
+				.identity = EditorDocumentIdentity{ .resource = std::move(*uri.value) },
+				.filePath = remote,
+			};
+			return true;
+		}
 		if (!file.GetFilePathClass().IsValidPath()) return false;
 
 		std::wstring path(file.GetFilePath());
@@ -45,6 +56,7 @@ bool CEditDocLegacyEditorBackend::PrepareFileInput() noexcept
 bool CEditDocLegacyEditorBackend::PrepareUntitledInput(std::string opaqueId) noexcept
 {
 	ClearInput();
+	if (m_document.IsRemoteDocument()) return false;
 	if (!IsValidEditorExternalId(opaqueId, kMaxEditorOpaqueDocumentIdLength)) return false;
 	try {
 		m_preparedInput = PreparedInput{
@@ -74,6 +86,12 @@ std::optional<ResolvedEditorDocument> CEditDocLegacyEditorBackend::TryGetCurrent
 	try {
 		if (!m_preparedInput) return std::nullopt;
 		const auto& prepared = *m_preparedInput;
+		if ((prepared.kind == EPreparedInputKind::Remote) != m_document.IsRemoteDocument()
+			|| (prepared.kind == EPreparedInputKind::Remote && (prepared.filePath != m_document.GetRemoteResourceUri()
+				|| m_document.m_cDocFile.GetFilePathClass().IsValidPath()))) {
+			m_preparedInput.reset();
+			return std::nullopt;
+		}
 		if (prepared.kind == EPreparedInputKind::File) {
 			const auto& file = m_document.m_cDocFile;
 			if (!file.GetFilePathClass().IsValidPath()

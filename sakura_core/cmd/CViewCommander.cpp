@@ -59,9 +59,13 @@ BOOL CViewCommander::HandleCommand(
 	LPARAM			lparam1,
 	LPARAM			lparam2,
 	LPARAM			lparam3,
-	LPARAM			lparam4
+	LPARAM			lparam4,
+	FileOpenResult*	openResult
 )
 {
+	// An intercepted command never reached the picker. Keep the legacy BOOL
+	// (including macro playback) separate from the workbench's open outcome.
+	if (openResult) *openResult = FileOpenResult::NotApplicable;
 	BOOL	bRet = TRUE;
 	bool	bRepeat = false;
 	int		nFuncID;
@@ -191,10 +195,14 @@ BOOL CViewCommander::HandleCommand(
 		break;
 
 	/* ファイル操作系 */
-	case F_FILENEW:				Command_FILENEW();break;			/* 新規作成 */
+	case F_FILENEW:				bRet = Command_FILENEW();break;			/* 新規作成 */
 	case F_FILENEW_NEWWINDOW:	Command_FILENEW_NEWWINDOW();break;
 	//	Oct. 2, 2001 genta マクロ用機能拡張
-	case F_FILEOPEN:			Command_FILEOPEN((const WCHAR*)lparam1);break;			/* ファイルを開く */
+	case F_FILEOPEN: {
+		const auto result = Command_FILEOPEN((const WCHAR*)lparam1);
+		if (openResult) *openResult = result;
+		break;
+	}
 	case F_FILEOPEN2:			Command_FILEOPEN((const WCHAR*)lparam1, (ECodeType)lparam2, lparam3 != 0, (const WCHAR*)lparam4);break;	//ファイルを開く2
 	case F_FILEOPEN_DROPDOWN:	Command_FILEOPEN((const WCHAR*)lparam1);break;			/* ファイルを開く(ドロップダウン) */	//@@@ 2002.06.15 MIK
 	case F_FILESAVE:			bRet = Command_FILESAVE();break;	/* 上書き保存 */
@@ -221,16 +229,16 @@ BOOL CViewCommander::HandleCommand(
 	case F_FILECLOSE_OPEN:	/* 閉じて開く */
 		Command_FILECLOSE_OPEN();
 		break;
-	case F_FILE_REOPEN:				Command_FILE_REOPEN( GetDocument()->GetDocumentEncoding(), lparam1!=0 );break;//	Dec. 4, 2002 genta
-	case F_FILE_REOPEN_SJIS:		Command_FILE_REOPEN( CODE_SJIS, lparam1!=0 );break;		//SJISで開き直す
-	case F_FILE_REOPEN_JIS:			Command_FILE_REOPEN( CODE_JIS, lparam1!=0 );break;		//JISで開き直す
-	case F_FILE_REOPEN_EUC:			Command_FILE_REOPEN( CODE_EUC, lparam1!=0 );break;		//EUCで開き直す
-	case F_FILE_REOPEN_LATIN1:		Command_FILE_REOPEN( CODE_LATIN1, lparam1!=0 );break;	//Latin1で開きなおす	// 2010/3/20 Uchi
-	case F_FILE_REOPEN_UNICODE:		Command_FILE_REOPEN( CODE_UNICODE, lparam1!=0 );break;	//Unicodeで開き直す
-	case F_FILE_REOPEN_UNICODEBE: 	Command_FILE_REOPEN( CODE_UNICODEBE, lparam1!=0 );break;	//UnicodeBEで開き直す
-	case F_FILE_REOPEN_UTF8:		Command_FILE_REOPEN( CODE_UTF8, lparam1!=0 );break;		//UTF-8で開き直す
-	case F_FILE_REOPEN_CESU8:		Command_FILE_REOPEN( CODE_CESU8, lparam1!=0 );break;	//CESU-8で開きなおす
-	case F_FILE_REOPEN_UTF7:		Command_FILE_REOPEN( CODE_UTF7, lparam1!=0 );break;		//UTF-7で開き直す
+	case F_FILE_REOPEN:				bRet = Command_FILE_REOPEN( GetDocument()->GetDocumentEncoding(), lparam1!=0 );break;//	Dec. 4, 2002 genta
+	case F_FILE_REOPEN_SJIS:		bRet = Command_FILE_REOPEN( CODE_SJIS, lparam1!=0 );break;		//SJISで開き直す
+	case F_FILE_REOPEN_JIS:			bRet = Command_FILE_REOPEN( CODE_JIS, lparam1!=0 );break;		//JISで開き直す
+	case F_FILE_REOPEN_EUC:			bRet = Command_FILE_REOPEN( CODE_EUC, lparam1!=0 );break;		//EUCで開き直す
+	case F_FILE_REOPEN_LATIN1:		bRet = Command_FILE_REOPEN( CODE_LATIN1, lparam1!=0 );break;	//Latin1で開きなおす	// 2010/3/20 Uchi
+	case F_FILE_REOPEN_UNICODE:		bRet = Command_FILE_REOPEN( CODE_UNICODE, lparam1!=0 );break;	//Unicodeで開き直す
+	case F_FILE_REOPEN_UNICODEBE: 	bRet = Command_FILE_REOPEN( CODE_UNICODEBE, lparam1!=0 );break;	//UnicodeBEで開き直す
+	case F_FILE_REOPEN_UTF8:		bRet = Command_FILE_REOPEN( CODE_UTF8, lparam1!=0 );break;		//UTF-8で開き直す
+	case F_FILE_REOPEN_CESU8:		bRet = Command_FILE_REOPEN( CODE_CESU8, lparam1!=0 );break;	//CESU-8で開きなおす
+	case F_FILE_REOPEN_UTF7:		bRet = Command_FILE_REOPEN( CODE_UTF7, lparam1!=0 );break;		//UTF-7で開き直す
 	case F_PRINT:				Command_PRINT();break;					/* 印刷 */
 	case F_PRINT_PREVIEW:		Command_PRINT_PREVIEW();break;			/* 印刷プレビュー */
 	case F_PRINT_PAGESETUP:		Command_PRINT_PAGESETUP();break;		/* 印刷ページ設定 */	//Sept. 14, 2000 jepro 「印刷のページレイアウトの設定」から変更

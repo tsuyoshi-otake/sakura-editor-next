@@ -207,6 +207,7 @@ TerminalTabPresentationContext ContextFromSnapshot(
 		? snapshot.ProfileLabel()
 		: snapshot.ProcessName();
 	context.sequenceTitle = snapshot.SequenceTitle();
+	if( !snapshot.TaskLabel().empty() ) context.task = snapshot.TaskLabel();
 	if( !snapshot.InitialWorkingDirectory().empty() ) {
 		context.initialCwd = snapshot.InitialWorkingDirectory();
 	}
@@ -418,14 +419,27 @@ ResolvedTerminalTabPresentation ResolveTerminalTabListPresentation(
 	const TerminalTabPresentationSettings& settings,
 	const TerminalTabPresentationSnapshot& snapshot )
 {
-	return ResolveTerminalTabPresentation(settings, ContextFromSnapshot(snapshot));
+	auto result = ResolveTerminalTabPresentation(settings, ContextFromSnapshot(snapshot));
+	// Task names are literal labels, never templates or process-controlled OSC.
+	if( !snapshot.TaskLabel().empty() ) {
+		auto title = Finalize(snapshot.TaskLabel());
+		if( result.description == title ) result.description.clear();
+		if( title.empty() ) title = result.title;
+		const auto& status = snapshot.TaskStatus();
+		if( status.size() < kMaximumTerminalTabTextLength && title.size() + status.size() > kMaximumTerminalTabTextLength ) {
+			title.resize(kMaximumTerminalTabTextLength - status.size());
+			if( !title.empty() && title.back() >= 0xD800 && title.back() <= 0xDBFF ) title.pop_back();
+		}
+		result.title = Finalize(title + status);
+	}
+	return result;
 }
 
 ResolvedTerminalTabPresentation ResolveTerminalTabDropdownPresentation(
 	const TerminalTabPresentationSettings& settings,
 	const TerminalTabPresentationSnapshot& snapshot )
 {
-	return ResolveTerminalTabPresentation(settings, ContextFromSnapshot(snapshot));
+	return ResolveTerminalTabListPresentation(settings, snapshot);
 }
 
 } // namespace terminal

@@ -52,6 +52,97 @@ SCM model finds the provider it expects.
   same publication locally through `BuildGitPublication` and renders that, rather
   than growing a second row-shaping path for that configuration.
 
+## Linux remote Source Control (#318 G2)
+
+`CScmWorkbenchTool::SetRemoteSource` is the composition boundary. A non-null
+`RemoteDevelopment` is an exclusive binding. Epoch zero keeps it offline until
+the host confirms an open remote workspace. Only a null service returns to
+the local provider. The host must detach or close the tool before destroying
+the borrowed service. The same transition invalidates outstanding callbacks,
+retires the visible provider and Graph, and fences any pending Windows status
+result. Local root changes while bound are saved only for an explicit return.
+
+Remote status still goes through `GitScmPublisher` and `SourceControlService`.
+The read-only URI resolver maps Linux relative paths to `vscode-remote` URIs.
+It cannot produce local stage operands, commit input, status-bar actions,
+Windows decorations or local resource commands. An invalid URI rejects the
+publication. Empty and failure states offer no local initialize/clone action.
+The host must gate local Git commands independently, including commands that
+do not require an open repository. `OpenRepositoryCount()` remains local-only.
+`HasRemoteRepository()` identifies the verified Linux repository for command
+context. The panel coalesces status requests with no local-worker polling.
+
+### Explicit Linux Git authorization (#318 F06, #464)
+
+On both WSL and SSH, initial status and unified diff are isolated read-only
+projections. They may differ from native Git because the projection omits
+repository config and hooks. Native Git requires a verified snapshot and an
+explicit confirmation for this connection. The confirmation identifies the
+workspace and warns that configuration, hooks and credential helpers may
+execute. The service checks the session, account, machine and root again.
+The UI retires nested prompt decisions on a connection change. Neither
+authorization nor the commit draft is restored on another connection.
+
+The native commit box belongs to the verified epoch. Its staged-only commit
+button, Ctrl+Enter and palette action share `RunRemote`. The remote provider
+continues to expose no executable Windows commands. Stage and unstage use
+the selected resource's exact Linux path and group. The row menu can stage
+or unstage one complete numbered hunk. The agent verifies its exact bytes
+against the current diff. The repository menu exposes branch checkout and
+creation, stash push/apply/pop, fetch, pull, sync, rebase and push. Each operation gets a
+fresh confirmation. The host must also permit operations changing working
+files. History, branch/stash lists, submodule status and worktrees open as
+bounded read-only reports. These are not a graphical commit history, arbitrary
+revision browsing or submodule/worktree management. Untracked files open as
+remote documents. Passive and merge rows keep their bounded patch view.
+
+For #455, `RemoteRowInput` joins the live row by Linux path and group. As
+in [VS Code's Git command](https://github.com/microsoft/vscode/blob/main/extensions/git/src/commands.ts#L1304-L1335),
+`git.openHEADFile` uses the row's left side. A modified working row may
+compare against the index. The native picker uses the selected SCM row
+because this window has no extension-host active resource resolver. Only
+offer a menu action for a real repository endpoint. The staged right side
+or deleted-file HEAD opens through `vscode.open`. The tab names the actual
+resolved ref to distinguish mixed staged and unstaged edits. The Linux
+provider requires explicit session consent and a bounded UTF-8 blob.
+`RemoteScmTest.OpenHeadFileUsesTheSelectedGroupsLeftUriThroughOpen` covers
+the row contract. `RemoteGitLiveTest` covers both transports.
+
+For #464, authorized Linux activation and `git.openChange` resolve the
+same endpoints as [VS Code's Git provider](https://github.com/microsoft/vscode/blob/main/extensions/git/src/repository.ts#L440-L543).
+Use `vscode.diff` for two sides and open a single real endpoint directly.
+The active Linux service resolves both URIs and reads the pair through
+[`gitCompare`](../../remote/agent/PROTOCOL.md#explicit-native-git-authorization-318-f06-464).
+When the working side matches an open editor, the Windows frame snapshots
+that buffer and requests only the opposite blob. A newer input, edit or
+connection invalidates the pending presentation. Reopening the ordered pair
+refreshes its own readonly tab. No automatic refresh, range staging or
+editable right side is available in that native view. Hunk actions still
+read an independent Linux patch. See `RemoteScmTest.OpenChange*` and
+`RemoteGitTest.Compare*` for the selection, trust and reply contracts.
+
+The pull and sync commands bind the selected branch, upstream and effective
+`git.autoStash` in the confirmation. Recheck readiness and the setting when
+the dialog returns. Refresh dependent folder state even after a failed pull
+because Git may have updated files. The [VS Code Git sync flow](https://github.com/microsoft/vscode/blob/b0c938524/extensions/git/src/repository.ts#L2282-L2334)
+also integrates before pushing. The [Linux agent](../../remote/agent/PROTOCOL.md)
+requires a single destination and fast-forward-only integration unless
+rebase was selected explicitly. This limits implicit history changes across
+the remote process boundary. There is no implicit publish or retry.
+
+Uncertain mutation outcomes block further actions until the user inspects
+the repository and refreshes. They never trigger a replay. Missing Git,
+credential, signing and hook failures remain visible below the repository row
+or in welcome content. The native sidebar has no VS Code notification host
+for these actions. Measure and wrap the complete detail independently of
+the repository label, keep its title and accessible text, and release that
+space on a successful manual refresh. A disabled draft keeps its themed
+background. Only an actual staged change enables the staged-only button. Resolve the reported issue on Linux, then refresh and
+authorize again if required. There is no Windows Git fallback or interactive
+credential prompt. A missing or empty diff never opens a local file.
+`src/test/cpp/tests1/remote/RemoteScmTest.cpp` exercises both provider
+publication and the native Changes list against the scripted session.
+
 ## Verified VS Code Behavior Reproduced Here
 
 Verified against `microsoft/vscode` sources, not inferred from screenshots.
@@ -852,16 +943,16 @@ runs no git; `CEditWnd` is the only thing that turns its output into a surface.
 
 ### Diff divergences
 
-- **The surface is a projection, not an `EditorInput`.** `CDiffSurface` is a
-  native composition-layer surface, so `CEditWnd` shows it only while the native editor has no active
-  document, and a diff requested while a document is open returns
-  `NotApplicable` with that reason. Upstream opens a real diff editor in the
-  group. Revisit when a second editor input can be projected.
-- **`vscode.open` on a repository-side endpoint is `Unsupported`.** Upstream
-  opens a `git:` URI as a read-only document through its `GitFileSystemProvider`.
-  There is no read-only document input here, and showing one side of a
-  comparison with the other left empty would draw a whole-file insertion git
-  never reported. Working-tree endpoints open normally.
+- **Local staging needs an empty group.** The window owns one transient
+  `CDiffSurface` and a single local staging selection. It returns
+  `NotApplicable` for local comparisons while a document is active.
+  Remote comparisons instead use readonly Core tabs with independent
+  selection state. They never populate the local staging endpoints.
+- **`vscode.open` on a `git:` URI (#455).** The bounded Git endpoint reader
+  supplies a standalone read-only snapshot to `SenpReadonlyEditorController::OpenGit`.
+  Reopening resolves the requested version again. Missing, invalid, foreign and
+  binary endpoints fail without substituting working-tree content or drawing
+  a synthetic comparison. Working-tree endpoints open normally.
 - **No character-level inner diff.** Upstream computes one and uses its
   alignment points to align *inside* a changed region. `BuildGitDiffViewRows`
   starts a region level on both sides and pads the shorter side at the region's
@@ -1052,7 +1143,8 @@ algorithm with the two sides exchanged.
 `git remote --verbose` parse. It takes its git invoker, remote picker,
 confirmation presenter, and message sink as injected callables and has **no
 HWND** — no `GitSyncCommandContext` member carries one — so every flow is
-asserted without a window (`GitSyncCommands.*`, 63 tests).
+asserted without a window (`GitSyncCommands.*`). `GitAutoStashIntegration.*`
+also exercises the production Git runner against disposable local repositories.
 
 All nine are registered under upstream's own IDs in the same
 `RegisterGitCommands` batch as the branch, stage, and commit commands, because
@@ -1088,6 +1180,16 @@ names the nine, one member each.
   rather than as a guess about why the remote refused.
 - Success refreshes `SourceControlService`, because a fetch, pull, or push moves
   the counts the branch and sync status items render.
+- **Auto stash (#454).** At command execution, the host resolves the Boolean
+  [git.autoStash](https://github.com/microsoft/vscode/blob/b0c938524/extensions/git/package.json#L3851-L3856)
+  setting for the repository's folder. Missing and disabled values leave Git's
+  own policies intact. Both pull and the pull half of sync use `PullWith`.
+  It follows [VS Code's Git version gate](https://github.com/microsoft/vscode/blob/b0c938524/extensions/git/src/git.ts#L2612-L2619)
+  and passes `--autostash` for merge and rebase on Git 2.27 or newer. Git owns
+  the temporary stash, including recovery after a failed integration. An exit
+  code of zero can still leave unresolved index entries after applying it.
+  Check the index before any push, stop on an unreadable index, and surface
+  restore conflicts with instructions to inspect the stash list.
 
 ### Remote-command divergences
 
@@ -1100,13 +1202,10 @@ names the nine, one member each.
   after it, the same treatment the checkout picker's separator rows already get
   there. The model keeps upstream's strings, so a picker that can render
   codicons needs no model change.
-- **No `git.*` configuration is read.** `GitSyncConfiguration` is constructed at
-  its documented upstream defaults and nothing writes to it: `git.confirmSync`
+- **Other sync settings retain upstream defaults.** These include `git.confirmSync`
   (`true`), `git.rebaseWhenSync` (`false`), `git.followTagsWhenSync` (`false`),
-  `git.pullTags` (`true`), `git.fetchOnPull` (`false`), `git.autoStash`
-  (`false`), `git.allowForcePush` (`false`), `git.useForcePushWithLease`
-  (`true`). Hard-coding the upstream default keeps behavior identical to a stock
-  VS Code; inventing a third behavior would not.
+  `git.pullTags` (`true`), `git.fetchOnPull` (`false`), `git.allowForcePush`
+  (`false`), and `git.useForcePushWithLease` (`true`).
 - **Upstream's setting- and memento-writing buttons are absent.**
   `OK, Don't Show Again` writes `git.confirmSync`, `OK, Don't Ask Again` writes
   the `confirmBranchPublish` memento, and `Always Pull` writes
@@ -1117,11 +1216,14 @@ names the nine, one member each.
   add a remote.** Upstream falls back to registered publishers and to its
   `AddRemoteItem` row when a repository has none. Here the no-remote case is
   upstream's warning and nothing else, rather than a row that cannot do anything.
-- **`maybeAutoStash` is not implemented, so `git.autoStash` is unreachable.**
-  The setting is carried as data at its real default precisely so the gap is
-  visible; `GitPullOptions::autoStash` exists and nothing sets it. A pull that
-  hit local changes reports git's own refusal instead of silently stashing.
-- **There is no git-version probe.** Upstream guards `--autostash` and
+- **Git older than 2.27 or with an unknown version (#454).** VS Code's
+  [legacy fallback](https://github.com/microsoft/vscode/blob/b0c938524/extensions/git/src/repository.ts#L3233-L3252)
+  pushes a stash and later pops the top entry. The CLI cannot atomically verify
+  ownership and pop that entry. A concurrent writer could change the stack or
+  a no-op stash could leave an older user entry on top. When auto stash is
+  enabled and tracked changes exist, refuse the operation with instructions to
+  upgrade Git or stash manually. A clean tracked tree still allows a plain pull.
+- **Force push has no version gate.** Upstream guards
   `--force-if-includes` on git >= 2.30. `BuildGitPushArguments` emits
   `--force-if-includes` alongside `--force-with-lease` unconditionally, which is
   currently unreachable — `git.allowForcePush` defaults false and no registered

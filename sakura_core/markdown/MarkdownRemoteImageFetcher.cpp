@@ -80,10 +80,36 @@ public:
 	}
 };
 
+// A remote document cannot assume that a local service belongs to its host.
+// Admit direct HTTPS DNS names only. The request service cannot apply this
+// authority check to intermediate redirects, so do not follow them here.
+bool IsRemoteDocumentImageHost(std::wstring_view url)
+{
+	const auto parsed = platform::uri::Uri::Parse(url);
+	if (!parsed) return false;
+	auto host = std::wstring_view(parsed.value->Authority());
+	const auto port = host.find(L':');
+	if (port != host.npos) {
+		const auto digits = host.substr(port + 1);
+		if (digits.empty() || digits.find_first_not_of(L"0123456789") != digits.npos) return false;
+		host = host.substr(0, port);
+	}
+	if (host.ends_with(L'.')) host.remove_suffix(1);
+	const auto dot = host.rfind(L'.');
+	if (dot == host.npos || !dot || host.starts_with(L'.') || host.find(L"..") != host.npos) return false;
+	const auto suffix = host.substr(dot + 1);
+	return !suffix.empty() && !EqualsAsciiInsensitive(suffix, L"localhost")
+		&& std::ranges::all_of(suffix, [](wchar_t ch) {
+			return (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z');
+		}) && host.find_first_not_of(
+			L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") == host.npos;
+}
+
 class MarkdownRemoteImageFetcher final : public IMarkdownRemoteImageFetcher {
 public:
-	explicit MarkdownRemoteImageFetcher(config::ConfigurationNetworkPolicySnapshot networkPolicy)
-		: m_proxySupport(networkPolicy.proxySupport)
+	MarkdownRemoteImageFetcher(config::ConfigurationNetworkPolicySnapshot networkPolicy, ImageDocumentOrigin origin)
+		: m_origin(origin)
+		, m_proxySupport(networkPolicy.proxySupport)
 		, m_proxyService(std::move(networkPolicy), m_systemProxyResolver)
 		, m_requestService(
 			m_transport,
@@ -117,7 +143,7 @@ public:
 		}
 
 		auto result = FetchStrictHttpsImage(
-			m_requestService, m_proxySupport, normalized, cancellation);
+			m_requestService, m_proxySupport, normalized, cancellation, m_origin);
 		if (!result) return result;
 
 		std::lock_guard lock(m_cacheMutex);
@@ -136,6 +162,7 @@ private:
 		RemoteImageFetchResult result;
 	};
 
+	ImageDocumentOrigin m_origin;
 	platform::request::EProxySupport m_proxySupport;
 	platform::request::win32::WinHttpRequestTransport m_transport;
 	platform::request::win32::WinHttpSystemProxyResolver m_systemProxyResolver;
@@ -173,10 +200,12 @@ RemoteImageFetchResult FetchStrictHttpsImage(
 	platform::request::IRequestService& requestService,
 	platform::request::EProxySupport proxySupport,
 	std::wstring_view url,
-	const platform::request::IRequestCancellation* cancellation)
+	const platform::request::IRequestCancellation* cancellation, ImageDocumentOrigin origin)
 {
 	std::wstring normalized;
-	if (!NormalizeStrictHttpsImageUrl(url, &normalized)) {
+	const bool remote = origin == ImageDocumentOrigin::RemoteWorkspace;
+	if (!NormalizeStrictHttpsImageUrl(url, &normalized)
+		|| (remote && !IsRemoteDocumentImageHost(normalized))) {
 		return { ERemoteImageFetchOutcome::InvalidUrl };
 	}
 	platform::request::Request request;
@@ -185,7 +214,7 @@ RemoteImageFetchResult FetchStrictHttpsImage(
 		{ L"Accept", L"image/avif,image/webp,image/apng,image/svg+xml,image/*;q=0.8" },
 		{ L"User-Agent", L"Sakura-Editor-NEXT-Markdown-Preview" },
 	};
-	request.allowRedirects = true;
+	request.allowRedirects = !remote;
 	request.deduplicationKey = L"markdown-preview-image " + normalized;
 	request.proxySupport = proxySupport;
 	request.limits.timeout = kRequestTimeout;
@@ -203,7 +232,8 @@ RemoteImageFetchResult FetchStrictHttpsImage(
 	if (response.statusCode != 200) {
 		return { ERemoteImageFetchOutcome::HttpStatusRejected };
 	}
-	if (!NormalizeStrictHttpsImageUrl(response.finalUrl, &finalUrl)) {
+	if (!NormalizeStrictHttpsImageUrl(response.finalUrl, &finalUrl)
+		|| (remote && !IsRemoteDocumentImageHost(finalUrl))) {
 		return { ERemoteImageFetchOutcome::InvalidUrl };
 	}
 	const auto rawMediaType = FindHeader(response.headers, L"Content-Type");
@@ -217,13 +247,13 @@ RemoteImageFetchResult FetchStrictHttpsImage(
 }
 
 std::shared_ptr<IMarkdownRemoteImageFetcher> CreateMarkdownRemoteImageFetcher(
-	config::ConfigurationNetworkPolicySnapshot networkPolicy)
+	config::ConfigurationNetworkPolicySnapshot networkPolicy, ImageDocumentOrigin origin)
 {
 	// The WinHTTP transport always validates the server certificate. Refusing a
 	// disabled proxy TLS check keeps the complete redirect/proxy path strict too.
 	if (!networkPolicy.proxyStrictSSL) return {};
 	try {
-		return std::make_shared<MarkdownRemoteImageFetcher>(std::move(networkPolicy));
+		return std::make_shared<MarkdownRemoteImageFetcher>(std::move(networkPolicy), origin);
 	}
 	catch (...) {
 		return {};

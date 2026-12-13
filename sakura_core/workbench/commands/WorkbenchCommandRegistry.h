@@ -110,6 +110,8 @@ struct WorkbenchBuiltinCommandExecutors {
 	WorkbenchCommandExecutor newUntitledFile;
 	WorkbenchCommandExecutor newWindow;
 	WorkbenchCommandExecutor openFile;
+	//! Present the connected provider's picker, with no caller-supplied path.
+	WorkbenchCommandExecutor remoteOpenFile;
 	WorkbenchCommandExecutor openWorkspace;
 	WorkbenchCommandExecutor openRecent;
 	WorkbenchCommandExecutor clearRecentFiles;
@@ -118,7 +120,11 @@ struct WorkbenchBuiltinCommandExecutors {
 	WorkbenchCommandExecutor duplicateWorkspaceInNewWindow;
 	WorkbenchCommandExecutor save;
 	WorkbenchCommandExecutor saveAs;
+	//! Explicit Linux workspace picker for the active editor. No URI or path
+	//! arguments. Absence keeps Save As local-only on every command surface.
+	WorkbenchCommandExecutor remoteSaveAs;
 	WorkbenchCommandExecutor saveAll;
+	WorkbenchCommandExecutor revert;
 	WorkbenchCommandExecutor closeActiveEditor;
 	WorkbenchCommandExecutor closeFolder;
 	WorkbenchCommandExecutor closeWindow;
@@ -133,10 +139,15 @@ struct WorkbenchBuiltinCommandExecutors {
 	WorkbenchCommandExecutor showExtensions;
 	WorkbenchCommandExecutor showProblems;
 	WorkbenchCommandExecutor toggleOutput;
+	WorkbenchCommandExecutor remoteMenu;
+	//! One native session owner dispatches the exact registered debug command ID.
+	std::function<WorkbenchCommandExecutionResult(std::string_view commandId)> debugCommand;
 	WorkbenchCommandExecutor selectTheme;
 	WorkbenchCommandExecutor showNotifications;
 	WorkbenchCommandExecutor hideNotifications;
 	WorkbenchCommandExecutor toggleStatusbarVisibility;
+	WorkbenchCommandExecutor texBuild;
+	WorkbenchCommandExecutor texView;
 	WorkbenchCommandExecutor markdownShowPreview;
 	WorkbenchCommandExecutor markdownShowPreviewToSide;
 	WorkbenchCommandExecutor markdownShowLockedPreviewToSide;
@@ -159,6 +170,9 @@ struct WorkbenchBuiltinCommandExecutors {
 	WorkbenchCommandArgumentExecutor vscodeDiff;
 	WorkbenchCommandArgumentExecutor vscodeOpen;
 	WorkbenchCommandArgumentExecutor vscodeOpenFolder;
+	//! Optional authority-specific handler. Local open remains disabled remotely.
+	WorkbenchCommandArgumentExecutor remoteVscodeOpen;
+	WorkbenchCommandArgumentExecutor remoteVscodeDiff;
 };
 
 /*!
@@ -240,6 +254,8 @@ struct WorkbenchGitCommandExecutors {
 	//! history the view already holds rather than carried across the boundary.
 	WorkbenchCommandArgumentExecutor copyCommitId;
 	WorkbenchCommandArgumentExecutor copyCommitMessage;
+	//! Optional Linux provider. The current SCM selection is its only operand.
+	std::function<WorkbenchCommandExecutionResult(std::string_view)> remoteGit;
 };
 
 /*!
@@ -334,6 +350,8 @@ struct WorkbenchTaskCommandExecutors {
 	WorkbenchCommandExecutor build;
 	WorkbenchCommandExecutor test;
 	WorkbenchCommandExecutor showLog;
+	//! Only a host with a Linux task implementation may opt into remote dispatch.
+	std::function<WorkbenchCommandExecutionResult(std::string_view)> remoteTask;
 };
 
 struct WorkbenchTerminalCommandExecutors {
@@ -520,9 +538,8 @@ public:
 	//! commands (`git.fetch`, `git.fetchPrune`, `git.fetchAll`, `git.pull`,
 	//! `git.pullRebase`, `git.push`, `git.sync`, `git.syncRebase`,
 	//! `git.publish`) as one atomic batch, using upstream's own stable IDs,
-	//! titles, and `when` clause. The repository-creation commands use a distinct
-	//! always-available clause; see `MakeGitAlwaysAvailableDescriptor` in the
-	//! implementation file.
+	//! titles and repository context. Creation does not require a repository.
+	//! Only git.refresh can reach the read-only remote provider.
 	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterGitCommands(
 		WorkbenchGitCommandExecutors executors = {});
 	//! Registers the Files Explorer's file-operation commands
@@ -531,7 +548,7 @@ public:
 	//! `copyRelativeFilePath`, `revealFileInOS`) as one atomic batch, using
 	//! upstream's own stable IDs and context-menu titles. Their Explorer-focus
 	//! `when` conjuncts are context keys this native provider does not publish
-	//! yet, so the clauses carry `workbenchReady` alone; see
+	//! yet. Windows resource handlers require `workbenchReady && !remoteName`; see
 	//! `MakeExplorerResourceDescriptor` in the implementation file.
 	[[nodiscard]] WorkbenchCommandRegistrationResult RegisterExplorerCommands(
 		WorkbenchExplorerCommandExecutors executors = {});
@@ -602,6 +619,9 @@ private:
 		//! At most one of the two is ever bound. A command with neither is the
 		//! sanctioned typed `Unsupported` boundary.
 		WorkbenchCommandArgumentExecutor argumentExecutor;
+		//! Exclusive dispatch for a remote window. Never retry a local executor.
+		WorkbenchCommandExecutor remoteExecutor{};
+		WorkbenchCommandArgumentExecutor remoteArgumentExecutor{};
 	};
 	//! Registers a whole batch or none of it. A conflict against an already
 	//! registered command, or between two members of the batch, leaves the

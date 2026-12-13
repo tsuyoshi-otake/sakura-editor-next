@@ -316,6 +316,9 @@ struct TerminalSessionCallbacks {
 	//! Job-membership hints (#402). Optional: when empty the backend creates no
 	//! notification worker. Runs on a backend worker, like the callbacks above.
 	TerminalJobProcessListener jobProcess;
+	//! Optional task diagnostics tap. Synchronous on the reader, before the
+	//! output wake and before completion. The byte span is borrowed.
+	std::function<void(std::span<const std::uint8_t>)> outputRead;
 };
 
 class CTerminalSession final {
@@ -357,7 +360,10 @@ public:
 		std::span<const std::uint8_t> bytes,
 		TerminalInputSource source = TerminalInputSource::Interactive );
 	bool RequestResize( TerminalSize size );
-	std::vector<std::uint8_t> DrainOutput();
+	enum class DrainMode { Frame, DetachedTask };
+	//! A detached task has no window to receive follow-up wakes. Transfer its
+	//! bounded queue in one pass when the UI releases the parser.
+	std::vector<std::uint8_t> DrainOutput( DrainMode mode = DrainMode::Frame );
 	//! Records the model result of one DrainOutput publication. No-op unless the
 	//! opt-in diagnostic trace is active.
 	void RecordModelDiagnostic( const TerminalModelDiagnosticSnapshot& snapshot ) noexcept;

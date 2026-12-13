@@ -68,6 +68,15 @@ protected:
 		const auto* row = terminal::GetTerminalRow(model, top);
 		return row ? RowText(*row) : std::wstring();
 	}
+	void FillNumberedScreen()
+	{
+		for( std::size_t row = 0; row < model.RowCount(); ++row ) {
+			model.SetCursorPosition(0, row);
+			std::u32string text(1, U'A' + static_cast<char32_t>(row % 26));
+			text.push_back(U'0' + static_cast<char32_t>(row % 10));
+			Print(model, text + U"line");
+		}
+	}
 	// A drag selection from (x1,y1) to (x2,y2) in pane client coordinates.
 	void DragSelect( int x1, int y1, int x2, int y2 )
 	{
@@ -268,6 +277,151 @@ TEST_F(TerminalReflowPane, DroppedEndpointClampsToTheRetainedEnd)
 	// end; a {0,0} endpoint would prepend the pushed history rows instead.
 	EXPECT_EQ(std::wstring::npos, text.find(L"L0line"));
 	EXPECT_NE(std::wstring::npos, text.find(L"L5line"));
+}
+
+// With no history, a simultaneous shrink discards the first three rows.
+// The surviving part starts at D, even when the original anchor was on A.
+TEST_F(TerminalReflowPane, FrontDiscardClipsSelectionToTheSurvivingText)
+{
+	model.SetScrollbackLimit(0);
+	FillNumberedScreen();
+	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+	const auto columns = model.Columns();
+	const auto rows = model.RowCount();
+	ASSERT_GT(rows, 6u);
+	ASSERT_GT(columns, 12u);
+	const int rowHeight = 390 / static_cast<int>(window.GetViewportDiagnostic().visibleRows);
+	const int cellWidth = 800 / static_cast<int>(columns);
+	DragSelect(0, rowHeight / 2, cellWidth * 3, rowHeight * 5 + rowHeight / 2);
+	ASSERT_TRUE(window.HasSelection());
+	const auto before = window.SelectedText();
+	ASSERT_EQ(0u, before.find(L"A0line"));
+	const auto retainedStart = before.find(L"D3line");
+	ASSERT_NE(std::wstring::npos, retainedStart);
+	ASSERT_NE(std::wstring::npos, before.find(L"F5l"));
+
+	model.Resize(columns / 2, rows - 3);
+	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+	ASSERT_TRUE(window.HasSelection());
+	EXPECT_EQ(before.substr(retainedStart), window.SelectedText());
+
+	// Another two rows disappear from the front with no column change.
+	// The same end of F must survive even if the pane grows before apply.
+	model.Resize(columns / 2, rows - 5);
+	model.Resize(columns / 2, rows);
+	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+	EXPECT_EQ(before.substr(before.find(L"F5l")), window.SelectedText());
+}
+
+TEST_F(TerminalReflowPane, FrontDiscardClearsAFullyDroppedSelection)
+{
+	model.SetScrollbackLimit(0);
+	FillNumberedScreen();
+	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+	const auto columns = model.Columns();
+	const auto rows = model.RowCount();
+	ASSERT_GT(rows, 6u);
+	ASSERT_GT(columns, 12u);
+	const int rowHeight = 390 / static_cast<int>(window.GetViewportDiagnostic().visibleRows);
+	const int cellWidth = 800 / static_cast<int>(columns);
+	DragSelect(0, rowHeight / 2, cellWidth * 3, rowHeight * 2 + rowHeight / 2);
+	ASSERT_TRUE(window.HasSelection());
+	ASSERT_FALSE(window.SelectedText().empty());
+
+	model.Resize(columns / 2, rows - 3);
+	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+	EXPECT_FALSE(window.HasSelection());
+	EXPECT_TRUE(window.SelectedText().empty());
+}
+
+// A height-only shrink removes rows below the cursor without reflowing.
+// Growing and writing those coordinates again must not revive the selection.
+TEST_F(TerminalReflowPane, HeightOnlyDiscardClearsSelectionBeforeRowsAreReused)
+{
+	FillNumberedScreen();
+	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+	const auto columns = model.Columns();
+	const auto rows = model.RowCount();
+	ASSERT_GT(rows, 6u);
+	const int rowHeight = 390 / static_cast<int>(window.GetViewportDiagnostic().visibleRows);
+	const int cellWidth = 800 / static_cast<int>(columns);
+	DragSelect(0, rowHeight * static_cast<int>(rows - 3) + rowHeight / 2,
+		cellWidth * 3, rowHeight * static_cast<int>(rows - 2) + rowHeight / 2);
+	ASSERT_TRUE(window.HasSelection());
+	ASSERT_FALSE(window.SelectedText().empty());
+	model.SetCursorPosition(0, 0);
+
+	model.Resize(columns, rows / 2);
+	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+	EXPECT_FALSE(window.HasSelection());
+	EXPECT_TRUE(window.SelectedText().empty());
+	model.Resize(columns, rows);
+	FillNumberedScreen();
+	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+	EXPECT_FALSE(window.HasSelection());
+	EXPECT_TRUE(window.SelectedText().empty());
+}
+
+// Buffer identity changes invalidate a selection even without a resize,
+// including a round trip that returns to the original buffer before apply.
+TEST_F(TerminalReflowPane, ScreenTransitionsClearSelectionBetweenPublications)
+{
+	const auto columns = model.Columns();
+	const auto rows = model.RowCount();
+	const int rowHeight = 390 / static_cast<int>(window.GetViewportDiagnostic().visibleRows);
+	const int cellWidth = 800 / static_cast<int>(columns);
+	for( const bool alternate : { false, true } ) {
+		SCOPED_TRACE(alternate);
+		model.SetAlternateScreen(alternate);
+		window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+		model.SetCursorPosition(0, 0);
+		Print(model, U"selected buffer text");
+		DragSelect(0, rowHeight / 2, cellWidth * 6, rowHeight / 2);
+		ASSERT_TRUE(window.HasSelection());
+		ASSERT_FALSE(window.SelectedText().empty());
+
+		model.SetAlternateScreen(!alternate);
+		window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+		EXPECT_FALSE(window.HasSelection());
+		EXPECT_TRUE(window.SelectedText().empty());
+
+		model.SetCursorPosition(0, 0);
+		Print(model, U"another buffer text");
+		DragSelect(0, rowHeight / 2, cellWidth * 6, rowHeight / 2);
+		ASSERT_TRUE(window.HasSelection());
+		ASSERT_FALSE(window.SelectedText().empty());
+		model.SetAlternateScreen(alternate);
+		model.SetAlternateScreen(!alternate);
+		window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+		EXPECT_FALSE(window.HasSelection());
+		EXPECT_TRUE(window.SelectedText().empty());
+		EXPECT_EQ(columns, model.Columns());
+		EXPECT_EQ(rows, model.RowCount());
+	}
+}
+
+// The second reflow consumes coordinates produced by the first, whose
+// width can be larger than the final model width at publication time.
+TEST_F(TerminalReflowPane, BatchedWidenThenNarrowPreservesSelectionPastFinalWidth)
+{
+	const auto columns = model.Columns();
+	const auto rows = model.RowCount();
+	ASSERT_GT(columns, 40u);
+	ASSERT_GT(rows, 6u);
+	Print(model, std::u32string(columns - 1, U'X'));
+	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+	const int rowHeight = 390 / static_cast<int>(window.GetViewportDiagnostic().visibleRows);
+	const int cellWidth = 800 / static_cast<int>(columns);
+	DragSelect(0, rowHeight / 2, cellWidth * 30, rowHeight / 2);
+	ASSERT_TRUE(window.HasSelection());
+	const auto before = window.SelectedText();
+	ASSERT_GT(before.size(), 20u);
+
+	model.Resize(columns + 10, rows);
+	model.Resize(20, rows);
+	window.ApplyScrollbackChange(model.ConsumeScrollbackChange());
+	ASSERT_TRUE(window.HasSelection());
+	EXPECT_EQ(before, window.SelectedText());
 }
 
 } // namespace

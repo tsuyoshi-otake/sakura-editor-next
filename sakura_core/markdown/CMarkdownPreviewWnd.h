@@ -25,6 +25,7 @@
 
 #include "MarkdownCodeHighlighter.h"
 #include "MarkdownParser.h"
+#include "MarkdownMath.h"
 #include "MarkdownInlineStyleRuns.h"
 #include "MarkdownPreviewAsyncState.h"
 #include "MarkdownPreviewScrollMap.h"
@@ -89,7 +90,8 @@ public:
 	//! Queues one immutable UI-thread snapshot. Parsing and highlighting run only
 	//! on the persistent worker; a custom window message commits the latest key.
 	[[nodiscard]] bool QueueDocument(std::wstring source, ParseOptions options,
-		bool truncated, PreviewRenderKey key);
+		bool truncated, PreviewRenderKey key,
+		std::shared_ptr<IMarkdownRemoteImageFetcher> workspaceImages = {});
 	//! Trusted host-owned, bounded, I/O-free producer. Captures immutable values
 	//! only; the existing worker owns invocation and retirement after Close.
 	[[nodiscard]] bool QueuePreparedDocument(std::function<Document()> prepare, PreviewRenderKey key);
@@ -113,6 +115,11 @@ public:
 	//! Installs non-blocking register/update/close/submit hooks for this
 	//! physical preview surface. Runtime/GPU work remains outside the UI paint.
 	void SetNativeSurfaceSink(NativeSurfaceSink sink) noexcept;
+	//! Check once after a layout commit whether the owner skipped presentation.
+	void SetPresentationBackpressureCheck(std::function<bool(const NativeSurfaceTarget&)> check)
+	{
+		m_backpressured = std::move(check);
+	}
 	[[nodiscard]] bool SetNativeSurfaceTarget(const NativeSurfaceTarget& target) noexcept;
 	[[nodiscard]] bool SetNativeSurfaceVisible(bool visible) noexcept;
 	[[nodiscard]] const std::optional<NativeSurfaceTarget>& NativeSurfaceTargetSnapshot() const noexcept
@@ -135,6 +142,11 @@ public:
 		return m_frameSurface.Snapshot();
 	}
 	void RevealSourceLine(std::size_t sourceLine);
+	//! Only plain workspace file links in the currently selectable layout.
+	void SetWorkspaceLinkCallback(std::function<void(std::wstring)> callback)
+	{
+		m_workspaceLink = std::move(callback);
+	}
 	void SetSourceLineCallback(std::function<void(std::size_t)> callback);
 	//! Selection addresses rendered Unicode text, independently of soft wrapping.
 	void SelectAllText() noexcept;
@@ -194,6 +206,11 @@ private:
 		COLORREF selectionText = RGB(255, 255, 255);
 	};
 
+	struct Equation {
+		std::size_t start{};
+		math::Layout layout;
+	};
+
 	struct RenderLine {
 		std::wstring text;
 		std::vector<InlineStyleRun> styleRuns;
@@ -208,11 +225,26 @@ private:
 		std::size_t sourceLine = 0;
 		std::vector<CodeHighlightToken> codeTokens;
 		std::size_t textOffset = std::wstring::npos;
+		std::size_t blockIndex = std::wstring::npos;
+		std::size_t blockOffset{};
+		std::size_t markerLength{};
+		std::vector<Equation> equations;
+		int equationBaseline{};
+		[[nodiscard]] const math::Layout* EquationAt(std::size_t start) const noexcept;
 	};
 
 	struct CachedImage {
 		std::wstring path;
 		std::wstring allowedRoot;
+		[[nodiscard]] bool Matches(const ResourceReference& resource) const noexcept
+		{
+			if (resource.disposition == ResourceDisposition::ResolvedLocal) {
+				return _wcsicmp(path.c_str(), resource.resolvedPath.c_str()) == 0
+					&& _wcsicmp(allowedRoot.c_str(), resource.allowedRoot.c_str()) == 0;
+			}
+			return path == (resource.disposition == ResourceDisposition::ResolvedHttps
+				? resource.original : resource.resolvedPath);
+		}
 		std::shared_ptr<void> bitmap;
 		int width = 0;
 		int height = 0;
@@ -248,6 +280,7 @@ private:
 		int continuationLeft = -1;
 		int continuationWidth = 0;
 		std::size_t start = 0;
+		std::size_t markerLength{};
 		std::size_t nextForcedBreak = std::wstring::npos;
 		std::size_t sourceLine = 0;
 		std::size_t codeSourceOffset = 0;
@@ -261,6 +294,7 @@ private:
 		int clientWidth = 0;
 		int top = 0;
 		std::size_t nextBlock = 0;
+		std::size_t mathBudget = 64U * 1024U;
 		std::optional<PreviewScrollAnchor> scrollAnchor;
 		std::vector<RenderLine> lines;
 		std::wstring selectionText;
@@ -279,6 +313,7 @@ private:
 		ParseOptions options;
 		bool truncated = false;
 		std::function<Document()> prepare;
+		std::shared_ptr<IMarkdownRemoteImageFetcher> workspaceImages;
 	};
 
 	struct PreviewWorkCompletion {
@@ -325,7 +360,7 @@ private:
 	void DrawLine(HDC dc, const RenderLine& line, int top) const;
 	void DrawSelection(HDC dc, const RenderLine& line, int top) const;
 	[[nodiscard]] int TextPositionX(HDC dc, const RenderLine& line, std::size_t position) const;
-	[[nodiscard]] std::size_t HitText(POINT point) const;
+	[[nodiscard]] std::size_t HitText(POINT point, std::wstring* workspacePath = nullptr) const;
 	[[nodiscard]] bool HandleSelectionMessage(UINT message, WPARAM wParam, LPARAM lParam);
 	void ResetTextSelection() noexcept;
 	void EndTextSelection() noexcept;
@@ -345,6 +380,10 @@ private:
 		const CodeHighlightResult* codeHighlight,
 		std::chrono::steady_clock::time_point deadline,
 		std::size_t* remainingLineBudget);
+	[[nodiscard]] std::optional<math::Layout> MeasureEquation(HDC dc, std::wstring_view source,
+		bool display, LayoutBuildState& build) const;
+	bool AppendDisplayEquation(HDC dc, const Block& block, int left, int width, LayoutBuildState& build);
+	void DrawEquation(HDC dc, const math::Layout& equation, int left, int baseline) const;
 	/*!
 		@brief Lays a GFM table out as a real grid
 
@@ -394,6 +433,7 @@ private:
 	bool m_sourceTruncated = false;
 	bool m_renderFailed = false;
 	Colors m_colors;
+	std::array<HFONT, math::kFontSizes.size()> m_mathFonts{};
 	std::array<HFONT, 16> m_bodyFonts{};
 	std::array<std::array<HFONT, 16>, 6> m_headingFonts{};
 	std::array<HFONT, 16> m_codeFonts{};
@@ -435,6 +475,8 @@ private:
 	std::optional<std::size_t> m_revealSourceLine;
 	std::optional<std::size_t> m_lastNotifiedSourceLine;
 	std::function<void(std::size_t)> m_sourceLineCallback;
+	std::function<void(std::wstring)> m_workspaceLink;
+	std::wstring m_pressedWorkspacePath;
 	std::optional<PreviewWorkCompletion> m_deferredCompletion;
 	std::shared_ptr<IMarkdownRemoteImageFetcher> m_remoteImageFetcher;
 	std::shared_ptr<WorkerState> m_workerState;
@@ -448,6 +490,8 @@ private:
 	MarkdownPreviewSurfaceAdapter m_frameSurface;
 	workbench::rendering::FrameNativeSurfacePayloadAdapter m_nativeSurface;
 	std::optional<NativeSurfaceTarget> m_nativeSurfaceTarget;
+	std::function<bool(const NativeSurfaceTarget&)> m_backpressured;
+	UINT_PTR m_presentationTimer{};
 	//! The shared VS Code-style overlay bar presents this window's explicit pixel model.
 	workbench::controls::COverlayScrollbar m_overlayScrollbar;
 	workbench::controls::OverlayScrollbarColors m_overlayColors;

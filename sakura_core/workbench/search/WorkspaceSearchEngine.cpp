@@ -146,8 +146,8 @@ void CompileQuery(const SearchQuery& query, CompiledPattern& compiled)
 
 //! One match inside a line, in line-local coordinates.
 struct LineHit final {
-	int offset = 0;
-	int length = 0;
+	const int offset;
+	const int length;
 };
 
 //! Every hit on one line, left to right and non-overlapping, exactly as
@@ -331,50 +331,53 @@ void SearchFolder(const std::wstring& root, const std::wstring& folder, const Se
 	}
 }
 
-//! The casing shape `preserveCase` recognizes.
-enum class ECasePattern { Mixed, Upper, Lower, Title };
-
-[[nodiscard]] ECasePattern DetectCase(std::wstring_view text) noexcept
+std::wstring MapCase(std::wstring_view text, DWORD mode)
 {
-	bool anyUpper = false;
-	bool anyLower = false;
-	bool restLower = true;
-	for (std::size_t index = 0; index < text.size(); ++index) {
-		const wchar_t character = text[index];
-		if (::iswupper(character)) {
-			anyUpper = true;
-			if (index != 0) restLower = false;
-		} else if (::iswlower(character)) {
-			anyLower = true;
-		}
-	}
-	if (anyUpper && !anyLower) return ECasePattern::Upper;
-	if (anyLower && !anyUpper) return ECasePattern::Lower;
-	if (anyUpper && anyLower && restLower && ::iswupper(text.front())) return ECasePattern::Title;
-	return ECasePattern::Mixed;
+	if (text.empty()) return {};
+	const int length = static_cast<int>(text.size());
+	const int size = ::LCMapStringEx(LOCALE_NAME_INVARIANT, mode, text.data(), length,
+		nullptr, 0, nullptr, nullptr, 0);
+	if (size <= 0) return std::wstring(text);
+	std::wstring result(size, L'\0');
+	if (::LCMapStringEx(LOCALE_NAME_INVARIANT, mode, text.data(), length,
+		result.data(), size, nullptr, nullptr, 0) != size) return std::wstring(text);
+	return result;
 }
 
 } // namespace
 
 std::wstring ApplyPreserveCase(std::wstring_view replacement, std::wstring_view matched)
 {
-	std::wstring result(replacement);
-	if (matched.empty() || result.empty()) return result;
-	switch (DetectCase(matched)) {
-	case ECasePattern::Upper:
-		for (auto& character : result) character = static_cast<wchar_t>(::towupper(character));
-		break;
-	case ECasePattern::Lower:
-		for (auto& character : result) character = static_cast<wchar_t>(::towlower(character));
-		break;
-	case ECasePattern::Title:
-		for (auto& character : result) character = static_cast<wchar_t>(::towlower(character));
-		result.front() = static_cast<wchar_t>(::towupper(result.front()));
-		break;
-	case ECasePattern::Mixed:
-		break;
+	if (matched.empty() || replacement.empty()) return std::wstring(replacement);
+	// VS Code's buildReplaceStringWithCasePreserved pairs segments only
+	// when exactly one kind of separator has equal, nonzero counts.
+	const auto paired = [&](wchar_t separator) {
+		const auto count = std::ranges::count(matched, separator);
+		return count > 0 && count == std::ranges::count(replacement, separator);
+	};
+	const bool hyphens = paired(L'-');
+	if (hyphens != paired(L'_')) {
+		const auto separator = hyphens ? L'-' : L'_';
+		std::wstring result;
+		result.reserve(replacement.size());
+		for (;;) {
+			const auto left = replacement.find(separator);
+			const auto right = matched.find(separator);
+			result += ApplyPreserveCase(replacement.substr(0, left), matched.substr(0, right));
+			if (left == replacement.npos) return result;
+			result += separator;
+			replacement.remove_prefix(left + 1);
+			matched.remove_prefix(right + 1);
+		}
 	}
-	return result;
+	if (MapCase(matched, LCMAP_UPPERCASE) == matched) return MapCase(replacement, LCMAP_UPPERCASE);
+	if (MapCase(matched, LCMAP_LOWERCASE) == matched) return MapCase(replacement, LCMAP_LOWERCASE);
+	const auto first = matched.substr(0, 1);
+	DWORD mode{};
+	if (MapCase(first, LCMAP_LOWERCASE) != first) mode = LCMAP_UPPERCASE;
+	else if (MapCase(first, LCMAP_UPPERCASE) != first) mode = LCMAP_LOWERCASE;
+	else return std::wstring(replacement);
+	return MapCase(replacement.substr(0, 1), mode).append(replacement.substr(1));
 }
 
 SearchResults RunWorkspaceSearch(std::wstring_view root, const SearchQuery& query,

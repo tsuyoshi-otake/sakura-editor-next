@@ -183,6 +183,10 @@ public:
 	{
 		return m_presentation == MarkdownPreviewPresentation::Preview;
 	}
+	[[nodiscard]] bool ReplacesSource() const noexcept
+	{
+		return IsVisible() && m_placement == MarkdownPreviewPlacement::CurrentEditorGroup;
+	}
 	[[nodiscard]] bool IsLocked() const noexcept { return m_locked; }
 	[[nodiscard]] MarkdownPreviewPlacement Placement() const noexcept { return m_placement; }
 	[[nodiscard]] const std::wstring& SourceIdentity() const noexcept { return m_sourceIdentity; }

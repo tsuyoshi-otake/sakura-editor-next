@@ -8,6 +8,9 @@
 
 #include "workbench/search/CSearchWorkbenchTool.h"
 
+#include "remote/development/RemoteDevelopment.h"
+#include "remote/development/RemoteReplace.h"
+#include "remote/identity/RemoteIdentity.h"
 #include "theme/CThemeService.h"
 #include "workbench/controls/CInputBoxGeometry.h"
 #include "workbench/controls/COverlayScrollbar.h"
@@ -34,7 +37,9 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace workbench::search {
@@ -149,7 +154,7 @@ constexpr int kBadgeHeightDip = 16;
 }
 
 SearchWidgetGeometry CalculateSearchWidgetGeometryImpl(const RECT& clientRect,
-	unsigned int dpi, bool replaceVisible, int inputLineHeight) noexcept
+	unsigned int dpi, bool replaceVisible, int inputLineHeight, bool literalOnly = false, bool canReplace = true) noexcept
 {
 	const auto scaled = [dpi](int dip) noexcept { return Scale(dip, dpi); };
 	const int widgetLeft = clientRect.left + scaled(kWidgetMarginLeftDip);
@@ -158,7 +163,7 @@ SearchWidgetGeometry CalculateSearchWidgetGeometryImpl(const RECT& clientRect,
 	const int inputHeight = scaled(kInputHeightDip);
 	const int containerTop = clientRect.top;
 	const int queryTop = containerTop + scaled(kWidgetPaddingDip);
-	const int queryLeft = widgetLeft + scaled(kInputContainerMarginLeftDip);
+	const int queryLeft = widgetLeft + (canReplace ? scaled(kInputContainerMarginLeftDip) : 0);
 	const int queryBottom = queryTop + inputHeight;
 	const int replaceTop = queryBottom + scaled(kReplaceMarginTopDip);
 	const int replaceBottom = replaceTop + inputHeight;
@@ -184,7 +189,7 @@ SearchWidgetGeometry CalculateSearchWidgetGeometryImpl(const RECT& clientRect,
 		std::min(widgetRight, widgetLeft + scaled(kToggleReplaceWidthDip)),
 		replaceVisible ? geometry.replaceBox.bottom : geometry.queryBox.bottom };
 
-	const RECT queryCaseToggle = CalculateInlineToggleRect(geometry.queryBox, 3, dpi);
+	const RECT queryCaseToggle = CalculateInlineToggleRect(geometry.queryBox, literalOnly ? 2 : 3, dpi);
 	const RECT replacePreserveToggle = CalculateInlineToggleRect(geometry.replaceBox, 1, dpi);
 	const int fallbackLineHeight = inputHeight - 2 * scaled(kInputPaddingVerticalDip);
 	geometry.queryEdit = controls::CenterSingleLineEditor(geometry.queryBox,
@@ -193,8 +198,8 @@ SearchWidgetGeometry CalculateSearchWidgetGeometryImpl(const RECT& clientRect,
 		static_cast<LONG>(queryCaseToggle.left - scaled(kInputControlsGapDip)));
 	geometry.replaceEdit = controls::CenterSingleLineEditor(geometry.replaceBox,
 		inputLineHeight, scaled(kInputBorderDip), fallbackLineHeight);
-	geometry.replaceEdit.right = std::max(geometry.replaceEdit.left,
-		static_cast<LONG>(replacePreserveToggle.left - scaled(kInputControlsGapDip)));
+	geometry.replaceEdit.right = std::max(geometry.replaceEdit.left, static_cast<LONG>(
+		replacePreserveToggle.left - scaled(kInputControlsGapDip)));
 	return geometry;
 }
 
@@ -267,12 +272,13 @@ void QueueNoEraseInvalidate(HWND window, const RECT* region = nullptr) noexcept
 [[nodiscard]] std::wstring FormatMessage(std::wstring text, std::wstring_view first,
 	std::wstring_view second)
 {
-	const auto replace = [&text](std::wstring_view token, std::wstring_view value) {
-		const std::size_t position = text.find(token);
-		if (position != std::wstring::npos) text.replace(position, token.size(), value);
-	};
-	replace(L"{0}", first);
-	replace(L"{1}", second);
+	// A Linux file name can itself contain {0} or {1}. Only substitute
+	// placeholders present in the original localized string.
+	const auto a = text.find(L"{0}");
+	const auto b = text.find(L"{1}");
+	if (b != text.npos && b > a) text.replace(b, 3, second);
+	if (a != text.npos) text.replace(a, 3, first);
+	if (b < a) text.replace(b, 3, second);
 	return text;
 }
 
@@ -349,6 +355,38 @@ SearchWidgetGeometry CalculateSearchWidgetGeometry(const RECT& clientRect,
 }
 
 struct CSearchWorkbenchTool::Impl {
+	enum class RemoteNotice { None, Unsupported, Unavailable };
+	struct RemoteWrite {
+		struct Expected {
+			const std::wstring path;
+			const std::wstring uri;
+			const std::size_t changes{};
+		};
+		const std::vector<Expected> expected;
+		const bool batch{};
+		std::uint64_t generation{};
+		std::uint64_t id{};
+		bool stopping{};
+	};
+	struct RemoteSearch {
+		Impl* owner{};
+		std::uint64_t epoch{};
+		SearchRemoteOperations operations;
+		RemoteMatchActivationCallback activate;
+		std::uint64_t operation{};
+		RemoteNotice notice{};
+		std::size_t skipped{};
+		// A dismissed file changes row indices. Keep version pins keyed by
+		// the exact remote URI, independent of current list presentation.
+		std::unordered_map<std::wstring, std::size_t> targets;
+		std::shared_ptr<const remote::RemoteSearchResults> pinned;
+		SearchQuery pattern;
+		std::shared_ptr<RemoteWrite> writing;
+		bool confirming{};
+		std::wstring writeStatus;
+		bool writeFailed{};
+	};
+	std::shared_ptr<RemoteSearch> remoteSearch;
 	HWND window{};
 	HWND query{};
 	HWND replace{};
@@ -364,7 +402,6 @@ struct CSearchWorkbenchTool::Impl {
 	//! Cached `TEXTMETRICW::tmHeight` for `font`; zero means "not measured yet".
 	mutable int inputLineHeight{};
 	theme::ThemePalette palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
-	SearchViewTexts texts;
 	std::wstring root;
 	SearchQuery model;
 	//! True once the replace box is revealed, which is upstream's `toggleReplace`.
@@ -372,9 +409,11 @@ struct CSearchWorkbenchTool::Impl {
 	bool active{};
 	bool closed{};
 	bool searching{};
+	bool debouncePending{};
 	SearchResults results;
 private:
 	std::optional<WorkerRequest> acceptedRequest;
+	std::unique_ptr<const SearchViewTexts> texts = std::make_unique<SearchViewTexts>();
 public:
 	std::unordered_set<std::wstring> collapsedFiles;
 	std::vector<Row> rows;
@@ -397,6 +436,11 @@ public:
 
 	[[nodiscard]] int Dip(int value) const noexcept { return Scale(value, dpi); }
 
+	[[nodiscard]] bool CanReplace() const noexcept
+	{
+		return !remoteSearch || (remoteSearch->epoch && remoteSearch->operations.search && remoteSearch->operations.replace);
+	}
+
 	[[nodiscard]] RECT ClientRect() const noexcept
 	{
 		RECT client{};
@@ -417,7 +461,8 @@ public:
 
 	[[nodiscard]] SearchWidgetGeometry Geometry() const noexcept
 	{
-		return CalculateSearchWidgetGeometry(ClientRect(), dpi, replaceVisible, InputLineHeight());
+		return CalculateSearchWidgetGeometryImpl(ClientRect(), dpi, replaceVisible, InputLineHeight(),
+			remoteSearch != nullptr, CanReplace());
 	}
 
 	[[nodiscard]] RECT QueryBoxRect() const noexcept
@@ -460,13 +505,21 @@ public:
 		return message;
 	}
 
+	[[nodiscard]] RECT WriteStatusRect() const noexcept
+	{
+		auto rect = MessageRect();
+		rect.top = rect.bottom;
+		if (remoteSearch && !remoteSearch->writeStatus.empty()) rect.bottom += Dip(kMessageHeightDip * 3);
+		return rect;
+	}
+
 	[[nodiscard]] RECT ListRect() const noexcept
 	{
 		const RECT client = ClientRect();
 		RECT bounds{};
 		bounds.left = client.left;
 		bounds.right = client.right;
-		bounds.top = MessageRect().bottom;
+		bounds.top = WriteStatusRect().bottom;
 		bounds.bottom = std::max<LONG>(bounds.top, client.bottom);
 		return bounds;
 	}
@@ -515,24 +568,50 @@ public:
 		scrollbar.Update();
 	}
 
+	void UpdateTexts(const SearchViewTexts& catalog)
+	{
+		texts = std::make_unique<SearchViewTexts>(catalog);
+		UpdateStatusText();
+		Repaint();
+	}
+
 	void UpdateStatusText()
 	{
-		if (searching) { statusText = texts.searching; return; }
+		if (remoteSearch) {
+			if (!remoteSearch->epoch || !remoteSearch->operations.search || remoteSearch->notice == RemoteNotice::Unavailable) {
+				statusText = texts->remoteUnavailable;
+				return;
+			}
+			// Invalidation drops the rows while a save is unresolved. Only
+			// a completed search can establish that there were no matches.
+			if (remoteSearch->notice == RemoteNotice::None && !searching && !remoteSearch->pinned
+				&& !model.text.empty()) {
+				statusText.clear();
+				return;
+			}
+			if (remoteSearch->notice == RemoteNotice::Unsupported || model.text.empty()) {
+				statusText = texts->remoteUnsupported;
+				return;
+			}
+		}
+		if (searching) { statusText = texts->searching; return; }
 		switch (results.completion) {
-		case ESearchCompletion::NoWorkspace: statusText = texts.noWorkspace; return;
-		case ESearchCompletion::RegexUnavailable: statusText = texts.regexUnavailable; return;
+		case ESearchCompletion::NoWorkspace: statusText = texts->noWorkspace; return;
+		case ESearchCompletion::RegexUnavailable: statusText = texts->regexUnavailable; return;
 		case ESearchCompletion::InvalidPattern:
-			statusText = results.failureText.empty() ? texts.invalidPattern : results.failureText;
+			statusText = results.failureText.empty() ? texts->invalidPattern : results.failureText;
 			return;
 		default: break;
 		}
 		if (model.text.empty()) { statusText.clear(); return; }
-		if (results.files.empty()) { statusText = texts.noResults; return; }
-		statusText = FormatMessage(texts.resultSummary, std::to_wstring(results.matchCount),
-			std::to_wstring(results.files.size()));
+		statusText = results.files.empty() ? texts->noResults
+			: FormatMessage(texts->resultSummary, std::to_wstring(results.matchCount), std::to_wstring(results.files.size()));
+		if (remoteSearch && remoteSearch->skipped) {
+			statusText += L" - " + FormatMessage(texts->remoteSkipped, std::to_wstring(remoteSearch->skipped), {});
+		}
 		if (results.completion == ESearchCompletion::LimitHit) {
 			statusText += L" - ";
-			statusText += texts.limitHit;
+			statusText += texts->limitHit;
 		}
 	}
 
@@ -541,9 +620,31 @@ public:
 		QueueNoEraseInvalidate(window);
 	}
 
+	void SetWriteStatus(std::wstring status, bool failure)
+	{
+		if (!remoteSearch) return;
+		const bool resize = remoteSearch->writeStatus.empty() != status.empty();
+		remoteSearch->writeStatus = std::move(status);
+		remoteSearch->writeFailed = failure;
+		// The search summary is transient. A write outcome must remain readable
+		// when another query starts or finishes, including by accessibility APIs.
+		if (window) ::SetWindowTextW(window, remoteSearch->writeStatus.c_str());
+		if (resize) LayoutChildren();
+		Repaint();
+	}
+
 	void InvalidateSearch()
 	{
 		shared->generation.fetch_add(1, std::memory_order_acq_rel);
+		if (remoteSearch) {
+			// Cancel may reply inline. Fence its generation before cancelling.
+			remoteSearch->targets.clear();
+			remoteSearch->pinned.reset();
+			remoteSearch->skipped = 0;
+			remoteSearch->notice = RemoteNotice::None;
+			const auto id = std::exchange(remoteSearch->operation, 0);
+			if (id && remoteSearch->operations.cancel) remoteSearch->operations.cancel(id);
+		}
 		{
 			std::lock_guard<std::mutex> guard(shared->mutex);
 			shared->pending = {};
@@ -560,7 +661,7 @@ public:
 
 	void AcceptResult(std::unique_ptr<WorkerResult> result)
 	{
-		if (!result || closed || result->request.generation != shared->generation.load(std::memory_order_acquire)
+		if (!result || closed || remoteSearch || result->request.generation != shared->generation.load(std::memory_order_acquire)
 			|| result->request.root != root || !SameSearchPattern(result->request.query, model)) return;
 		acceptedRequest = result->request;
 		results = std::move(result->results);
@@ -571,14 +672,115 @@ public:
 		Repaint();
 	}
 
+	void ReleaseRemoteSearch()
+	{
+		if (auto previous = std::move(remoteSearch)) {
+			previous->owner = nullptr;
+			if (previous->writing && previous->writing->id && !previous->writing->stopping
+				&& previous->operations.cancelReplace) previous->operations.cancelReplace(previous->writing->id);
+			if (previous->operation && previous->operations.cancel) previous->operations.cancel(previous->operation);
+		}
+	}
+
+	void StopDebounce()
+	{
+		debouncePending = false;
+		if (window) ::KillTimer(window, kTypeTimer);
+	}
+
+	void SwitchSearchTarget(std::shared_ptr<RemoteSearch> next)
+	{
+		ReleaseRemoteSearch();
+		remoteSearch = std::move(next);
+		if (window) ::SetWindowTextW(window, L"");
+		// Changing authorities never resubmits a previous host's terms or
+		// replacement text to the new host. A pending debounce owns neither.
+		StopDebounce();
+		model = {};
+		updatingText = true;
+		if (query) (void)::SetWindowTextW(query, L"");
+		if (replace) (void)::SetWindowTextW(replace, L"");
+		updatingText = false;
+		replaceVisible = false;
+		collapsedFiles.clear();
+		hoverToggle = EToggle::None;
+		LayoutChildren();
+		InvalidateSearch();
+	}
+
+	void AcceptRemoteResult(std::uint64_t generation, remote::RemoteSearchResults reply)
+	{
+		if (closed || !remoteSearch || !searching || generation != shared->generation.load(std::memory_order_acquire)) return;
+		searching = false;
+		remoteSearch->operation = 0;
+		const auto count = reply.results.files.size();
+		if (reply.epoch != remoteSearch->epoch || !reply.Succeeded()) {
+			remoteSearch->notice = reply.errorCode == L"unsupported" || reply.errorCode == L"invalid_params"
+				? RemoteNotice::Unsupported : RemoteNotice::Unavailable;
+		} else if (reply.paths.size() != count || reply.versions.size() != count) {
+			remoteSearch->notice = RemoteNotice::Unavailable;
+		} else {
+			for (std::size_t i = 0; i < count; ++i) {
+				const auto& uri = reply.results.files[i].fullPath;
+				if (!uri.starts_with(L"vscode-remote://") || !remote::RemoteFiles::ValidPath(reply.paths[i])
+					|| !remoteSearch->targets.emplace(uri, i).second) {
+					remoteSearch->notice = RemoteNotice::Unavailable;
+					remoteSearch->targets.clear();
+					break;
+				}
+			}
+			if (remoteSearch->notice == RemoteNotice::None) {
+				results = reply.results;
+				remoteSearch->skipped = reply.skipped;
+				remoteSearch->pinned = std::make_shared<const remote::RemoteSearchResults>(std::move(reply));
+				collapsedFiles.clear();
+			}
+		}
+		RebuildRows();
+		UpdateStatusText();
+		Repaint();
+	}
+
+	void StartRemoteSearch(std::uint64_t generation)
+	{
+		const auto target = remoteSearch;
+		if (!target->epoch || !target->operations.search || target->writing) return;
+		if (model.useRegex || model.text.size() > 128
+			|| model.text.find_first_of(L"\r\n") != std::wstring::npos) {
+			target->notice = RemoteNotice::Unsupported;
+			UpdateStatusText();
+			Repaint();
+			return;
+		}
+		searching = true;
+		UpdateStatusText();
+		Repaint();
+		auto callback = [weak = std::weak_ptr<RemoteSearch>(target), generation](remote::RemoteSearchResults reply) {
+			if (const auto current = weak.lock(); current && current->owner) {
+				current->owner->AcceptRemoteResult(generation, std::move(reply));
+			}
+		};
+		target->pattern = SearchQuery{ .text = model.text, .matchCase = model.matchCase, .wholeWord = model.wholeWord };
+		const auto id = target->operations.search(target->pattern, callback);
+		if (target->owner && searching && generation == shared->generation.load(std::memory_order_acquire)) {
+			if (id) target->operation = id;
+			else callback({});
+		}
+	}
+
 	void StartSearch()
 	{
 		if (closed) return;
+		StopDebounce();
 		ReadBoxes();
 		InvalidateSearch();
-		if (shared->wake == nullptr) return;
 		if (model.text.empty()) return;
 		const std::uint64_t generation = shared->generation.load(std::memory_order_acquire);
+		if (remoteSearch) {
+			StartRemoteSearch(generation);
+			return;
+		}
+		if (shared->wake == nullptr) return;
 		{
 			std::lock_guard<std::mutex> guard(shared->mutex);
 			shared->pending = WorkerRequest{ root, model, generation };
@@ -595,8 +797,9 @@ public:
 		if (window == nullptr || closed) return;
 		ReadBoxes();
 		InvalidateSearch();
-		if (model.text.empty()) { ::KillTimer(window, kTypeTimer); return; }
-		::SetTimer(window, kTypeTimer, kTypeDebounceMilliseconds, nullptr);
+		if (model.text.empty()) { StopDebounce(); return; }
+		debouncePending = ::SetTimer(window, kTypeTimer, kTypeDebounceMilliseconds, nullptr) != 0;
+		if (!debouncePending) StartSearch();
 	}
 
 	// --- painting -------------------------------------------------------------
@@ -636,34 +839,44 @@ public:
 	{
 		const SearchWidgetGeometry geometry = Geometry();
 		const RECT queryBox = geometry.queryBox;
-		PaintBox(dc, queryBox, geometry.queryEdit, query, texts.searchPlaceholder);
-		PaintToggle(dc, InlineToggleRect(queryBox, 1), L"regex", model.useRegex,
-			hoverToggle == EToggle::UseRegex);
-		PaintToggle(dc, InlineToggleRect(queryBox, 2), L"whole-word", model.wholeWord,
-			hoverToggle == EToggle::WholeWord);
-		PaintToggle(dc, InlineToggleRect(queryBox, 3), L"case-sensitive", model.matchCase,
+		PaintBox(dc, queryBox, geometry.queryEdit, query, texts->searchPlaceholder);
+		PaintToggle(dc, InlineToggleRect(queryBox, remoteSearch ? 2 : 3), L"case-sensitive", model.matchCase,
 			hoverToggle == EToggle::MatchCase);
-
-		const RECT chevron = ToggleReplaceRect();
-		if (hoverToggle == EToggle::ToggleReplace) FillRectangle(dc, chevron, palette.panel.ToColorRef());
-		RECT chevronGlyph = chevron;
-		chevronGlyph.bottom = chevronGlyph.top + Dip(kInputHeightDip);
-		::InflateRect(&chevronGlyph, -Dip(3), -Dip(5));
-		DrawSearchIcon(dc, replaceVisible ? L"chevron-down" : L"chevron-right", chevronGlyph,
-			palette.primaryText.ToColorRef());
+		PaintToggle(dc, InlineToggleRect(queryBox, remoteSearch ? 1 : 2), L"whole-word", model.wholeWord,
+			hoverToggle == EToggle::WholeWord);
+		if (!remoteSearch) {
+			PaintToggle(dc, InlineToggleRect(queryBox, 1), L"regex", model.useRegex,
+				hoverToggle == EToggle::UseRegex);
+		}
+		if (CanReplace()) {
+			const RECT chevron = ToggleReplaceRect();
+			if (hoverToggle == EToggle::ToggleReplace) FillRectangle(dc, chevron, palette.panel.ToColorRef());
+			RECT chevronGlyph = chevron;
+			chevronGlyph.bottom = chevronGlyph.top + Dip(kInputHeightDip);
+			::InflateRect(&chevronGlyph, -Dip(3), -Dip(5));
+			DrawSearchIcon(dc, replaceVisible ? L"chevron-down" : L"chevron-right", chevronGlyph,
+				palette.primaryText.ToColorRef());
+		}
 
 		if (replaceVisible) {
 			const RECT replaceBox = geometry.replaceBox;
-			PaintBox(dc, replaceBox, geometry.replaceEdit, replace, texts.replacePlaceholder);
+			PaintBox(dc, replaceBox, geometry.replaceEdit, replace, texts->replacePlaceholder);
 			PaintToggle(dc, InlineToggleRect(replaceBox, 1), L"preserve-case", model.preserveCase,
 				hoverToggle == EToggle::PreserveCase);
 			const RECT replaceAll = ReplaceAllRect();
 			if (hoverToggle == EToggle::ReplaceAll) FillRectangle(dc, replaceAll, palette.panel.ToColorRef());
 			RECT glyph = replaceAll;
 			::InflateRect(&glyph, -Dip(3), -Dip(3));
-			DrawSearchIcon(dc, L"replace-all", glyph, palette.primaryText.ToColorRef());
+			const bool stopping = remoteSearch && remoteSearch->writing && remoteSearch->operations.cancelReplace;
+			DrawSearchIcon(dc, stopping ? L"close" : L"replace-all", glyph, palette.primaryText.ToColorRef());
 		}
 
+		if (remoteSearch && !remoteSearch->writeStatus.empty()) {
+			auto rect = WriteStatusRect();
+			::SetTextColor(dc, (remoteSearch->writeFailed ? palette.danger : palette.secondaryText).ToColorRef());
+			::DrawTextW(dc, remoteSearch->writeStatus.c_str(), -1, &rect,
+				DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS | DT_EDITCONTROL);
+		}
 		if (statusText.empty()) return;
 		RECT message = MessageRect();
 		::SetTextColor(dc, results.completion == ESearchCompletion::InvalidPattern
@@ -828,9 +1041,15 @@ public:
 	{
 		const auto contains = [&point](const RECT& rect) { return ::PtInRect(&rect, point) != FALSE; };
 		const RECT queryBox = QueryBoxRect();
-		if (contains(InlineToggleRect(queryBox, 1))) return EToggle::UseRegex;
-		if (contains(InlineToggleRect(queryBox, 2))) return EToggle::WholeWord;
-		if (contains(InlineToggleRect(queryBox, 3))) return EToggle::MatchCase;
+		if (remoteSearch) {
+			if (contains(InlineToggleRect(queryBox, 1))) return EToggle::WholeWord;
+			if (contains(InlineToggleRect(queryBox, 2))) return EToggle::MatchCase;
+			if (!CanReplace()) return EToggle::None;
+		} else {
+			if (contains(InlineToggleRect(queryBox, 1))) return EToggle::UseRegex;
+			if (contains(InlineToggleRect(queryBox, 2))) return EToggle::WholeWord;
+			if (contains(InlineToggleRect(queryBox, 3))) return EToggle::MatchCase;
+		}
 		if (replaceVisible) {
 			const RECT replaceBox = ReplaceBoxRect();
 			if (contains(InlineToggleRect(replaceBox, 1))) return EToggle::PreserveCase;
@@ -853,20 +1072,32 @@ public:
 		case EToggle::MatchCase: model.matchCase = !model.matchCase; StartSearch(); break;
 		case EToggle::WholeWord: model.wholeWord = !model.wholeWord; StartSearch(); break;
 		case EToggle::UseRegex: model.useRegex = !model.useRegex; StartSearch(); break;
-		case EToggle::PreserveCase: model.preserveCase = !model.preserveCase; Repaint(); break;
-		case EToggle::ReplaceAll: ReplaceAll(); break;
+		case EToggle::PreserveCase:
+			model.preserveCase = !model.preserveCase;
+			if (list) ::InvalidateRect(list, nullptr, FALSE);
+			break;
+		case EToggle::ReplaceAll:
+			if (remoteSearch && remoteSearch->writing) CancelRemoteReplace();
+			else ReplaceAll();
+			break;
 		case EToggle::ToggleReplace: SetReplaceVisible(!replaceVisible); break;
 		case EToggle::None: break;
 		}
 		Repaint();
 	}
 
-	void SetReplaceVisible(bool visible)
+	bool SetReplaceVisible(bool visible)
 	{
-		if (replaceVisible == visible) return;
-		replaceVisible = visible;
-		LayoutChildren();
-		Repaint();
+		if (visible && !CanReplace()) {
+			SetWriteStatus(texts->remoteReplaceUnavailable, true);
+			return false;
+		}
+		if (replaceVisible != visible) {
+			replaceVisible = visible;
+			LayoutChildren();
+			Repaint();
+		}
+		return true;
 	}
 
 	[[nodiscard]] ERowAction RowActionAt(int index, POINT point) const
@@ -881,8 +1112,8 @@ public:
 		}
 		const RECT dismiss = RowActionRect(row, 0);
 		if (::PtInRect(&dismiss, point)) return ERowAction::Dismiss;
-		const RECT replace = RowActionRect(row, 1);
-		if (replaceVisible && ::PtInRect(&replace, point)) return ERowAction::Replace;
+		const RECT replaceAction = RowActionRect(row, 1);
+		if (replaceVisible && ::PtInRect(&replaceAction, point)) return ERowAction::Replace;
 		return ERowAction::None;
 	}
 
@@ -898,11 +1129,21 @@ public:
 			return;
 		}
 		const auto& match = file.matches[row.matchIndex];
+		if (remoteSearch) {
+			const auto found = remoteSearch->targets.find(file.fullPath);
+			const auto source = remoteSearch->pinned;
+			if (found == remoteSearch->targets.end() || !remoteSearch->activate || !source || remoteSearch->writing) return;
+			const auto target = found->second;
+			const auto activate = remoteSearch->activate;
+			activate(source->paths[target], source->versions[target], match.line, match.column, match.length);
+			return;
+		}
 		if (activateMatch) activateMatch(file.fullPath, match.line, match.column, match.length);
 	}
 
 	void DismissRow(int index)
 	{
+		if (remoteSearch && (remoteSearch->confirming || remoteSearch->writing)) return;
 		if (index < 0 || index >= static_cast<int>(rows.size())) return;
 		const Row row = rows[static_cast<std::size_t>(index)];
 		auto& file = results.files[row.fileIndex];
@@ -921,11 +1162,219 @@ public:
 		Repaint();
 	}
 
+	void CancelRemoteReplace()
+	{
+		const auto target = remoteSearch;
+		const auto write = target->writing;
+		if (!write || !write->id || write->stopping || !target->operations.cancelReplace) return;
+		// Cancel can complete inline. A submitted commit still owns its final reply.
+		if (target->operations.cancelReplace(write->id) && target->owner && target->writing == write) {
+			write->stopping = true;
+			SetWriteStatus(texts->remoteCancelling, false);
+		}
+	}
+
+	void ShowRemoteProgress(const std::shared_ptr<RemoteWrite>& write, std::size_t done)
+	{
+		if (remoteSearch->writing != write || write->stopping || done >= write->expected.size()) return;
+		SetWriteStatus(write->batch
+			? FormatMessage(texts->remoteProgress, std::to_wstring(done), std::to_wstring(write->expected.size()))
+			: FormatMessage(texts->remoteReplacing, write->expected.front().path, {}), false);
+	}
+
+	// Receipts must be a prefix of the authorized files, in the same scope.
+	// A successful reply must account for every hit, including unchanged text.
+	bool ValidReceipts(const RemoteWrite& write, const remote::RemoteReplaceResult& reply) const
+	{
+		const auto done = reply.Completed().size();
+		if (done > write.expected.size() || (reply.Succeeded() != (done == write.expected.size()))) return false;
+		if (done && reply.epoch != remoteSearch->epoch) return false;
+		std::size_t total = 0;
+		for (std::size_t i = 0; i < done; ++i) {
+			const auto& expected = write.expected[i];
+			const auto& receipt = reply.Completed()[i];
+			const auto uri = remote::RemoteFileUri(reply.scope, receipt.Path());
+			if (receipt.Path() != expected.path || !uri || uri->ToString() != expected.uri
+				|| receipt.Replaced() != expected.changes) return false;
+			total += receipt.Replaced();
+		}
+		if (reply.replaced != total) return false;
+		if (reply.Succeeded()) return reply.path == write.expected.back().path;
+		return !done || reply.path == write.expected[done].path;
+	}
+
+	void FinishRemoteReplace(const std::shared_ptr<RemoteWrite>& write, remote::RemoteReplaceResult reply)
+	{
+		if (closed || !remoteSearch || remoteSearch->writing != write) return;
+		remoteSearch->writing.reset();
+		const bool changedQuery = write->generation != shared->generation.load(std::memory_order_acquire);
+		const bool valid = ValidReceipts(*write, reply);
+		if (valid && reply.Succeeded()) {
+			const auto changed = std::ranges::count_if(reply.Completed(), [](const auto& file) { return file.Replaced() != 0; });
+			SetWriteStatus(!changed ? texts->remoteNoChange : FormatMessage(
+				write->batch ? texts->remoteDone : texts->remoteReplaced, std::to_wstring(reply.replaced),
+				write->batch ? std::to_wstring(changed) : reply.path), false);
+			StartSearch();
+			return;
+		}
+		const bool uncertain = !valid || reply.OutcomeUnknown() || reply.errorCode == L"reconciliation_required";
+		const auto& message = uncertain ? texts->remoteUnknown
+			: reply.errorCode == L"active_file" ? texts->remoteActiveFile
+			: reply.errorCode == L"cancelled" ? texts->remoteCancelled
+			: reply.errorCode == L"stale_version" || reply.errorCode == L"conflict" ? texts->remoteConflict
+			: texts->remoteReplaceFailed;
+		auto status = FormatMessage(message, !valid || reply.path.empty() ? write->expected.front().path : reply.path, {});
+		if (write->batch && valid) {
+			status += L" " + FormatMessage(texts->remotePartial, std::to_wstring(reply.Completed().size()),
+				std::to_wstring(write->expected.size()));
+			for (const auto& file : reply.Completed()) {
+				if (file.Replaced()) status += L"\n" + FormatMessage(texts->remoteReplaced, std::to_wstring(file.Replaced()), file.Path());
+			}
+		}
+		SetWriteStatus(std::move(status), true);
+		if (uncertain) {
+			// Only an explicit fresh search can follow an ambiguous publication.
+			StopDebounce();
+			InvalidateSearch();
+		} else if (changedQuery) {
+			StartSearch();
+		}
+	}
+
+	void ReplaceRemote(const Row* row)
+	{
+		const auto target = remoteSearch;
+		if (closed || !target || target->writing || target->confirming) return;
+		ReadBoxes();
+		const auto source = target->pinned;
+		if (!CanReplace() || !source || !replaceVisible || searching || target->epoch != source->epoch
+			|| !SameSearchPattern(target->pattern, model) || results.files.empty()) {
+			SetWriteStatus(texts->remoteReplaceUnavailable, true);
+			return;
+		}
+		if (model.replaceText.size() > 4096 || model.replaceText.find_first_of(L"\r\n") != std::wstring::npos) {
+			SetWriteStatus(texts->remoteReplaceInvalid, true);
+			return;
+		}
+		if (source->results.completion != ESearchCompletion::Complete) {
+			SetWriteStatus(texts->limitHit, true);
+			return;
+		}
+		std::vector<RemoteWrite::Expected> expected;
+		std::optional<std::size_t> fileIndex, matchIndex;
+		remote::RemoteSearchResults batch;
+		if (!row) {
+			batch.epoch = source->epoch;
+			batch.skipped = source->skipped;
+			batch.results = results;
+		}
+		const auto first = row ? row->fileIndex : 0;
+		const auto end = row ? first + 1 : results.files.size();
+		expected.reserve(end - first);
+		for (auto i = first; i < end; ++i) {
+			const auto& file = results.files[i];
+			const auto found = target->targets.find(file.fullPath);
+			if (found == target->targets.end() || file.matches.empty()) {
+				SetWriteStatus(texts->remoteReplaceUnavailable, true);
+				return;
+			}
+			const auto index = found->second;
+			const auto& path = source->paths[index];
+			const auto& original = source->results.files[index].matches;
+			if (row) {
+				fileIndex = index;
+				if (row->isFile && file.matches != original) {
+					SetWriteStatus(FormatMessage(texts->remoteReplaceFailed, path, {}), true);
+					return;
+				}
+			} else {
+				// Replace All includes collapsed rows and excludes dismissed hits.
+				batch.paths.push_back(path);
+				batch.versions.push_back(source->versions[index]);
+			}
+			std::size_t changes = 0;
+			auto cursor = original.begin();
+			for (std::size_t j = 0; j < file.matches.size(); ++j) {
+				if (row && !row->isFile && j != row->matchIndex) continue;
+				const auto& hit = file.matches[j];
+				cursor = std::find(cursor, original.end(), hit);
+				if (cursor == original.end() || hit.previewOffset < 0 || hit.previewLength <= 0
+					|| hit.previewOffset > static_cast<int>(hit.preview.size()) - hit.previewLength) {
+					SetWriteStatus(FormatMessage(texts->remoteConflict, path, {}), true);
+					return;
+				}
+				if (row && !row->isFile) matchIndex = static_cast<std::size_t>(cursor - original.begin());
+				if (ReplacementPreview(hit) != std::wstring_view(hit.preview).substr(hit.previewOffset, hit.previewLength))
+					++changes;
+				++cursor;
+			}
+			expected.emplace_back(path, file.fullPath, changes);
+		}
+		const auto write = std::make_shared<RemoteWrite>(std::move(expected), !row);
+		const auto generation = shared->generation.load(std::memory_order_acquire);
+		const auto edit = model;
+		auto prompt = row
+			? FormatMessage(texts->remoteConfirm, std::to_wstring(matchIndex ? 1 : results.files[first].matches.size()),
+				write->expected.front().uri)
+			: FormatMessage(texts->remoteConfirmAll, std::to_wstring(results.matchCount), std::to_wstring(results.files.size()))
+				+ L"\n" + write->expected.front().uri;
+		prompt += L"\n\n" + edit.text + L" \u2192 " + edit.replaceText;
+		if (edit.wholeWord) prompt += L"\n" + texts->wholeWord;
+		if (edit.preserveCase) prompt += L"\n" + texts->preserveCase;
+		if (!row && source->skipped) prompt += L"\n" + FormatMessage(texts->remoteSkipped, std::to_wstring(source->skipped), {});
+		target->confirming = true;
+		int decision = 0;
+		try {
+			decision = target->operations.confirmReplace
+				? (target->operations.confirmReplace(window, prompt) ? IDYES : IDNO)
+				: ::MessageBoxW(window, prompt.c_str(), row ? texts->replaceOne.c_str() : texts->replaceAll.c_str(),
+					MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+		} catch (...) {
+			// A failed confirmation presenter never authorizes a write.
+		}
+		target->confirming = false;
+		// The modal pump can accept a search, change the connection, or close
+		// the view. Revalidate the whole decision before handing off the write.
+		if (!target->owner || closed || remoteSearch != target || !replaceVisible
+			|| source != target->pinned || generation != shared->generation.load(std::memory_order_acquire)) return;
+		if (!decision) SetWriteStatus(texts->remoteReplaceUnavailable, true);
+		if (decision != IDYES) return;
+		ReadBoxes();
+		if (edit != model || (!row && results != batch.results)) return;
+		target->writing = write;
+		InvalidateSearch();
+		write->generation = shared->generation.load(std::memory_order_acquire);
+		ShowRemoteProgress(write, 0);
+		const auto progress = [weak = std::weak_ptr<RemoteSearch>(target), write](std::size_t done) {
+			if (const auto current = weak.lock(); current && current->owner) current->owner->ShowRemoteProgress(write, done);
+		};
+		const auto complete = [weak = std::weak_ptr<RemoteSearch>(target), write](remote::RemoteReplaceResult reply) {
+			if (const auto current = weak.lock(); current && current->owner) {
+				current->owner->FinishRemoteReplace(write, std::move(reply));
+			}
+		};
+		try {
+			const auto id = target->operations.replace(row ? *source : batch, fileIndex, matchIndex, edit, true, complete, progress);
+			if (target->writing == write) write->id = id;
+			if (!id && target->writing == write) complete({});
+		} catch (...) {
+			// A callback may throw after submitting or even completing the write.
+			// Never infer that it is safe to resubmit from the exception alone.
+			remote::RemoteReplaceResult failure;
+			failure.errorCode = L"outcome_unknown";
+			complete(std::move(failure));
+		}
+	}
+
 	//! The slice of the model one replace gesture acts on.
 	void ReplaceRow(int index)
 	{
 		if (index < 0 || index >= static_cast<int>(rows.size())) return;
 		const Row row = rows[static_cast<std::size_t>(index)];
+		if (remoteSearch) {
+			ReplaceRemote(&row);
+			return;
+		}
 		const auto& file = results.files[row.fileIndex];
 		std::vector<SearchFileResult> slice;
 		if (row.isFile) {
@@ -938,10 +1387,18 @@ public:
 		RunReplace(slice);
 	}
 
-	void ReplaceAll() { RunReplace(results.files); }
+	void ReplaceAll()
+	{
+		if (remoteSearch) {
+			ReplaceRemote(nullptr);
+			return;
+		}
+		RunReplace(results.files);
+	}
 
 	void RunReplace(const std::vector<SearchFileResult>& slice)
 	{
+		if (remoteSearch) return;
 		ReadBoxes();
 		if (slice.empty() || model.text.empty() || !acceptedRequest || closed
 			|| acceptedRequest->generation != shared->generation.load(std::memory_order_acquire)
@@ -958,7 +1415,7 @@ public:
 			filesChanged(changed);
 		}
 		if (!outcome.failedFiles.empty()) {
-			statusText = FormatMessage(texts.replaceFailed,
+			statusText = FormatMessage(texts->replaceFailed,
 				std::to_wstring(outcome.failedFiles.size()), {});
 			Repaint();
 		}
@@ -1196,6 +1653,12 @@ void CSearchWorkbenchTool::Deactivate() { m_impl->active = false; }
 bool CSearchWorkbenchTool::PreTranslateMessage(MSG& message)
 {
 	if (!m_impl->active) return false;
+	if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE && m_impl->remoteSearch
+		&& m_impl->remoteSearch->writing && (message.hwnd == m_impl->query || message.hwnd == m_impl->replace
+			|| message.hwnd == m_impl->list)) {
+		m_impl->CancelRemoteReplace();
+		return true;
+	}
 	if (message.hwnd == m_impl->query || message.hwnd == m_impl->replace) {
 		if (message.message == WM_KEYDOWN && message.wParam == VK_RETURN) {
 			if (message.hwnd == m_impl->replace && (::GetKeyState(VK_CONTROL) & 0x8000) != 0
@@ -1229,6 +1692,7 @@ void CSearchWorkbenchTool::Close()
 {
 	if (!m_impl || m_impl->closed) return;
 	m_impl->closed = true;
+	m_impl->ReleaseRemoteSearch();
 	m_impl->SetWorkerWindow(nullptr);
 	m_impl->shared->stopping.store(true, std::memory_order_release);
 	if (m_impl->shared->stop != nullptr) ::SetEvent(m_impl->shared->stop);
@@ -1254,10 +1718,29 @@ void CSearchWorkbenchTool::Close()
 
 void CSearchWorkbenchTool::SetRoot(std::wstring root)
 {
-	if (m_impl->root == root) return;
+	if (m_impl->closed || IsRemote() || m_impl->root == root) return;
 	m_impl->root = std::move(root);
 	m_impl->StartSearch();
 }
+
+void CSearchWorkbenchTool::SetRemoteRoot(std::uint64_t epoch, SearchRemoteOperations operations,
+	RemoteMatchActivationCallback activate)
+{
+	if (m_impl->closed) return;
+	auto target = std::make_shared<Impl::RemoteSearch>();
+	target->owner = m_impl.get();
+	target->epoch = epoch;
+	target->operations = std::move(operations);
+	target->activate = std::move(activate);
+	m_impl->SwitchSearchTarget(std::move(target));
+}
+
+void CSearchWorkbenchTool::ClearRemoteRoot()
+{
+	if (!m_impl->closed && IsRemote()) m_impl->SwitchSearchTarget({});
+}
+
+bool CSearchWorkbenchTool::IsRemote() const noexcept { return m_impl->remoteSearch != nullptr; }
 
 void CSearchWorkbenchTool::SetPalette(const theme::ThemePalette& palette)
 {
@@ -1270,9 +1753,7 @@ void CSearchWorkbenchTool::SetPalette(const theme::ThemePalette& palette)
 
 void CSearchWorkbenchTool::SetTexts(SearchViewTexts texts)
 {
-	m_impl->texts = std::move(texts);
-	m_impl->UpdateStatusText();
-	m_impl->Repaint();
+	m_impl->UpdateTexts(texts);
 }
 
 void CSearchWorkbenchTool::SetMatchActivationCallback(MatchActivationCallback callback)
@@ -1304,7 +1785,10 @@ void CSearchWorkbenchTool::FocusQuery()
 
 void CSearchWorkbenchTool::FocusReplace()
 {
-	m_impl->SetReplaceVisible(true);
+	if (!m_impl->SetReplaceVisible(true)) {
+		FocusQuery();
+		return;
+	}
 	if (m_impl->replace == nullptr) return;
 	::SetFocus(m_impl->replace);
 	::SendMessageW(m_impl->replace, EM_SETSEL, 0, -1);
@@ -1517,8 +2001,8 @@ LRESULT CALLBACK CSearchWorkbenchTool::WindowProc(HWND window, UINT message, WPA
 	}
 	case WM_TIMER:
 		if (wParam == kTypeTimer) {
-			::KillTimer(window, kTypeTimer);
-			impl.StartSearch();
+			// KillTimer leaves already queued messages in the UI queue.
+			if (impl.debouncePending) impl.StartSearch();
 			return 0;
 		}
 		break;

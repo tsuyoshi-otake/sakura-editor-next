@@ -176,7 +176,8 @@ TEST(MarkdownInlineStyleRuns, ExtendedNativeInlineKindsHaveExplicitFallbackStyle
 	ASSERT_EQ(3u, result.runs.size());
 	EXPECT_TRUE(result.runs[0].Has(InlineStyleFlag::Strikethrough));
 	EXPECT_TRUE(result.runs[1].Has(InlineStyleFlag::Link));
-	EXPECT_TRUE(result.runs[2].Has(InlineStyleFlag::Code));
+	EXPECT_TRUE(result.runs[2].Has(InlineStyleFlag::Math));
+	EXPECT_FALSE(result.runs[2].Has(InlineStyleFlag::Code));
 }
 
 TEST(MarkdownPreviewCommandState, ExactToSideCommandsFailClosedWithoutASecondEditorGroup)

@@ -70,11 +70,18 @@ whether an editor input is open or active.
   clear the backing document. Core close commits next; only then may a guaranteed
   finalizer clear legacy content. Cancelled prepare or failed core commit leaves
   both input and backing document present.
-- The pure coordinator owns a staged Revert transaction contract and tests its
-  prepare/apply/Core/finalize/rollback terminals. The production `CEditDoc`
-  adapter must continue to report explicit `Unsupported` until it can preserve
-  and restore the full native document, undo/layout, and view state; an off-side
-  line read alone is not sufficient rollback safety.
+- For `workbench.action.files.revert` (#451), the native host has one writable
+  document and no multi-selection of Open Editors. Like the VS Code active-editor
+  fallback, the palette can force a reread even for a clean file. Untitled,
+  readonly SENP, empty and diff surfaces are ineligible. Do not infer the
+  decoder from a pending save setting. Only explicit reopen supplies a decoder.
+- `CEditDocWorkingCopyBackend` holds the stable read lease, detached logical
+  lines, layout, history and file metadata until the coordinator's decision.
+  Reject a changed identity, content/layout revision, pending edit or resource
+  before swapping. Apply and rollback exchange ownership without callbacks.
+  Only after Core accepts a new clean revision may the window reset selections,
+  clamp carets, repaint and retire the previous backup generation. See
+  `CEditDocWorkingCopyBackendTest` for actual native rollback on Core conflict.
 - Commands use the stable IDs in `EditorCommandIds.h`. Native menus/keys,
   watermark actions, and command palette converge on the same coordinator.
 - The empty-editor watermark mirrors VS Code's `.editor-group-watermark` minus
@@ -140,7 +147,7 @@ whether an editor input is open or active.
 The current native architecture owns one `CEditDoc` per editor process. Phase 2
 may expose a single logical group and zero/one projected legacy input while the
 pure contracts already support shared working-copy identity. Do not claim native
-multi-input, split-group, multi-window session parity, transactional revert, or
+multi-input, split-group, multi-window session parity, or
 remote-resource support until their adapters and tests exist.
 
 Update this checkpoint only after the focused Phase 2 rubric passes. Aspirational
@@ -207,10 +214,58 @@ observer projection. No idle timer or polling belongs to this adapter.
 
 Readonly input commands use `Route`: Copy/Select All/Find go to that surface;
 Close goes to the readonly registration; Save/Save As/Revert/Undo/edit are typed
-NotApplicable. Save All and global open/window commands go to the Workbench,
+NotApplicable. For SENP, Save All and global open/window commands go to the Workbench,
 which must enumerate retained working copies instead of treating the selected
 readonly input as CEditDoc. The native frame must also capture the retained legacy
 input for backup and save/close prompts while a readonly input is selected.
+
+### Git revision and comparison tabs (#455, #464)
+
+`SenpReadonlyWorkbench` also owns explicitly tagged Git registrations. They
+share the existing Core group, tab cap and switcher, with their canonical
+`git:` URI as the document identity and no extension grant or revocation
+cohort. The SCM provider validates the path and version and reads the bounded
+blob before `SenpReadonlyEditorController::OpenGit` is called. An unavailable
+version never redirects to the working file or the diff surface.
+
+The native host prepares a standalone plain-text snapshot in the same Rich
+Edit view used by the text resource renderer. A snapshot rejects SENP chunks.
+The controller owns its lifetime, including unbinding before destruction.
+Reopening HEAD or the index can change the bytes. Build the replacement first
+and swap it into the existing input only after successful loading. A hidden
+tab retains its own selection, search and scroll position. Git views are
+snapshots at open time and do not watch repository changes automatically.
+
+The frame prepares a `CDiffSurface` in `Host::EditorTab` mode and transfers
+it through `OpenGitDiff`. The same registration and replacement contract
+applies to an ordered pair of resolved Linux URIs. The tab supplies the
+title and close command. Present both painted columns together through
+`CGdiBackBuffer` and release the bitmap on hide. Forward focused selection
+keys after workbench binding resolution and before legacy accelerators.
+Escape clears the selected rows, following VS Code's
+[selection command](https://github.com/microsoft/vscode/blob/main/src/vs/editor/browser/coreCommands.ts#L1645-L1665).
+Keep truncated-alignment warnings above the two column captions. The tab
+has no Rich Edit search, editable modified model or range-staging commands.
+The frame-local staging projection keeps its own controls and endpoints.
+`IsGitDiff` supplies the `isInDiffEditor` context from the active input ID.
+
+The legacy HWND still owns a distinct, possibly dirty working copy while a
+Git tab is active. Per #455, Save All is unavailable from that tab to prevent
+writing the hidden document. This is a deliberate exception to ordinary
+workbench-wide Save All behavior. Closing the Git tab restores the Core
+neighbor. Linux Git uses this same host after its session-bound
+`RemoteDevelopment::GitRevision` succeeds. For these native Rich Edit tabs,
+the hidden document's caret, insert mode and minimap do not describe the
+active text. `ApplyEditorCoreSnapshot` changes the assigned editor rectangle
+and clears the legacy fields on entry, then republishes the document caret
+on return. The Rich Edit host exposes search and copy but does not publish
+its own caret status. For a remote file, the window caption follows the
+active input and preserves the provider label. The unsaved marker belongs
+to the retained document tab. `CTabWnd` keys that marker by input ID and
+switches it to the close action on hover. Exercise
+`EditWndTest.LogicalEditorTabsSelectAndCloseOpaqueCoreInputs` and
+`SenpReadonlyEditorControllerTest.Git*` with no inherited
+Git directory or index overrides for the temporary repository case.
 
 U03 verifies this seam with real native controls and a real CEditDoc/undo buffer.
 U04/U05 own content rendering and chunked text; U06 owns the CEditWnd/tab/command/

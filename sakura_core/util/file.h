@@ -61,8 +61,8 @@ std::filesystem::path GetTempFilePath(std::wstring_view prefix, const std::optio
 //ファイル時刻
 class CFileTime{
 public:
-	CFileTime(){ ClearFILETIME(); }
-	CFileTime(const FILETIME& ftime){ SetFILETIME(ftime); }
+	CFileTime() : m_systime{} { ClearFILETIME(); }
+	CFileTime(const FILETIME& ftime) : m_systime{} { SetFILETIME(ftime); }
 	//設定
 	void ClearFILETIME(){ m_ftime.dwLowDateTime = m_ftime.dwHighDateTime = 0; m_bModified = true; }
 	void SetFILETIME(const FILETIME& ftime){ m_ftime = ftime; m_bModified = true; }

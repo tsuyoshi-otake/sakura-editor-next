@@ -9,6 +9,8 @@
 
 #include "workbench/tasks/ProblemMatcherEngine.h"
 
+#include "remote/identity/RemoteIdentity.h"
+
 #include <algorithm>
 #include <charconv>
 #include <cwctype>
@@ -132,12 +134,14 @@ std::optional<problems::EMarkerSeverity> ParseSeverityWord(const std::wstring_vi
 	return std::nullopt;
 }
 
-//! Joins a matcher-captured, possibly-relative file path onto the workspace root without any
-//! filesystem access: pure string normalization followed by `Uri::FromWindowsPath`.
+//! Select the resource provider before interpreting any absolute path.
 std::optional<platform::uri::Uri> ResolveAbsoluteFile(
 	const EProblemMatcherFileLocation fileLocation, const std::wstring& captured,
 	const std::optional<platform::uri::Uri>& workspaceRoot)
 {
+	if (workspaceRoot && workspaceRoot->Scheme() == L"vscode-remote") {
+		return ResolveRemoteTaskFile(*workspaceRoot, captured);
+	}
 	if (fileLocation == EProblemMatcherFileLocation::Absolute) {
 		auto parsed = platform::uri::Uri::FromWindowsPath(captured);
 		return parsed ? std::optional<platform::uri::Uri>(std::move(*parsed.value)) : std::nullopt;
@@ -179,7 +183,56 @@ struct CompiledPattern final {
 
 } // namespace
 
-ProblemMatcherLookupResult BuiltinProblemMatchers::Resolve(const std::wstring_view name)
+std::optional<platform::uri::Uri> ResolveRemoteTaskFile(
+	const platform::uri::Uri& root, std::wstring_view file)
+{
+	if (root.Scheme() != L"vscode-remote" || !root.HasAuthority() || root.Query() || root.Fragment()
+		|| file.empty() || file.starts_with(L"\\\\") || file.ends_with(L'/') || file.ends_with(L"/.")) {
+		return std::nullopt;
+	}
+	const bool windowsDrive = file.size() > 2 && file[1] == L':' && (file[2] == L'/' || file[2] == L'\\')
+		&& ((file[0] >= L'a' && file[0] <= L'z') || (file[0] >= L'A' && file[0] <= L'Z'));
+	if (windowsDrive) return std::nullopt;
+
+	const std::wstring_view authority = root.Authority();
+	constexpr std::wstring_view wsl = L"wsl+";
+	constexpr std::wstring_view ssh = L"ssh-remote+";
+	if (!authority.starts_with(wsl) && !authority.starts_with(ssh)) return std::nullopt;
+	const bool isWsl = authority.starts_with(wsl);
+	const remote::RemoteConnectionOptions options {
+		isWsl ? remote::RemoteKind::Wsl : remote::RemoteKind::Ssh,
+		std::wstring(authority.substr(isWsl ? wsl.size() : ssh.size())), root.Path()
+	};
+
+	// Only "." can be removed lexically without following a possible symlink.
+	// Keep percent signs and backslashes literal, including in the workspace path.
+	const bool absolute = file.starts_with(L'/');
+	if (absolute) file.remove_prefix(1);
+	std::wstring normalized;
+	while (!file.empty()) {
+		const auto slash = file.find(L'/');
+		const auto part = file.substr(0, slash);
+		if (part.empty() || part == L"..") return std::nullopt;
+		if (part != L".") {
+			if (!normalized.empty()) normalized.push_back(L'/');
+			normalized.append(part);
+		}
+		if (slash == std::wstring_view::npos) break;
+		file.remove_prefix(slash + 1);
+	}
+	std::wstring_view relative = normalized;
+	if (absolute && root.Path() != L"/") {
+		if (!root.Path().starts_with(L'/')) return std::nullopt;
+		const auto folder = std::wstring_view(root.Path()).substr(1);
+		if (!relative.starts_with(folder) || relative.size() <= folder.size()
+			|| relative[folder.size()] != L'/') return std::nullopt;
+		relative.remove_prefix(folder.size() + 1);
+	}
+	if (relative.empty()) return std::nullopt;
+	return remote::RemoteFileUri(options, relative);
+}
+
+ProblemMatcherLookupResult BuiltinProblemMatchers::Resolve(const std::wstring_view name, const bool remotePty)
 {
 	ProblemMatcherDefinition definition;
 	definition.defaultSeverity = problems::EMarkerSeverity::Error;
@@ -208,7 +261,9 @@ ProblemMatcherLookupResult BuiltinProblemMatchers::Resolve(const std::wstring_vi
 		// relative to the workspace folder.
 		definition.fileLocation = EProblemMatcherFileLocation::Relative;
 		ProblemMatcherPattern pattern;
-		pattern.regexp = LR"(^(.*?):(\d+):(\d+):\s*(warning|error)\s*:\s*(.*)$)";
+		pattern.regexp = remotePty
+			? LR"(^(.*?):(\d+):(\d+):\s*(?:fatal )?(warning|error)\s*:\s*(.*)$)"
+			: LR"(^(.*?):(\d+):(\d+):\s*(warning|error)\s*:\s*(.*)$)";
 		pattern.file = 1;
 		pattern.line = 2;
 		pattern.column = 3;
@@ -224,7 +279,9 @@ ProblemMatcherLookupResult BuiltinProblemMatchers::Resolve(const std::wstring_vi
 		// Upstream's tsc matcher resolves files relative to the workspace folder.
 		definition.fileLocation = EProblemMatcherFileLocation::Relative;
 		ProblemMatcherPattern pattern;
-		pattern.regexp = LR"(^(.*?)\((\d+),(\d+)\):\s*(error|warning)\s+(TS\d+)\s*:\s*(.*)$)";
+		pattern.regexp = remotePty
+			? LR"(^(.*?)[(:](\d+)[,:](\d+)(?:\):|\s+-)\s*(error|warning)\s+(TS\d+)\s*:\s*(.*)$)"
+			: LR"(^(.*?)\((\d+),(\d+)\):\s*(error|warning)\s+(TS\d+)\s*:\s*(.*)$)";
 		pattern.file = 1;
 		pattern.line = 2;
 		pattern.column = 3;
@@ -329,7 +386,8 @@ ProblemMatchOutcome ProblemMatcherEngine::ProcessOutputLines(
 				if (!value) return emitFieldError(EProblemMatchStatus::InvalidLineOrColumnValue, lineIndex);
 				state.line = value;
 			}
-			if (fieldDefinition.column) {
+			if (fieldDefinition.column && (match[*fieldDefinition.column].matched
+				|| !context.workspaceRoot || context.workspaceRoot->Scheme() != L"vscode-remote")) {
 				const auto value = ParsePositiveInteger(captured(*fieldDefinition.column));
 				if (!value) return emitFieldError(EProblemMatchStatus::InvalidLineOrColumnValue, lineIndex);
 				state.column = value;
@@ -376,7 +434,7 @@ ProblemMatchOutcome ProblemMatcherEngine::ProcessOutputLines(
 						return emitFieldError(EProblemMatchStatus::MaximumMarkersExceeded, lineIndex);
 					}
 
-					const auto key = platform::uri::UriIdentityService::MakeComparisonKey(*state.fileUri);
+					const auto key = problems::MarkerService::ResourceKey(*state.fileUri);
 					auto found = grouped.find(key);
 					if (found == grouped.end()) {
 						// `platform::uri::Uri` has no default constructor, so the request is
@@ -412,9 +470,8 @@ ProblemMatchOutcome ProblemMatcherEngine::ProcessOutputLines(
 	for (auto& [key, request] : grouped) {
 		outcome.replacements.push_back(std::move(request));
 	}
-	// `MakeComparisonKey` is an identity key, not a sort key: it is
-	// length-prefixed, so ordering by it would order resources by path
-	// length. Order the emitted requests by their canonical URI instead,
+	// ResourceKey can be length-prefixed and is not a sort key.
+	// Order the emitted requests by their canonical URI instead,
 	// which is both deterministic and the order a reader expects.
 	std::sort(outcome.replacements.begin(), outcome.replacements.end(),
 		[](const problems::ReplaceMarkersRequest& left, const problems::ReplaceMarkersRequest& right) {

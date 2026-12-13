@@ -8,7 +8,11 @@
 #include <map>
 #include <utility>
 
+class CDiffSurface;
+namespace theme { struct ThemePalette; }
 namespace workbench::editor {
+
+class SenpTextResourceView;
 
 struct SenpReadonlySurfaceCommands final {
 	std::function<bool()> copy;
@@ -30,8 +34,8 @@ enum class SenpReadonlyCommandStatus : std::uint8_t {
 };
 
 //! Window composition for the existing Editor Core group and retained SENP HWNDs.
-//! The controller owns input registrations and native projection, but borrows every
-//! surface. A publisher must keep a surface alive until `closed` runs or Remove
+//! The controller owns input registrations, Git snapshots and native projection.
+//! A SENP publisher must keep its borrowed surface alive until `closed` runs or Remove
 //! succeeds. All methods are UI-thread-only and every recognized command is terminal.
 class SenpReadonlyEditorController final {
 public:
@@ -43,6 +47,22 @@ public:
 	[[nodiscard]] SenpReadonlyOpenResult Open(SenpReadonlyScope scope,
 		std::wstring resourceId, std::wstring title, HWND surface, HWND focus,
 		SenpReadonlySurfaceCommands commands);
+	//! The SCM composition owner has resolved and read this exact immutable snapshot.
+	[[nodiscard]] SenpReadonlyStatus OpenGit(HWND parent, std::wstring resourceUri, std::wstring title,
+		std::wstring_view text, const theme::ThemePalette& palette, unsigned int dpi,
+		std::function<bool(std::wstring_view)> copy = {});
+	//! One retained side-by-side comparison, independent of the window's
+	//! transient local staging surface. Each ordered endpoint pair has its own identity.
+	//! The frame prepares the native tab before transferring it to the controller.
+	[[nodiscard]] SenpReadonlyStatus OpenGitDiff(std::wstring resourceUri, std::shared_ptr<CDiffSurface> view);
+	[[nodiscard]] bool HandleGitDiffKey(std::string_view inputId, std::uint32_t key, bool extend, bool control);
+	[[nodiscard]] bool IsGitActive() const { return m_workbench.IsGitActive(); }
+	[[nodiscard]] bool IsGitDiff(std::string_view inputId) const noexcept
+	{
+		const auto found = m_surfaces.find(inputId);
+		return found != m_surfaces.end() && found->second.m_diff != nullptr;
+	}
+	void SetGitStyle(const theme::ThemePalette& palette, unsigned int dpi);
 	[[nodiscard]] SenpReadonlyStatus Show(std::string_view inputId, bool focus = true);
 	[[nodiscard]] SenpReadonlyStatus Close(std::string_view inputId) noexcept;
 	[[nodiscard]] SenpReadonlyStatus Revoke(const SenpReadonlyScope& scope) noexcept;
@@ -62,13 +82,17 @@ public:
 private:
 	class Surface final {
 	public:
-		Surface(HWND window, SenpReadonlySurfaceCommands commands)
-			: m_window(window), m_commands(std::move(commands)) {}
+		Surface(HWND window, SenpReadonlySurfaceCommands commands, std::shared_ptr<SenpTextResourceView> snapshot = {})
+			: m_window(window), m_commands(std::move(commands)), m_snapshot(std::move(snapshot)) {}
 	private:
 		friend class SenpReadonlyEditorController;
 		HWND m_window{};
 		SenpReadonlySurfaceCommands m_commands;
+		std::shared_ptr<SenpTextResourceView> m_snapshot;
+		std::shared_ptr<CDiffSurface> m_diff;
 	};
+	[[nodiscard]] SenpReadonlyOpenResult BindInput(SenpReadonlyOpenResult result, Surface surface, HWND focus);
+	[[nodiscard]] SenpReadonlyStatus PresentGitInput(SenpReadonlyOpenResult registration);
 	void EnsureLegacyBinding() noexcept;
 	void RetireMissingSurfaces() noexcept;
 	[[nodiscard]] bool ReleaseSurface(std::map<std::string, Surface, std::less<>>::iterator) noexcept;

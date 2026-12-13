@@ -6,6 +6,7 @@
 #include "StdAfx.h"
 
 #include "workbench/recent/RecentlyOpenedWorkspaceService.h"
+#include "workbench/projects/RemoteProjectCatalogIdentity.h"
 
 #include <sakura/serialization/JsoncDocument.h>
 
@@ -132,6 +133,13 @@ std::optional<ERecentlyOpenedWorkspaceKind> ParseKind(std::wstring_view value) n
 	return std::nullopt;
 }
 
+std::optional<RecentlyOpenedWorkspaceEntry> NormalizeForStorage(RecentlyOpenedWorkspaceEntry entry)
+{
+	if (!project_catalog::ValidBinding(entry.uri, entry.remoteIdentity,
+		entry.kind == ERecentlyOpenedWorkspaceKind::Workspace)) return std::nullopt;
+	return CRecentlyOpenedWorkspaceService::Normalize(std::move(entry));
+}
+
 } // namespace
 
 CRecentlyOpenedWorkspaceService::CRecentlyOpenedWorkspaceService(std::unique_ptr<IRecentlyOpenedWorkspaceStore> store) noexcept :
@@ -141,10 +149,12 @@ CRecentlyOpenedWorkspaceService::CRecentlyOpenedWorkspaceService(std::unique_ptr
 
 RecentlyOpenedWorkspaceResult CRecentlyOpenedWorkspaceService::Load()
 {
+	m_failedLoad = true;
 	if (!m_store) return { ERecentlyOpenedWorkspaceOutcome::Failed, "recent workspace store is not configured" };
 	const auto loaded = m_store->Load();
 	if (loaded.status == ERecentlyOpenedWorkspaceStoreLoadStatus::NotFound) {
 		m_entries.clear();
+		m_failedLoad = false;
 		return { ERecentlyOpenedWorkspaceOutcome::Succeeded, {} };
 	}
 	if (loaded.status != ERecentlyOpenedWorkspaceStoreLoadStatus::Succeeded || !loaded.payload) {
@@ -155,6 +165,7 @@ RecentlyOpenedWorkspaceResult CRecentlyOpenedWorkspaceService::Load()
 	const auto decoded = Decode(*loaded.payload, diagnostic);
 	if (!decoded) return { ERecentlyOpenedWorkspaceOutcome::Failed, std::move(diagnostic) };
 	m_entries = *decoded;
+	m_failedLoad = false;
 	return { ERecentlyOpenedWorkspaceOutcome::Succeeded, std::move(diagnostic) };
 }
 
@@ -165,14 +176,19 @@ std::vector<RecentlyOpenedWorkspaceEntry> CRecentlyOpenedWorkspaceService::Snaps
 
 RecentlyOpenedWorkspaceResult CRecentlyOpenedWorkspaceService::RecordSuccessfulOpen(RecentlyOpenedWorkspaceEntry entry)
 {
-	const auto normalized = Normalize(std::move(entry));
+	const auto normalized = NormalizeForStorage(std::move(entry));
 	if (!normalized) return { ERecentlyOpenedWorkspaceOutcome::Failed, "recent workspace entry is invalid" };
 	for (int attempt = 0; attempt < 2; ++attempt) {
 		std::vector<RecentlyOpenedWorkspaceEntry> next;
 		next.reserve(kMaximumRecentlyOpenedWorkspaces);
 		next.push_back(*normalized);
 		for (const auto& current : m_entries) {
-			if (!SameIdentity(current.uri, normalized->uri) && next.size() < kMaximumRecentlyOpenedWorkspaces) next.push_back(current);
+			if (project_catalog::SameAccount(current, *normalized)) {
+				if (current.remoteIdentity != normalized->remoteIdentity) {
+					return { ERecentlyOpenedWorkspaceOutcome::Failed, "recent workspace binding changed" };
+				}
+				if (!next.front().label) next.front().label = current.label;
+			} else if (next.size() < kMaximumRecentlyOpenedWorkspaces) next.push_back(current);
 		}
 		const auto saved = SaveEntries(next);
 		if (saved.status == ERecentlyOpenedWorkspaceStoreSaveStatus::Succeeded) {
@@ -194,13 +210,18 @@ RecentlyOpenedWorkspaceResult CRecentlyOpenedWorkspaceService::RecordSuccessfulO
 
 RecentlyOpenedWorkspaceResult CRecentlyOpenedWorkspaceService::RemoveConfirmedNotFound(const platform::uri::Uri& uri)
 {
+	if (uri.Scheme() == L"vscode-remote") {
+		return { ERecentlyOpenedWorkspaceOutcome::Failed, "remote entries require explicit removal" };
+	}
 	const auto canonical = CanonicalizeUri(uri);
 	if (!canonical) return { ERecentlyOpenedWorkspaceOutcome::Failed, "recent workspace URI is invalid" };
 	for (int attempt = 0; attempt < 2; ++attempt) {
 		std::vector<RecentlyOpenedWorkspaceEntry> next;
 		next.reserve(m_entries.size());
 		for (const auto& current : m_entries) {
-			if (!SameIdentity(current.uri, *canonical)) next.push_back(current);
+			if (current.remoteIdentity || !platform::uri::UriIdentityService::IsEqual(current.uri, *canonical)) {
+				next.push_back(current);
+			}
 		}
 		if (next.size() == m_entries.size()) return { ERecentlyOpenedWorkspaceOutcome::Succeeded, "recent workspace entry was absent" };
 		const auto saved = SaveEntries(next);
@@ -256,11 +277,6 @@ bool CRecentlyOpenedWorkspaceService::IsValidLabel(const std::optional<std::wstr
 	return !label || (!label->empty() && label->size() <= kMaximumLabelCharacters && IsWellFormedUtf16(*label));
 }
 
-bool CRecentlyOpenedWorkspaceService::SameIdentity(const platform::uri::Uri& left, const platform::uri::Uri& right) noexcept
-{
-	return platform::uri::UriIdentityService::IsEqual(left, right);
-}
-
 std::optional<std::vector<RecentlyOpenedWorkspaceEntry>> CRecentlyOpenedWorkspaceService::Decode(
 	std::string_view payload, std::string& diagnostic)
 {
@@ -277,9 +293,9 @@ std::optional<std::vector<RecentlyOpenedWorkspaceEntry>> CRecentlyOpenedWorkspac
 	if (!root) { diagnostic = "recent workspace payload root is not an object"; return std::nullopt; }
 	const auto version = root->find(L"version");
 	const auto entries = root->find(L"entries");
-	if (version == root->end() || entries == root->end()
-		|| std::get_if<std::int64_t>(&version->second.Value()) == nullptr
-		|| *std::get_if<std::int64_t>(&version->second.Value()) != kRecentlyOpenedWorkspaceSchemaVersion) {
+	const auto* versionValue = version == root->end() ? nullptr : std::get_if<std::int64_t>(&version->second.Value());
+	if (entries == root->end() || !versionValue
+		|| (*versionValue != 1 && *versionValue != kRecentlyOpenedWorkspaceSchemaVersion)) {
 		diagnostic = "recent workspace payload has an unsupported schema";
 		return std::nullopt;
 	}
@@ -302,24 +318,35 @@ std::optional<std::vector<RecentlyOpenedWorkspaceEntry>> CRecentlyOpenedWorkspac
 		std::optional<std::wstring> label;
 		if (object->contains(L"label")) label = StringMember(*object, L"label");
 		if (!parsedKind || !parsedUri || (object->contains(L"label") && !label)) { ignored = true; continue; }
-		auto entry = Normalize({ *parsedKind, std::move(*parsedUri.value), std::move(label) });
+		std::optional<remote::RemoteProjectIdentity> binding;
+		if (!project_catalog::DecodeBinding(*versionValue, *object, *parsedUri.value, *uriText, binding)) {
+			ignored = true;
+			continue;
+		}
+		auto entry = NormalizeForStorage({ *parsedKind, std::move(*parsedUri.value), std::move(label), std::move(binding) });
 		if (!entry) { ignored = true; continue; }
-		if (std::ranges::any_of(result, [&entry](const auto& existing) { return SameIdentity(existing.uri, entry->uri); })) {
+		if (std::ranges::any_of(result, [&entry](const auto& existing) {
+			return project_catalog::SameAccount(existing, *entry);
+		})) {
 			ignored = true;
 			continue;
 		}
 		result.push_back(std::move(*entry));
 	}
 	if (ignored) diagnostic = "recent workspace payload contained invalid entries";
+	if (ignored && *versionValue != 1) return std::nullopt;
 	return result;
 }
 
 std::optional<std::string> CRecentlyOpenedWorkspaceService::Encode(const std::vector<RecentlyOpenedWorkspaceEntry>& entries)
 {
 	if (entries.size() > kMaximumRecentlyOpenedWorkspaces) return std::nullopt;
-	std::string result = "{\"version\":1,\"entries\":[";
+	const bool hasRemote = std::ranges::any_of(entries, [](const auto& entry) {
+		return entry.remoteIdentity.has_value();
+	});
+	std::string result = hasRemote ? "{\"version\":2,\"entries\":[" : "{\"version\":1,\"entries\":[";
 	for (std::size_t index = 0; index < entries.size(); ++index) {
-		const auto normalized = Normalize(entries[index]);
+		const auto normalized = NormalizeForStorage(entries[index]);
 		if (!normalized) return std::nullopt;
 		const auto uri = QuoteJson(normalized->uri.ToString());
 		if (!uri) return std::nullopt;
@@ -334,6 +361,8 @@ std::optional<std::string> CRecentlyOpenedWorkspaceService::Encode(const std::ve
 			result += ",\"label\":";
 			result += *label;
 		}
+		if (normalized->remoteIdentity
+			&& !project_catalog::AppendBinding(result, *normalized->remoteIdentity, QuoteJson)) return std::nullopt;
 		result.push_back('}');
 		if (result.size() > kMaximumPayloadBytes) return std::nullopt;
 	}
@@ -345,6 +374,7 @@ RecentlyOpenedWorkspaceStoreSaveResult CRecentlyOpenedWorkspaceService::SaveEntr
 	const std::vector<RecentlyOpenedWorkspaceEntry>& entries)
 {
 	if (!m_store) return { ERecentlyOpenedWorkspaceStoreSaveStatus::Failed, "recent workspace store is not configured" };
+	if (m_failedLoad) return { ERecentlyOpenedWorkspaceStoreSaveStatus::Failed, "recent workspace load failed" };
 	const auto payload = Encode(entries);
 	if (!payload) return { ERecentlyOpenedWorkspaceStoreSaveStatus::Failed, "recent workspace payload could not be encoded" };
 	return m_store->Save(*payload);

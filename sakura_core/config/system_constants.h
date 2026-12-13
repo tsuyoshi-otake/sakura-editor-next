@@ -773,4 +773,8 @@ enum e_PM_SETCARETPOS_SELECTSTATE {
 #define MYWM_WORKBENCH_UPDATE_STATE_CHANGED (WM_APP+244)
 //! The GitHub repository status (name / visibility) was resolved; the UI thread must re-read it.
 #define MYWM_WORKBENCH_REPOSITORY_STATUS_CHANGED (WM_APP+245)
+//! Save one dirty native input. wParam = merged tab group, lParam = target process ID.
+#define MYWM_WORKBENCH_SAVE_DIRTY (WM_APP+246)
+//! No payload. Consume a verified, one-shot remote close after session dispatch.
+#define MYWM_WORKBENCH_RESUME_REMOTE_CLOSE (WM_APP+247)
 #endif /* SAKURA_SYSTEM_CONSTANTS_DACC287C_DAC4_4FC7_8AEC_8DB5BE6BFB8B_H_ */

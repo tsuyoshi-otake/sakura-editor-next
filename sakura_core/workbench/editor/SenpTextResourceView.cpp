@@ -47,6 +47,7 @@ bool CopyUnicode(HWND owner, std::wstring_view text)
 struct SenpTextResourceView::Impl {
 	TextResourceScope scope;
 	std::wstring handle;
+	std::wstring snapshotTitle;
 	CopySink copy;
 	SenpTextResourceDecoder decoder;
 	HMODULE richEdit{};
@@ -66,6 +67,17 @@ struct SenpTextResourceView::Impl {
 	Impl(TextResourceScope scopeValue, std::wstring handleValue, CopySink copyValue)
 		: scope(std::move(scopeValue)), handle(std::move(handleValue)), copy(std::move(copyValue)) {
 		if (handle.empty() || handle.size() > 512) throw std::invalid_argument("A text view requires a bounded resource handle.");
+	}
+	Impl(std::wstring title, CopySink copyValue) : snapshotTitle(std::move(title)), copy(std::move(copyValue)) {
+		if (snapshotTitle.empty()) throw std::invalid_argument("A snapshot requires a title.");
+	}
+	std::wstring Title() const {
+		return snapshotTitle.empty() ? Localized(STR_WORKBENCH_LOG_READ_ONLY, L"Read-only log") : snapshotTitle;
+	}
+	std::wstring Placeholder() const {
+		return snapshotTitle.empty()
+			? Localized(STR_WORKBENCH_LOG_FIND_PLACEHOLDER, L"Find in log (Enter / Shift+Enter)")
+			: Localized(STR_WORKBENCH_DOCUMENT_FIND_PLACEHOLDER, L"Find in document (Enter / Shift+Enter)");
 	}
 	~Impl() { Close(); if (richEdit) ::FreeLibrary(richEdit); }
 	int Scale(int value) const noexcept { return ::MulDiv(value, dpi, 96); }
@@ -95,7 +107,8 @@ struct SenpTextResourceView::Impl {
 		if (!status) return;
 		if (message) feedbackResource = message;
 		std::wstring sourceStatus;
-		switch (state) {
+		if (!snapshotTitle.empty()) sourceStatus = snapshotTitle;
+		else switch (state) {
 		case TextResourceState::Loading: sourceStatus = Localized(STR_WORKBENCH_LOG_LOADING, L"Loading log..."); break;
 		case TextResourceState::Complete: sourceStatus = characters ? Localized(STR_WORKBENCH_LOG_READ_ONLY, L"Read-only log") : Localized(STR_WORKBENCH_LOG_EMPTY, L"The log is empty."); break;
 		case TextResourceState::Partial: sourceStatus = end == TextResourceEnd::LimitExceeded ? Localized(STR_WORKBENCH_LOG_PARTIAL_LIMIT, L"Partial log: the size limit was reached.")
@@ -190,17 +203,19 @@ struct SenpTextResourceView::Impl {
 		if (::SendMessageW(text, EM_FINDTEXTEXW, flags, reinterpret_cast<LPARAM>(&request)) < 0) {
 			request.chrg = previous ? CHARRANGE{ static_cast<LONG>(characters), selected.cpMin } : CHARRANGE{ 0, selected.cpMax };
 			if (::SendMessageW(text, EM_FINDTEXTEXW, flags, reinterpret_cast<LPARAM>(&request)) < 0) {
-				Status(STR_WORKBENCH_LOG_FIND_NO_RESULTS); return SenpTextFindResult::NotFound;
+				Status(snapshotTitle.empty() ? STR_WORKBENCH_LOG_FIND_NO_RESULTS : STR_WORKBENCH_DOCUMENT_FIND_NO_RESULTS);
+				return SenpTextFindResult::NotFound;
 			}
 			wrapped = true;
 		}
 		::SendMessageW(text, EM_EXSETSEL, 0, reinterpret_cast<LPARAM>(&request.chrgText)); ::SendMessageW(text, EM_SCROLLCARET, 0, 0);
 		UpdateScrollbars();
-		Status(wrapped ? STR_WORKBENCH_LOG_FIND_WRAPPED : STR_WORKBENCH_LOG_FIND_MATCH);
+		if (snapshotTitle.empty()) Status(wrapped ? STR_WORKBENCH_LOG_FIND_WRAPPED : STR_WORKBENCH_LOG_FIND_MATCH);
+		else Status(wrapped ? STR_WORKBENCH_DOCUMENT_FIND_WRAPPED : STR_WORKBENCH_DOCUMENT_FIND_MATCH);
 		return wrapped ? SenpTextFindResult::Wrapped : SenpTextFindResult::Found;
 	}
-	void FindCurrent(bool previous) {
-		wchar_t value[1025]{}; ::GetWindowTextW(query, value, 1025); (void)Find(value, previous, false);
+	SenpTextFindResult FindCurrent(bool previous) {
+		wchar_t value[1025]{}; ::GetWindowTextW(query, value, 1025); return Find(value, previous, false);
 	}
 	static LRESULT CALLBACK ChildProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR context) {
 		auto& self = *reinterpret_cast<Impl*>(context);
@@ -267,6 +282,7 @@ struct SenpTextResourceView::Impl {
 	}
 	SenpTextViewResult Apply(const TextResourceScope& current, const TextResourceChunk& chunk) {
 		if (closed || !text) return SenpTextViewResult::Closed;
+		if (!snapshotTitle.empty()) return SenpTextViewResult::Invalid;
 		if (current != scope || chunk.handle != handle || chunk.revision != scope.revision) return SenpTextViewResult::Stale;
 		if (chunk.result == TextResourceResult::Expired && chunk.state == TextResourceState::Expired
 			&& chunk.end == TextResourceEnd::Revoked && chunk.bytes.empty() && chunk.length == 0) { Expire(); return SenpTextViewResult::Applied; }
@@ -313,6 +329,8 @@ struct SenpTextResourceView::Impl {
 
 SenpTextResourceView::SenpTextResourceView(TextResourceScope scope, std::wstring handle, CopySink copy)
 	: m_impl(std::make_unique<Impl>(std::move(scope), std::move(handle), std::move(copy))) {}
+SenpTextResourceView::SenpTextResourceView(std::wstring snapshotTitle, CopySink copy)
+	: m_impl(std::make_unique<Impl>(std::move(snapshotTitle), std::move(copy))) {}
 SenpTextResourceView::~SenpTextResourceView() = default;
 bool SenpTextResourceView::Create(HWND parent)
 {
@@ -320,7 +338,7 @@ bool SenpTextResourceView::Create(HWND parent)
 	if (self.closed || self.root || !::IsWindow(parent)) return false;
 	self.richEdit = ::LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 	if (!self.richEdit) { self.Close(); return false; }
-	const auto title = Localized(STR_WORKBENCH_LOG_READ_ONLY, L"Read-only log");
+	const auto title = self.Title();
 	self.root = ::CreateWindowExW(WS_EX_CONTROLPARENT, L"STATIC", title.c_str(), WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
 		0, 0, 1, 1, parent, nullptr, ::GetModuleHandleW(nullptr), nullptr);
 	if (!self.root || !::SetWindowSubclass(self.root, Impl::RootProcedure, 1, reinterpret_cast<DWORD_PTR>(&self))) { self.Close(); return false; }
@@ -338,12 +356,45 @@ bool SenpTextResourceView::Create(HWND parent)
 	::SendMessageW(self.text, EM_SETEVENTMASK, 0, ENM_REQUESTRESIZE);
 	::SendMessageW(self.text, EM_SHOWSCROLLBAR, SB_VERT, FALSE); ::SendMessageW(self.text, EM_SHOWSCROLLBAR, SB_HORZ, FALSE);
 	::SendMessageW(self.query, EM_LIMITTEXT, 1024, 0);
-	const auto placeholder = Localized(STR_WORKBENCH_LOG_FIND_PLACEHOLDER, L"Find in log (Enter / Shift+Enter)");
+	const auto placeholder = self.Placeholder();
 	::SendMessageW(self.query, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(placeholder.c_str()));
 	if (!self.verticalScrollbar.Create(self.root, self.text, [&self](int position) { self.ScrollTo(position, false); }, controls::OverlayScrollbarSource::ExplicitModel)
 		|| !self.horizontalScrollbar.Create(self.root, self.text, [&self](int position) { self.ScrollTo(position, true); },
 			controls::OverlayScrollbarSource::ExplicitModel, controls::OverlayScrollbarOrientation::Horizontal)) { self.Close(); return false; }
 	SetStyle(self.palette, self.dpi); self.Status(); self.LayoutChildren(); return !self.closed;
+}
+bool SenpTextResourceView::LoadSnapshot(std::wstring_view value)
+{
+	auto& self = *m_impl;
+	if (!self.text || self.closed || self.snapshotTitle.empty() || self.state != TextResourceState::Loading
+		|| value.size() > SenpTextResourceStore::kResourceBytes || value.find(L'\0') != std::wstring_view::npos) return false;
+	// Rich Edit indexes a paragraph separator as one CR. Supply those indices
+	// directly so mixed line endings cannot skew selection, search or copy.
+	if (value.starts_with(L'\ufeff')) value.remove_prefix(1);
+	std::wstring normalized;
+	normalized.reserve(value.size());
+	for (std::size_t i = 0; i < value.size(); ++i) {
+		if (value[i] == L'\r' && i + 1 < value.size() && value[i + 1] == L'\n') ++i;
+		normalized.push_back(value[i] == L'\n' ? L'\r' : value[i]);
+	}
+	self.nativeFailure = false;
+	::SendMessageW(self.text, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(normalized.c_str()));
+	GETTEXTLENGTHEX length{ GTL_NUMCHARS | GTL_PRECISE, 1200 };
+	if (!self.text || self.nativeFailure ||
+		::SendMessageW(self.text, EM_GETTEXTLENGTHEX, reinterpret_cast<WPARAM>(&length), 0)
+			!= static_cast<LRESULT>(normalized.size())) {
+		self.Close();
+		return false;
+	}
+	self.characters = normalized.size();
+	self.state = TextResourceState::Complete;
+	self.end = TextResourceEnd::Complete;
+	::SendMessageW(self.text, EM_SETMODIFY, FALSE, 0);
+	::SendMessageW(self.text, EM_SETSEL, 0, 0);
+	::SendMessageW(self.text, EM_SCROLLCARET, 0, 0);
+	::SendMessageW(self.text, EM_REQUESTRESIZE, 0, 0);
+	self.UpdateScrollbars();
+	return !self.closed;
 }
 SenpTextViewResult SenpTextResourceView::Apply(const TextResourceScope& scope, const TextResourceChunk& chunk)
 {
@@ -382,14 +433,15 @@ void SenpTextResourceView::RefreshStrings() noexcept
 {
 	if (!m_impl || m_impl->closed) return;
 	try {
-		const auto title = Localized(STR_WORKBENCH_LOG_READ_ONLY, L"Read-only log");
-		const auto placeholder = Localized(STR_WORKBENCH_LOG_FIND_PLACEHOLDER, L"Find in log (Enter / Shift+Enter)");
+		const auto title = m_impl->Title();
+		const auto placeholder = m_impl->Placeholder();
 		if (m_impl->root) ::SetWindowTextW(m_impl->root, title.c_str());
 		if (m_impl->query) ::SendMessageW(m_impl->query, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(placeholder.c_str()));
 		m_impl->Status();
 	} catch (...) { m_impl->Close(); }
 }
 void SenpTextResourceView::ShowFind(bool visible) { m_impl->ShowFind(visible); }
+SenpTextFindResult SenpTextResourceView::FindCurrent(bool previous) { return m_impl->FindCurrent(previous); }
 SenpTextFindResult SenpTextResourceView::Find(std::wstring_view query, bool previous, bool matchCase)
 {
 	try { return m_impl->Find(query, previous, matchCase); } catch (...) { m_impl->Close(); return SenpTextFindResult::Closed; }

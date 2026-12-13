@@ -441,6 +441,63 @@ TEST(EditorCoreService, RejectsParsedResourceWhoseCanonicalComparisonKeyExceedsT
 		service.ResolveDocument(ResolveRequest("large-resource-operation", ResourceIdentity(L"file:///C:/workspace/bounded.txt"))).status);
 }
 
+TEST(EditorCoreService, RemoteSaveAsDistinguishesDriveLikePosixNamesAndReplaysOnlyTheSameTarget)
+{
+	EditorCoreService service;
+	const auto upper = ResourceIdentity(L"vscode-remote://wsl+Ubuntu/A:/doc");
+	const auto lower = ResourceIdentity(L"vscode-remote://wsl+Ubuntu/a:/doc");
+	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(OpenRequest("open", "input", upper)).status);
+	const auto replaced = service.ReplaceInputDocument(ReplaceRequest("save-as", "input", lower, 7, true, 1));
+	ASSERT_EQ(EEditorOperationStatus::Succeeded, replaced.status);
+	const auto snapshot = service.Snapshot();
+	ASSERT_EQ(1U, snapshot.documents.size());
+	EXPECT_EQ(L"resource:" + lower.resource->ToString(), snapshot.documents.front().documentKey);
+	EXPECT_TRUE(snapshot.documents.front().dirty);
+	EXPECT_EQ(7U, snapshot.documents.front().documentRevision);
+	ASSERT_EQ(1U, snapshot.group.inputs.size());
+	ASSERT_TRUE(snapshot.group.inputs.front().descriptor.documentIdentity.resource);
+	EXPECT_EQ(L"/a:/doc", snapshot.group.inputs.front().descriptor.documentIdentity.resource->Path());
+
+	const auto equivalent = ResourceIdentity(L"VSCODE-REMOTE://wsl+Ubuntu/%61%3A/doc");
+	const auto replay = service.ReplaceInputDocument(ReplaceRequest("save-as", "input", equivalent, 7, true, 1));
+	EXPECT_EQ(EEditorOperationStatus::Succeeded, replay.status);
+	EXPECT_TRUE(replay.replayed);
+	const auto conflict = service.ReplaceInputDocument(ReplaceRequest("save-as", "input", upper, 7, true, 1));
+	EXPECT_EQ(EEditorOperationReason::OperationIdConflict, conflict.reason);
+	EXPECT_EQ(snapshot.revision, service.Snapshot().revision);
+}
+
+TEST(EditorCoreService, RemoteAuthorityCaseIsExactAndLocalWindowsAliasesStillShareADocument)
+{
+	EditorCoreService service;
+	const auto first = ResourceIdentity(L"vscode-remote://ssh-remote+Build/work/doc");
+	const auto second = ResourceIdentity(L"vscode-remote://ssh-remote+build/work/doc");
+	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(OpenRequest("one", "one", first)).status);
+	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(OpenRequest("two", "two", second)).status);
+	EXPECT_EQ(2U, service.Snapshot().documents.size());
+
+	const auto local = ResourceIdentity(L"file:///C:/Work/Doc");
+	const auto alias = ResourceIdentity(L"FILE://localhost/c:/work/doc");
+	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(OpenRequest("local", "local", local)).status);
+	ASSERT_EQ(EEditorOperationStatus::Succeeded, service.OpenResolvedInput(OpenRequest("alias", "alias", alias)).status);
+	EXPECT_EQ(3U, service.Snapshot().documents.size());
+}
+
+TEST(EditorCoreService, RejectsRemoteKeyThatExceedsTheBoundAfterPercentEncoding)
+{
+	std::wstring uri = L"vscode-remote://wsl+Ubuntu/";
+	uri.append(kMaxEditorResourceComparisonKeyLength / 8, L'\u3042');
+	const auto identity = ResourceIdentity(uri.c_str());
+	ASSERT_TRUE(identity.IsValid());
+	std::wstring key;
+	EXPECT_FALSE(identity.TryComparisonKey(key));
+	EXPECT_TRUE(key.empty());
+	EditorCoreService service;
+	const auto result = service.ResolveDocument(ResolveRequest("oversized", identity));
+	EXPECT_EQ(EEditorOperationReason::DocumentNotResolved, result.reason);
+	EXPECT_TRUE(service.Snapshot().documents.empty());
+}
+
 TEST(EditorCoreService, ReplacesOneInputDocumentAtomicallyWithoutChangingItsOrderOrActiveSelection)
 {
 	EditorCoreService service;

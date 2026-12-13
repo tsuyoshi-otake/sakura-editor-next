@@ -18,6 +18,8 @@
 #include "debug/CRunningTimer.h"
 #include "_os/CClipboard.h"
 #include "parse/DetectIndentationStyle.h"
+#include "charset/charcode.h"
+#include <limits>
 
 CDocEditor::CDocEditor(CEditDoc* pcDoc)
 : m_pcDocRef(pcDoc)
@@ -206,6 +208,43 @@ void CDocEditAgent::AddLineStrX( const wchar_t* pData, int nDataLen )
 
 	//インスタンス設定
 	pDocLine->SetDocLineString(pData, nDataLen, GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol);
+}
+
+bool CDocEditAgent::AppendDecodedLines(std::wstring_view content, std::size_t maxLines)
+{
+	std::size_t count = 0;
+	const bool extendedEol = GetDllShareData().m_Common.m_sEdit.m_bEnableExtEol;
+	std::size_t lineStart = 0;
+	std::size_t index = 0;
+	while (index < content.size()) {
+		std::size_t delimiterLength = 0;
+		const wchar_t character = content[index];
+		if (character == WCODE::CR) {
+			delimiterLength = index + 1 < content.size() && content[index + 1] == WCODE::LF ? 2 : 1;
+		} else if (character == WCODE::LF
+			|| (extendedEol && (character == WCODE::NEL
+				|| character == WCODE::LS_ || character == WCODE::PS_))) {
+			delimiterLength = 1;
+		}
+		if (delimiterLength == 0) {
+			++index;
+			continue;
+		}
+
+		const std::size_t lineLength = index + delimiterLength - lineStart;
+		if (lineLength > static_cast<std::size_t>((std::numeric_limits<int>::max)())) return false;
+		if (maxLines && ++count > maxLines) return false;
+		AddLineStrX(content.data() + lineStart, static_cast<int>(lineLength));
+		index += delimiterLength;
+		lineStart = index;
+	}
+	if (lineStart < content.size()) {
+		const std::size_t lineLength = content.size() - lineStart;
+		if (lineLength > static_cast<std::size_t>((std::numeric_limits<int>::max)())) return false;
+		if (maxLines && ++count > maxLines) return false;
+		AddLineStrX(content.data() + lineStart, static_cast<int>(lineLength));
+	}
+	return true;
 }
 
 void CDocEditAgent::AddLineStrXMove(CNativeW* pcData)

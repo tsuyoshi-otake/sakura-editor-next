@@ -22,6 +22,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -65,6 +66,16 @@ ProjectEntry ProjectFolder(std::wstring path, std::optional<std::wstring> label 
 ProjectEntry ProjectWorkspace(std::wstring path, std::optional<std::wstring> label = std::nullopt)
 {
 	return { EProjectKind::Workspace, FileUri(std::move(path)), std::move(label) };
+}
+
+ProjectEntry RemoteProject(std::wstring target = L"DevBox", std::wstring path = L"/home/dev/App",
+	std::wstring user = L"alice", remote::RemoteKind kind = remote::RemoteKind::Ssh)
+{
+	const remote::RemoteConnectionOptions options{ kind, std::move(target), std::move(path) };
+	const auto uri = remote::RemoteFileUri(options).value();
+	return { EProjectKind::Folder, uri, std::nullopt,
+		remote::RemoteProjectIdentity{ options, uri.ToString(), std::move(user), 1000,
+			std::wstring(64, L'a'), 7, (std::numeric_limits<std::uint64_t>::max)() } };
 }
 
 class ScriptedProjectStore final : public IProjectCatalogStore {
@@ -310,6 +321,113 @@ TEST(ProjectCatalogService, PersistsStableEntriesSeparatelyFromRecentHistory)
 	EXPECT_EQ(L"Renamed", *snapshot[0].label);
 	ASSERT_EQ(2U, script->saved.size());
 	EXPECT_NE(std::string::npos, script->saved.back().find("Renamed"));
+}
+
+TEST(ProjectCatalogService, RemoteBindingsMigrateLocalEntriesAndPreserveExactTargetsAndOrder)
+{
+	auto store = std::make_unique<ScriptedProjectStore>();
+	auto* script = store.get();
+	script->load = { EProjectCatalogStoreLoadStatus::Succeeded,
+		R"({"version":1,"entries":[{"kind":"folder","uri":"file:///C:/Local","label":"Pinned"}]})", {} };
+	CProjectCatalogService service(std::move(store));
+	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Load().outcome);
+	const auto alice = RemoteProject();
+	const auto bob = RemoteProject(L"DevBox", L"/home/dev/App", L"bob");
+	const auto distro = RemoteProject(L"Ubuntu", L"/home/dev/App", L"alice", remote::RemoteKind::Wsl);
+	auto workspace = RemoteProject(L"DevBox", L"/home/dev/Team.code-workspace");
+	workspace.kind = EProjectKind::Workspace;
+	const std::vector<ProjectEntry> remotes{ alice, bob, RemoteProject(L"devbox"),
+		RemoteProject(L"DevBox", L"/home/dev/app"), distro, workspace };
+	for (const auto& entry : remotes) {
+		ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.RecordSuccessfulOpen(entry).outcome);
+	}
+	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.RecordSuccessfulOpen(alice).outcome);
+	ASSERT_FALSE(script->saved.empty());
+	const auto& payload = script->saved.back();
+	EXPECT_NE(std::string::npos, payload.find("\"version\":2"));
+	for (const auto key : { "password", "sessionId", "token", "privateKey", "target", "options" }) {
+		EXPECT_EQ(std::string::npos, payload.find(key));
+	}
+	script->load = { EProjectCatalogStoreLoadStatus::Succeeded, payload, {} };
+	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Load().outcome);
+	const auto loaded = service.Snapshot();
+	ASSERT_EQ(remotes.size() + 1, loaded.size());
+	EXPECT_EQ(L"Pinned", loaded.front().label);
+	for (std::size_t i = 0; i < remotes.size(); ++i) {
+		EXPECT_EQ(remotes[i].kind, loaded[i + 1].kind);
+		EXPECT_EQ(remotes[i].remoteIdentity, loaded[i + 1].remoteIdentity);
+		EXPECT_EQ(remotes[i].uri.ToString(), loaded[i + 1].uri.ToString());
+	}
+	EXPECT_NE(ProjectComparisonKey(alice), ProjectComparisonKey(bob));
+	EXPECT_NE(ProjectComparisonKey(alice), ProjectComparisonKey(remotes[2]));
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.Remove(alice.uri).outcome);
+	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Move(bob, alice).outcome);
+	EXPECT_EQ(bob.remoteIdentity, service.Snapshot()[1].remoteIdentity);
+	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Remove(alice).outcome);
+	EXPECT_EQ(remotes.size(), service.Snapshot().size());
+	EXPECT_EQ(bob.remoteIdentity, service.Snapshot()[1].remoteIdentity);
+}
+
+TEST(ProjectCatalogService, RemoteRebindingAndDamagedEvidenceNeverReplaceAcceptedProjects)
+{
+	auto store = std::make_unique<ScriptedProjectStore>();
+	auto* script = store.get();
+	CProjectCatalogService service(std::move(store));
+	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.Load().outcome);
+	const auto original = RemoteProject();
+	ASSERT_EQ(EProjectCatalogOutcome::Succeeded, service.RecordSuccessfulOpen(original).outcome);
+	auto replaced = original;
+	++replaced.remoteIdentity->device;
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(replaced).outcome);
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.Remove(replaced).outcome);
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.Move(replaced, std::nullopt).outcome);
+	replaced = original;
+	replaced.remoteIdentity->machineId.assign(64, L'b');
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(replaced).outcome);
+	replaced = original;
+	replaced.remoteIdentity->options.target = L"redirect";
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(replaced).outcome);
+	replaced = original;
+	replaced.remoteIdentity.reset();
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(replaced).outcome);
+	replaced = original;
+	replaced.uri = FileUri(L"C:\\local");
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(replaced).outcome);
+	ASSERT_EQ(1U, script->saved.size());
+	auto corrupt = script->saved.front();
+	const auto start = corrupt.find("\"binding\":{");
+	ASSERT_NE(std::string::npos, start);
+	corrupt.insert(start + std::string_view("\"binding\":{").size(), "\"unknown\":0,");
+	script->load = { EProjectCatalogStoreLoadStatus::Succeeded, corrupt, {} };
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.Load().outcome);
+	EXPECT_EQ(EProjectCatalogState::Unavailable, service.State());
+	EXPECT_EQ(EProjectCatalogOutcome::Failed, service.RecordSuccessfulOpen(ProjectFolder(L"C:\\ok")).outcome);
+	EXPECT_EQ(1U, script->saved.size());
+	ASSERT_EQ(1U, service.Snapshot().size());
+	EXPECT_EQ(original.remoteIdentity, service.Snapshot().front().remoteIdentity);
+}
+
+TEST(ProjectsModel, RemoteRowsRequireALiveMatchingBindingAndNeverDisplayLocalWorktrees)
+{
+	const std::vector<ProjectEntry> entries{
+		RemoteProject(), RemoteProject(L"DevBox", L"/home/dev/App", L"bob"),
+		RemoteProject(L"Ubuntu", L"/", L"alice", remote::RemoteKind::Wsl) };
+	const auto localWorktrees = Worktrees();
+	const auto offline = ProjectProjects(entries, {}, &localWorktrees, true);
+	ASSERT_EQ(3U, offline.rows.size());
+	EXPECT_FALSE(offline.currentProjectIndex);
+	EXPECT_EQ(L"App \u2014 SSH: DevBox (alice)", offline.rows[0].label);
+	EXPECT_EQ(L"/ \u2014 WSL: Ubuntu (alice)", offline.rows[2].label);
+	EXPECT_EQ(L"Disconnected", offline.rows[0].trailing);
+	const auto active = ProjectProjects(entries, {}, &localWorktrees, true, {}, {}, {}, {}, {}, {}, {},
+		entries[1].remoteIdentity);
+	ASSERT_EQ(3U, active.rows.size());
+	EXPECT_EQ(1U, active.currentProjectIndex);
+	EXPECT_EQ(L"Disconnected", active.rows[0].trailing);
+	EXPECT_TRUE(active.rows[1].trailing.empty());
+	auto changed = entries[1].remoteIdentity;
+	++changed->uid;
+	EXPECT_FALSE(CurrentProjectIndex(entries, {}, changed));
 }
 
 TEST(ProjectCatalogService, RemovesOnlyTheSavedProjectAndTreatsARepeatAsIdempotent)
@@ -1737,6 +1855,7 @@ struct CatalogReorderPage final {
 	std::vector<std::pair<std::wstring, std::optional<std::wstring>>> moves;
 	int activations = 0;
 	int catalogReads = 0;
+	int repositoryReads = 0;
 	bool failMoves = false;
 	HWND hostWindow = nullptr;
 	HWND list = nullptr;
@@ -1753,7 +1872,8 @@ struct CatalogReorderPage final {
 		};
 		options.workspace = [this] { return workspace; };
 		options.workspaceRoot = [] { return std::wstring{}; };
-		options.repositoryRoots = [](const ProjectEntry&) {
+		options.repositoryRoots = [this](const ProjectEntry&) {
+			++repositoryReads;
 			return std::optional(std::vector<std::wstring>{});
 		};
 		options.activateProject = [this](const ProjectEntry&, bool) {
@@ -1860,6 +1980,25 @@ struct CatalogReorderPage final {
 };
 
 } // namespace
+
+TEST(ProjectsPage, PassiveRemoteRowsNeverResolveRepositoryRootsOrActivateConnections)
+{
+	CatalogReorderPage fixture;
+	fixture.projects = { RemoteProject(),
+		RemoteProject(L"Ubuntu", L"/home/me/App", L"dev", remote::RemoteKind::Wsl),
+		RemoteProject(L"devbox", L"/home/dev/app") };
+	fixture.Open();
+	if (::testing::Test::HasFatalFailure()) return;
+	fixture.nativePage->RefreshProjectionStrings();
+	fixture.Rebuild();
+	const auto rows = ListBoxRows(fixture.list);
+	ASSERT_EQ(3U, rows.size());
+	EXPECT_NE(std::wstring::npos, rows[0].find(L"SSH: DevBox (alice)"));
+	EXPECT_NE(std::wstring::npos, rows[1].find(L"WSL: Ubuntu (dev)"));
+	EXPECT_NE(std::wstring::npos, rows[2].find(L"SSH: devbox (alice)"));
+	EXPECT_EQ(0, fixture.repositoryReads);
+	EXPECT_EQ(0, fixture.activations);
+}
 
 TEST(ProjectsPage, DragAndDropMovesTheProjectAndKeepsItSelected)
 {

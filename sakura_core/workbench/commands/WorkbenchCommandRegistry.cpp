@@ -8,6 +8,7 @@
 
 #include "workbench/commands/WorkbenchCommandRegistry.h"
 #include "workbench/commands/ExplorerCommandIds.h"
+#include "workbench/editor/EditorCommandIds.h"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,32 @@ namespace workbench::commands {
 namespace {
 
 const WorkbenchCommandOwner kBuiltinOwner{ "sakura.builtin", 1 };
+
+// The current executors for these commands consume local Win32 resources.
+// Scope them at registration so the palette and every dispatch surface agree.
+constexpr char kLocalWorkbenchReady[] = "workbenchReady && !remoteName";
+constexpr char kLinuxOrLocalReady[] = "workbenchReady && (!remoteName || remoteName == 'wsl' || remoteName == 'ssh-remote')";
+
+struct DebugCommandSpec {
+	std::string_view id;
+	std::string_view title;
+	std::string_view enablement;
+	std::uint32_t titleId{};
+};
+
+// F5 starts only when inactive, but the palette may launch another session.
+constexpr DebugCommandSpec kDebugCommands[] = {
+	{ editor::command_ids::ShowDebug, "View: Show Run and Debug", "workbenchReady", STR_WORKBENCH_COMMAND_DEBUG_VIEW },
+	{ editor::command_ids::ToggleDebugConsole, "View: Toggle Debug Console", "workbenchReady", STR_WORKBENCH_COMMAND_DEBUG_CONSOLE },
+	{ editor::command_ids::DebugStart, "Debug: Start Debugging",
+		"debugState == 'inactive' || debugState == 'running' || debugState == 'stopped'", STR_WORKBENCH_COMMAND_DEBUG_START },
+	{ editor::command_ids::DebugContinue, "Debug: Continue", "debugState == 'stopped'", STR_WORKBENCH_COMMAND_DEBUG_CONTINUE },
+	{ editor::command_ids::DebugStop, "Debug: Stop", "inDebugMode", STR_WORKBENCH_COMMAND_DEBUG_STOP },
+	{ editor::command_ids::DebugRestart, "Debug: Restart", "inDebugMode", STR_WORKBENCH_COMMAND_DEBUG_RESTART },
+	{ editor::command_ids::ToggleBreakpoint, "Debug: Toggle Breakpoint",
+		"editorHasActiveEditor && !isInDiffEditor", STR_WORKBENCH_COMMAND_DEBUG_BREAKPOINT },
+};
+
 //! Integer mirror of generated F_TOGGLE_LEFT_EXPLORER. Keep source/high-bit flags out of this pure boundary.
 constexpr std::int32_t kLegacyToggleLeftExplorerFunctionCode = 30991;
 //! Compatibility alias for user-assigned native shortcuts; no default chord.
@@ -271,7 +298,7 @@ WorkbenchCommandDescriptor MakeFileCommandDescriptor(
 WorkbenchCommandDescriptor MakeNewUntitledFileDescriptor()
 {
 	return MakeFileCommandDescriptor("workbench.action.files.newUntitledFile", "New Text File",
-		"workbenchReady", "workbenchReady", kLegacyNewUntitledFileFunctionCode);
+		kLocalWorkbenchReady, "workbenchReady", kLegacyNewUntitledFileFunctionCode);
 }
 
 WorkbenchCommandDescriptor MakeNewWindowDescriptor()
@@ -280,16 +307,16 @@ WorkbenchCommandDescriptor MakeNewWindowDescriptor()
 		"workbenchReady", "workbenchReady", kLegacyNewWindowFunctionCode);
 }
 
-WorkbenchCommandDescriptor MakeOpenFileDescriptor()
+WorkbenchCommandDescriptor MakeOpenFileDescriptor(bool hasLinuxPicker)
 {
 	return MakeFileCommandDescriptor("workbench.action.files.openFile", "Open File...",
-		"workbenchReady", "workbenchReady", kLegacyOpenFileFunctionCode);
+		hasLinuxPicker ? kLinuxOrLocalReady : kLocalWorkbenchReady, "workbenchReady", kLegacyOpenFileFunctionCode);
 }
 
 WorkbenchCommandDescriptor MakeOpenWorkspaceDescriptor()
 {
 	return MakeFileCommandDescriptor("workbench.action.openWorkspace", "Open Workspace from File...",
-		"workbenchReady", "workbenchReady", kLegacyOpenWorkspaceFunctionCode);
+		kLocalWorkbenchReady, "workbenchReady", kLegacyOpenWorkspaceFunctionCode);
 }
 
 WorkbenchCommandDescriptor MakeOpenRecentDescriptor()
@@ -298,7 +325,7 @@ WorkbenchCommandDescriptor MakeOpenRecentDescriptor()
 	// command. Keep the command enabled while the workbench is ready so that
 	// keyboard and menu execution reach that terminal.
 	return MakeFileCommandDescriptor("workbench.action.openRecent", "Open Recent",
-		"workbenchReady", "workbenchReady", kLegacyOpenRecentFunctionCode);
+		kLocalWorkbenchReady, "workbenchReady", kLegacyOpenRecentFunctionCode);
 }
 
 WorkbenchCommandDescriptor MakeClearRecentFilesDescriptor()
@@ -307,25 +334,25 @@ WorkbenchCommandDescriptor MakeClearRecentFilesDescriptor()
 	// enabled on an empty history, where it is a no-op success rather than a
 	// disabled command.
 	return MakeFileCommandDescriptor("workbench.action.clearRecentFiles", "Clear Recently Opened...",
-		"workbenchReady", "workbenchReady", kLegacyClearRecentFilesFunctionCode);
+		kLocalWorkbenchReady, "workbenchReady", kLegacyClearRecentFilesFunctionCode);
 }
 
 WorkbenchCommandDescriptor MakeAddRootFolderDescriptor()
 {
 	return MakeFileCommandDescriptor("workbench.action.addRootFolder", "Add Folder to Workspace...",
-		"workbenchReady", "workbenchReady", kLegacyAddRootFolderFunctionCode);
+		kLocalWorkbenchReady, "workbenchReady", kLegacyAddRootFolderFunctionCode);
 }
 
 WorkbenchCommandDescriptor MakeSaveWorkspaceAsDescriptor()
 {
 	return MakeFileCommandDescriptor("workbench.action.saveWorkspaceAs", "Save Workspace As...",
-		"workbenchReady", "workbenchReady", kLegacySaveWorkspaceAsFunctionCode);
+		kLocalWorkbenchReady, "workbenchReady", kLegacySaveWorkspaceAsFunctionCode);
 }
 
 WorkbenchCommandDescriptor MakeDuplicateWorkspaceDescriptor()
 {
 	return MakeFileCommandDescriptor("workbench.action.duplicateWorkspaceInNewWindow",
-		"Duplicate Workspace in New Window", "workbenchReady", "workbenchReady",
+		"Duplicate Workspace in New Window", kLocalWorkbenchReady, "workbenchReady",
 		kLegacyDuplicateWorkspaceFunctionCode);
 }
 
@@ -335,16 +362,32 @@ WorkbenchCommandDescriptor MakeSaveDescriptor()
 		"workbenchReady", "editorHasActiveEditor", kLegacySaveFunctionCode);
 }
 
-WorkbenchCommandDescriptor MakeSaveAsDescriptor()
+WorkbenchCommandDescriptor MakeSaveAsDescriptor(bool hasLinuxPicker)
 {
+	// VS Code's SAVE_FILE_AS_COMMAND_ID and Ctrl+Shift+S route to the same
+	// explicit Save As handler. The legacy alias uses this descriptor too.
 	return MakeFileCommandDescriptor("workbench.action.files.saveAs", "Save As...",
-		"workbenchReady", "editorHasActiveEditor", kLegacySaveAsFunctionCode);
+		hasLinuxPicker ? kLinuxOrLocalReady : kLocalWorkbenchReady,
+		"editorHasActiveEditor", kLegacySaveAsFunctionCode);
 }
 
 WorkbenchCommandDescriptor MakeSaveAllDescriptor()
 {
 	return MakeFileCommandDescriptor("workbench.action.files.saveAll", "Save All",
-		"workbenchReady", "editorHasActiveEditor", kLegacySaveAllFunctionCode);
+		"workbenchReady", "workbenchReady", kLegacySaveAllFunctionCode);
+}
+
+WorkbenchCommandDescriptor MakeRevertDescriptor()
+{
+	return {
+		"workbench.action.files.revert",
+		"Revert File",
+		kBuiltinOwner,
+		"workbenchReady",
+		"activeEditorCanRevert",
+		EWorkbenchCommandExecutorTarget::Editor,
+		{ { EWorkbenchCommandSurface::CommandPalette, "workbench.action.files.revert.palette", std::nullopt } },
+	};
 }
 
 WorkbenchCommandDescriptor MakeCloseActiveEditorDescriptor()
@@ -356,7 +399,7 @@ WorkbenchCommandDescriptor MakeCloseActiveEditorDescriptor()
 WorkbenchCommandDescriptor MakeCloseFolderDescriptor()
 {
 	return MakeFileCommandDescriptor("workbench.action.closeFolder", "Close Folder",
-		"workbenchReady", "workbenchState == 'folder' || workbenchState == 'workspace'",
+		"workbenchReady", "workbenchState == 'folder' || workbenchState == 'workspace' || remoteName",
 		kLegacyCloseFolderFunctionCode);
 }
 
@@ -431,7 +474,7 @@ WorkbenchCommandDescriptor MakeToggleStatusbarDescriptor()
 	};
 }
 
-WorkbenchCommandDescriptor MakeMarkdownPreviewDescriptor(
+WorkbenchCommandDescriptor MakeDocumentPreviewDescriptor(
 	std::string id, std::string title, bool hasDefaultKeybinding)
 {
 	const auto slotBase = id;
@@ -481,18 +524,17 @@ constexpr std::string_view kGitDiffEditorWhenClause = "gitOpenRepositoryCount !=
 //! a Command Palette slot would put an argument-taking internal command in a
 //! list where the user could invoke it with no arguments.
 //!
-//! The `when`/enablement clause is `workbenchReady` alone. Upstream imposes no
-//! context condition on these at all; this native registry has no
-//! unconditional clause, and `workbenchReady` is the weakest real one - it says
-//! the workbench exists, which is the actual prerequisite for opening anything.
+//! Upstream imposes no
+//! context condition on these at all. Local handlers stay gated. Only an
+//! explicitly bound Linux providers may handle vscode.open and vscode.diff remotely.
 //!
-WorkbenchCommandDescriptor MakeApiCommandDescriptor(std::string id, std::string title)
+WorkbenchCommandDescriptor MakeApiCommandDescriptor(std::string id, std::string title, bool linuxProvider = false)
 {
 	return {
 		std::move(id),
 		std::move(title),
 		kBuiltinOwner,
-		"workbenchReady",
+		linuxProvider ? kLinuxOrLocalReady : kLocalWorkbenchReady,
 		"workbenchReady",
 		EWorkbenchCommandExecutorTarget::Editor,
 		{},
@@ -502,12 +544,16 @@ WorkbenchCommandDescriptor MakeApiCommandDescriptor(std::string id, std::string 
 WorkbenchCommandDescriptor MakeGitDescriptor(std::string id, std::string title)
 {
 	const auto slot = id + ".palette";
+	// A remote refresh must be able to obtain the first provider snapshot.
+	// Other entries start local-only until a Linux executor is bound.
+	const bool refresh = id == "git.refresh";
+	const auto when = std::string(kGitRepositoryWhenClause) + (refresh ? " || remoteName" : " && !remoteName");
 	return {
 		std::move(id),
 		std::move(title),
 		kBuiltinOwner,
-		std::string(kGitRepositoryWhenClause),
-		std::string(kGitRepositoryWhenClause),
+		when,
+		refresh ? when : std::string(kGitRepositoryWhenClause),
 		EWorkbenchCommandExecutorTarget::Editor,
 		{
 			{ EWorkbenchCommandSurface::CommandPalette, slot, std::nullopt },
@@ -524,10 +570,9 @@ WorkbenchCommandDescriptor MakeGitDescriptor(std::string id, std::string title)
 //! gates `git.init` on `config.git.enabled && !git.missing &&
 //! !operationInProgress` and `git.clone` on `config.git.enabled &&
 //! !git.missing && remoteName != 'codespaces'`
-//! (`extensions/git/package.json`, `menus.commandPalette`) - none of those
-//! conjuncts are context keys this native provider publishes yet, so, like
-//! `MakeApiCommandDescriptor`, the clause carries `workbenchReady` alone
-//! rather than a fabricated conjunct. Unlike an API command, `git.init` and
+//! (`extensions/git/package.json`, `menus.commandPalette`). This provider
+//! currently creates repositories only on the local host. Like
+//! `MakeApiCommandDescriptor`, it requires an empty remoteName. `git.init` and
 //! `git.clone` are real Command Palette entries upstream, so they keep the
 //! Command Palette surface binding an API command deliberately omits.
 //!
@@ -538,7 +583,7 @@ WorkbenchCommandDescriptor MakeGitAlwaysAvailableDescriptor(std::string id, std:
 		std::move(id),
 		std::move(title),
 		kBuiltinOwner,
-		"workbenchReady",
+		kLocalWorkbenchReady,
 		"workbenchReady",
 		EWorkbenchCommandExecutorTarget::Editor,
 		{
@@ -555,7 +600,7 @@ WorkbenchCommandDescriptor MakeGitDiffEditorDescriptor(std::string id, std::stri
 		std::move(id),
 		std::move(title),
 		kBuiltinOwner,
-		std::string(kGitDiffEditorWhenClause),
+		std::string(kGitDiffEditorWhenClause) + " && !remoteName",
 		std::string(kGitDiffEditorWhenClause),
 		EWorkbenchCommandExecutorTarget::Editor,
 		{
@@ -592,10 +637,8 @@ enum class EExplorerCommandSurfaces : std::uint8_t {
 //! `filesExplorerFocus && foldersViewVisible && !inputFocus`, resource
 //! writability, and root/trash-capability negations
 //! (`fileActions.contribution.ts`). None of those conjuncts are context keys
-//! this native provider publishes yet, so, exactly as
-//! `MakeGitAlwaysAvailableDescriptor` documents for `git.init`/`git.clone`,
-//! the clause carries `workbenchReady` alone rather than a fabricated
-//! conjunct.
+//! this native provider publishes yet. These handlers require a local window
+//! because they resolve their operands through the Windows filesystem.
 //!
 WorkbenchCommandDescriptor MakeExplorerResourceDescriptor(
 	std::string id, std::string title, EExplorerCommandSurfaces surfaces)
@@ -612,7 +655,7 @@ WorkbenchCommandDescriptor MakeExplorerResourceDescriptor(
 		std::move(id),
 		std::move(title),
 		kBuiltinOwner,
-		"workbenchReady",
+		kLocalWorkbenchReady,
 		"workbenchReady",
 		EWorkbenchCommandExecutorTarget::Editor,
 		std::move(bindings),
@@ -717,6 +760,8 @@ WorkbenchCommandDescriptor MakeUpdateMenuDescriptor(
 WorkbenchCommandDescriptor MakeTerminalTargetCommandDescriptor(
 	std::string id, std::string title, bool terminalMenu, bool keybinding)
 {
+	// Rearranging existing terminals does not start a local task or shell.
+	const bool topology = id == kTerminalUnsplitCommandId || id == kTerminalJoinCommandId;
 	std::vector<WorkbenchCommandSurfaceBinding> bindings;
 	bindings.push_back({ EWorkbenchCommandSurface::CommandPalette, id + ".palette", std::nullopt });
 	if (terminalMenu) bindings.push_back({ EWorkbenchCommandSurface::Menu, id + ".menu", std::nullopt });
@@ -725,7 +770,7 @@ WorkbenchCommandDescriptor MakeTerminalTargetCommandDescriptor(
 		std::move(id),
 		std::move(title),
 		kBuiltinOwner,
-		"workbenchReady",
+		topology ? "workbenchReady" : kLocalWorkbenchReady,
 		"workbenchReady",
 		EWorkbenchCommandExecutorTarget::Terminal,
 		std::move(bindings),
@@ -738,6 +783,9 @@ std::uint32_t ResolveBuiltinWorkbenchCommandTitleResourceId(std::string_view com
 {
 	// This is presentation metadata only: the registry never loads language resources,
 	// so model-only callers still observe stable identifiers and fallback titles.
+	for (const auto& command : kDebugCommands) {
+		if (commandId == command.id) return command.titleId;
+	}
 	static constexpr std::pair<std::string_view, std::uint32_t> kTitles[] = {
 		{"workbench.action.toggleSidebarVisibility", STR_WORKBENCH_COMMAND_TOGGLE_SIDEBAR},
 		{"workbench.action.toggleMaximizedPanel", STR_WORKBENCH_COMMAND_TOGGLE_MAXIMIZED_PANEL},
@@ -745,6 +793,7 @@ std::uint32_t ResolveBuiltinWorkbenchCommandTitleResourceId(std::string_view com
 		{"workbench.view.extensions", STR_WORKBENCH_COMMAND_EXTENSIONS},
 		{"workbench.actions.view.problems", STR_WORKBENCH_COMMAND_PROBLEMS},
 		{"workbench.action.output.toggleOutput", STR_WORKBENCH_COMMAND_OUTPUT},
+		{"workbench.action.remote.showMenu", STR_WORKBENCH_REMOTE_SHOW_MENU},
 		{"workbench.action.showCommands", STR_WORKBENCH_COMMAND_SHOW_COMMANDS},
 		{"workbench.action.openSettings", STR_WORKBENCH_COMMAND_OPEN_SETTINGS},
 		{"workbench.action.files.openFolder", STR_WORKBENCH_COMMAND_OPEN_FOLDER},
@@ -762,6 +811,7 @@ std::uint32_t ResolveBuiltinWorkbenchCommandTitleResourceId(std::string_view com
 		{"workbench.action.files.save", STR_WORKBENCH_COMMAND_SAVE},
 		{"workbench.action.files.saveAs", STR_WORKBENCH_COMMAND_SAVE_AS},
 		{"workbench.action.files.saveAll", STR_WORKBENCH_COMMAND_SAVE_ALL},
+		{"workbench.action.files.revert", STR_WORKBENCH_COMMAND_REVERT},
 		{"workbench.action.closeActiveEditor", STR_WORKBENCH_COMMAND_CLOSE_EDITOR},
 		{"workbench.action.closeFolder", STR_WORKBENCH_COMMAND_CLOSE_FOLDER},
 		{"workbench.action.closeWindow", STR_WORKBENCH_COMMAND_CLOSE_WINDOW},
@@ -769,6 +819,8 @@ std::uint32_t ResolveBuiltinWorkbenchCommandTitleResourceId(std::string_view com
 		{"notifications.showList", STR_WORKBENCH_COMMAND_SHOW_NOTIFICATIONS},
 		{"notifications.hideList", STR_WORKBENCH_COMMAND_HIDE_NOTIFICATIONS},
 		{"workbench.action.toggleStatusbarVisibility", STR_WORKBENCH_COMMAND_TOGGLE_STATUSBAR},
+		{"latex-workshop.build", STR_WORKBENCH_TEX_BUILD},
+		{"latex-workshop.view", STR_WORKBENCH_TEX_VIEW},
 		{"markdown.showPreview", STR_WORKBENCH_COMMAND_MARKDOWN_PREVIEW},
 		{"markdown.showPreviewToSide", STR_WORKBENCH_COMMAND_MARKDOWN_PREVIEW_SIDE},
 		{"markdown.showLockedPreviewToSide", STR_WORKBENCH_COMMAND_MARKDOWN_LOCKED_SIDE},
@@ -786,6 +838,11 @@ std::uint32_t ResolveBuiltinWorkbenchCommandTitleResourceId(std::string_view com
 		{"git.stage", STR_WORKBENCH_COMMAND_GIT_STAGE}, {"git.stageAll", STR_WORKBENCH_COMMAND_GIT_STAGE_ALL},
 		{"git.unstage", STR_WORKBENCH_COMMAND_GIT_UNSTAGE}, {"git.unstageAll", STR_WORKBENCH_COMMAND_GIT_UNSTAGE_ALL},
 		{"git.clean", STR_WORKBENCH_COMMAND_GIT_CLEAN}, {"git.cleanAll", STR_WORKBENCH_COMMAND_GIT_CLEAN_ALL},
+		{"git.commitStaged", STR_WORKBENCH_COMMAND_GIT_COMMIT_STAGED},
+		{"git.openHEADFile", STR_WORKBENCH_GIT_REMOTE_OPEN_HEAD_COMMAND},
+		{"git.stash", STR_WORKBENCH_COMMAND_GIT_STASH},
+		{"git.stashApply", STR_WORKBENCH_COMMAND_GIT_STASH_APPLY},
+		{"git.stashPop", STR_WORKBENCH_COMMAND_GIT_STASH_POP},
 		{"git.commit", STR_WORKBENCH_COMMAND_GIT_COMMIT}, {"git.commitAmend", STR_WORKBENCH_COMMAND_GIT_COMMIT_AMEND},
 		{"git.undoCommit", STR_WORKBENCH_COMMAND_GIT_UNDO_COMMIT}, {"git.stageSelectedRanges", STR_WORKBENCH_COMMAND_GIT_STAGE_RANGES},
 		{"git.unstageSelectedRanges", STR_WORKBENCH_COMMAND_GIT_UNSTAGE_RANGES}, {"git.fetch", STR_WORKBENCH_COMMAND_GIT_FETCH},
@@ -900,6 +957,11 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterBuiltinComm
 		Entry{ MakeExtensionsDescriptor(), std::move(executors.showExtensions), {} },
 		Entry{ MakeProblemsDescriptor(), std::move(executors.showProblems), {} },
 		Entry{ MakeOutputDescriptor(), std::move(executors.toggleOutput), {} },
+		Entry{ {
+			"workbench.action.remote.showMenu", "Remote: Show Remote Menu", kBuiltinOwner,
+			"workbenchReady", "workbenchReady", EWorkbenchCommandExecutorTarget::Layout,
+			{{ EWorkbenchCommandSurface::CommandPalette, "workbench.action.remote.showMenu.palette", std::nullopt }}
+		}, std::move(executors.remoteMenu), {} },
 		Entry{ MakeShowCommandsDescriptor(), std::move(executors.showCommands), {} },
 		Entry{ MakeOpenSettingsDescriptor(), std::move(executors.openSettings), {} },
 		Entry{ MakeOpenFolderDescriptor(), std::move(executors.openFolder), {} },
@@ -907,7 +969,8 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterBuiltinComm
 		Entry{ MakeColorThemeDescriptor(), std::move(executors.selectTheme), {} },
 		Entry{ MakeNewUntitledFileDescriptor(), std::move(executors.newUntitledFile), {} },
 		Entry{ MakeNewWindowDescriptor(), std::move(executors.newWindow), {} },
-		Entry{ MakeOpenFileDescriptor(), std::move(executors.openFile), {} },
+		Entry{ MakeOpenFileDescriptor(static_cast<bool>(executors.remoteOpenFile)),
+			std::move(executors.openFile), {}, std::move(executors.remoteOpenFile) },
 		Entry{ MakeOpenWorkspaceDescriptor(), std::move(executors.openWorkspace), {} },
 		Entry{ MakeOpenRecentDescriptor(), std::move(executors.openRecent), {} },
 		Entry{ MakeClearRecentFilesDescriptor(), std::move(executors.clearRecentFiles), {} },
@@ -915,8 +978,10 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterBuiltinComm
 		Entry{ MakeSaveWorkspaceAsDescriptor(), std::move(executors.saveWorkspaceAs), {} },
 		Entry{ MakeDuplicateWorkspaceDescriptor(), std::move(executors.duplicateWorkspaceInNewWindow), {} },
 		Entry{ MakeSaveDescriptor(), std::move(executors.save), {} },
-		Entry{ MakeSaveAsDescriptor(), std::move(executors.saveAs), {} },
+		Entry{ MakeSaveAsDescriptor(static_cast<bool>(executors.remoteSaveAs)),
+			std::move(executors.saveAs), {}, std::move(executors.remoteSaveAs) },
 		Entry{ MakeSaveAllDescriptor(), std::move(executors.saveAll), {} },
+		Entry{ MakeRevertDescriptor(), std::move(executors.revert), {} },
 		Entry{ MakeCloseActiveEditorDescriptor(), std::move(executors.closeActiveEditor), {} },
 		Entry{ MakeCloseFolderDescriptor(), std::move(executors.closeFolder), {} },
 		Entry{ MakeCloseWindowDescriptor(), std::move(executors.closeWindow), {} },
@@ -924,35 +989,60 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterBuiltinComm
 		Entry{ MakeShowNotificationsDescriptor(), std::move(executors.showNotifications), {} },
 		Entry{ MakeHideNotificationsDescriptor(), std::move(executors.hideNotifications), {} },
 		Entry{ MakeToggleStatusbarDescriptor(), std::move(executors.toggleStatusbarVisibility), {} },
-		Entry{ MakeMarkdownPreviewDescriptor("markdown.showPreview", "Markdown: Open Preview", false),
+		Entry{ MakeDocumentPreviewDescriptor("latex-workshop.build", "LaTeX Workshop: Build LaTeX project", false),
+			std::move(executors.texBuild), {} },
+		Entry{ MakeDocumentPreviewDescriptor("latex-workshop.view", "LaTeX Workshop: View LaTeX PDF", false),
+			std::move(executors.texView), {} },
+		Entry{ MakeDocumentPreviewDescriptor("markdown.showPreview", "Markdown: Open Preview", false),
 			std::move(executors.markdownShowPreview), {} },
-		Entry{ MakeMarkdownPreviewDescriptor("markdown.showPreviewToSide", "Markdown: Open Preview to the Side", true),
+		Entry{ MakeDocumentPreviewDescriptor("markdown.showPreviewToSide", "Markdown: Open Preview to the Side", true),
 			std::move(executors.markdownShowPreviewToSide), {} },
-		Entry{ MakeMarkdownPreviewDescriptor("markdown.showLockedPreviewToSide", "Markdown: Open Locked Preview to the Side", false),
+		Entry{ MakeDocumentPreviewDescriptor("markdown.showLockedPreviewToSide", "Markdown: Open Locked Preview to the Side", false),
 			std::move(executors.markdownShowLockedPreviewToSide), {} },
-		Entry{ MakeMarkdownPreviewDescriptor("markdown.showSource", "Markdown: Show Source", false),
+		Entry{ MakeDocumentPreviewDescriptor("markdown.showSource", "Markdown: Show Source", false),
 			std::move(executors.markdownShowSource), {} },
-		Entry{ MakeMarkdownPreviewDescriptor("markdown.showPreviewSecuritySelector", "Markdown: Change Preview Security Settings", false),
+		Entry{ MakeDocumentPreviewDescriptor("markdown.showPreviewSecuritySelector", "Markdown: Change Preview Security Settings", false),
 			std::move(executors.markdownShowPreviewSecuritySelector), {} },
-		Entry{ MakeMarkdownPreviewDescriptor("markdown.preview.refresh", "Markdown: Refresh Preview", false),
+		Entry{ MakeDocumentPreviewDescriptor("markdown.preview.refresh", "Markdown: Refresh Preview", false),
 			std::move(executors.markdownPreviewRefresh), {} },
-		Entry{ MakeMarkdownPreviewDescriptor("markdown.preview.toggleLock", "Markdown: Toggle Locked Preview", false),
+		Entry{ MakeDocumentPreviewDescriptor("markdown.preview.toggleLock", "Markdown: Toggle Locked Preview", false),
 			std::move(executors.markdownPreviewToggleLock), {} },
-		Entry{ MakeMarkdownPreviewDescriptor("markdown.reopenAsPreview", "Markdown: Reopen with Preview", false),
+		Entry{ MakeDocumentPreviewDescriptor("markdown.reopenAsPreview", "Markdown: Reopen with Preview", false),
 			std::move(executors.markdownReopenAsPreview), {} },
-		Entry{ MakeMarkdownPreviewDescriptor("markdown.reopenAsSource", "Markdown: Reopen with Text Editor", false),
+		Entry{ MakeDocumentPreviewDescriptor("markdown.reopenAsSource", "Markdown: Reopen with Text Editor", false),
 			std::move(executors.markdownReopenAsSource), {} },
-		Entry{ MakeMarkdownPreviewDescriptor("markdown.togglePreview", "Markdown: Toggle Preview", true),
+		Entry{ MakeDocumentPreviewDescriptor("markdown.togglePreview", "Markdown: Toggle Preview", true),
 			std::move(executors.markdownTogglePreview), {} },
 		// Titles are upstream's own `ApiCommand` descriptions, verbatim.
 		Entry{ MakeApiCommandDescriptor("vscode.diff",
-				   "Opens the provided resources in the diff editor to compare their contents."),
-			{}, std::move(executors.vscodeDiff) },
-		Entry{ MakeApiCommandDescriptor("vscode.open", "Opens the provided resource in the editor."),
-			{}, std::move(executors.vscodeOpen) },
+				   "Opens the provided resources in the diff editor to compare their contents.",
+				   static_cast<bool>(executors.remoteVscodeDiff)),
+			{}, std::move(executors.vscodeDiff), {}, std::move(executors.remoteVscodeDiff) },
+		Entry{ MakeApiCommandDescriptor("vscode.open", "Opens the provided resource in the editor.",
+				   static_cast<bool>(executors.remoteVscodeOpen)),
+			{}, std::move(executors.vscodeOpen), {}, std::move(executors.remoteVscodeOpen) },
 		Entry{ MakeApiCommandDescriptor("vscode.openFolder", "Opens a folder as a workspace."),
 			{}, std::move(executors.vscodeOpenFolder) },
 	};
+	for (const auto& command : kDebugCommands) {
+		const std::string id(command.id);
+		std::vector<WorkbenchCommandSurfaceBinding> surfaces{
+			{ EWorkbenchCommandSurface::CommandPalette, id + ".palette", std::nullopt },
+			{ EWorkbenchCommandSurface::Keybinding, id + ".key", std::nullopt },
+		};
+		if (command.id == editor::command_ids::ShowDebug) {
+			surfaces.push_back({ EWorkbenchCommandSurface::ActivityBar, id + ".activity", std::nullopt });
+		}
+		WorkbenchCommandExecutor executor;
+		if (executors.debugCommand) {
+			executor = [dispatch = executors.debugCommand, commandId = command.id] { return dispatch(commandId); };
+		}
+		builtins.push_back(Entry{
+			{ id, std::string(command.title), kBuiltinOwner, kLocalWorkbenchReady, std::string(command.enablement),
+				EWorkbenchCommandExecutorTarget::Debug, std::move(surfaces) },
+			std::move(executor), {}
+		});
+	}
 	return RegisterAtomicBatch(std::move(builtins));
 }
 
@@ -1014,6 +1104,31 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterGitCommands
 		Entry{ MakeGitDescriptor("git.copyCommitMessage", "Git: Copy Commit Message"), {},
 			std::move(executors.copyCommitMessage) },
 	};
+	if (const auto& run = executors.remoteGit) {
+		// Only these palette commands have both providers. Resource arguments
+		// supplied by the local extension must never name Linux operands.
+		for (auto& entry : commands) {
+			auto& descriptor = entry.descriptor;
+			const auto& id = descriptor.id;
+			if (id != "git.refresh" && id != "git.checkout" && id != "git.branch"
+				&& id != "git.stage" && id != "git.unstage" && id != "git.commit" && id != "git.openChange"
+				&& id != "git.fetch" && id != "git.pull" && id != "git.pullRebase" && id != "git.push"
+				&& id != "git.sync" && id != "git.syncRebase") continue;
+			if (id != "git.refresh") descriptor.whenClause = descriptor.enablementClause;
+			entry.remoteExecutor = [run, id] { return run(id); };
+		}
+		const auto addRemote = [&](std::string id, std::string title) {
+			auto descriptor = MakeGitDescriptor(id, std::move(title));
+			descriptor.enablementClause += " && remoteName";
+			descriptor.whenClause = descriptor.enablementClause;
+			commands.push_back(Entry{ std::move(descriptor), {}, {}, [run, id] { return run(id); } });
+		};
+		addRemote("git.commitStaged", "Git: Commit Staged");
+		addRemote("git.openHEADFile", "Git: Open File (HEAD)");
+		addRemote("git.stash", "Git: Stash");
+		addRemote("git.stashApply", "Git: Apply Stash...");
+		addRemote("git.stashPop", "Git: Pop Stash...");
+	}
 	return RegisterAtomicBatch(std::move(commands));
 }
 
@@ -1141,6 +1256,12 @@ WorkbenchCommandRegistrationResult WorkbenchCommandRegistry::RegisterTaskCommand
 		Entry{ MakeTerminalTargetCommandDescriptor(std::string(kTasksShowLogCommandId), "Tasks: Show Task Log", false, false),
 			std::move(executors.showLog), {} },
 	};
+	if (const auto& run = executors.remoteTask) {
+		for (auto& entry : commands) {
+			entry.descriptor.whenClause = "workbenchReady";
+			entry.remoteExecutor = [run, id = entry.descriptor.id] { return run(id); };
+		}
+	}
 	return RegisterAtomicBatch(std::move(commands));
 }
 
@@ -1512,6 +1633,15 @@ WorkbenchCommandExecutionResult WorkbenchCommandRegistry::Execute(std::string_vi
 		}
 		if (!WorkbenchWhenClauseEvaluator::Evaluate(entry.descriptor.enablementClause, context)) {
 			return { EWorkbenchCommandExecutionStatus::Disabled, "enablement clause did not match" };
+		}
+		if (entry.remoteArgumentExecutor && WorkbenchWhenClauseEvaluator::Evaluate("remoteName", context)) {
+			return entry.remoteArgumentExecutor(argumentsJson);
+		}
+		if (entry.remoteExecutor && WorkbenchWhenClauseEvaluator::Evaluate("remoteName", context)) {
+			if (!argumentsJson.empty() && argumentsJson != "[]") {
+				return { EWorkbenchCommandExecutionStatus::Unsupported, "remote commands do not accept local operands" };
+			}
+			return entry.remoteExecutor();
 		}
 		// The title-bar indicator is a delegating command, exactly as upstream's
 		// `updateTitleBarEntry.ts` is: its `run` picks `update.downloadNow`,

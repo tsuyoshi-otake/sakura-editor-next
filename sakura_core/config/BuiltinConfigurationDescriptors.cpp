@@ -145,6 +145,9 @@ std::vector<ConfigurationDescriptor> BuiltinConfigurationDescriptors()
 		{ "problems.sortOrder", ConfigurationValue(L"severity"),
 			{ Scope::Profile, Scope::Workspace, Scope::Folder },
 			{ Kind::String, 16, { L"severity", L"position" } } },
+		// VS Code's Git extension resolves autoStash against the repository URI.
+		{ "git.autoStash", ConfigurationValue(false),
+			{ Scope::Profile, Scope::Workspace, Scope::Folder }, { Kind::Boolean } },
 		// VS Code 1.18's Git status in the File Explorer. `git.decorations.enabled`
 		// belongs to the Git extension and decides whether decorations are provided
 		// at all; the two `explorer.decorations.*` keys belong to the workbench and

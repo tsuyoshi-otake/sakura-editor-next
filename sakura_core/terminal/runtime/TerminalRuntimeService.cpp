@@ -154,11 +154,20 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 		TerminalRuntimeEventCallback callback;
 	};
 
+	// Exit and explicit topology removal can arrive in either order. Until
+	// both have happened, keep the final frame or the closing session alive.
+	// Late waiters need only the result, not the parser, queues and model.
+	struct InstanceRecord final {
+		std::shared_ptr<TerminalInstance> instance;
+		std::optional<TerminalInstanceOutcome> outcome;
+		bool removed{};
+	};
+
 	TerminalRuntimeServiceDependencies dependencies;
 	TerminalRuntimeGeneration runtimeGeneration;
 	mutable std::mutex mutex;
 	runtime::topology::TerminalCollectionModel collection;
-	std::unordered_map<TerminalInstanceId, std::shared_ptr<TerminalInstance>, IdHash<TerminalInstanceId>> instances;
+	std::unordered_map<TerminalInstanceId, InstanceRecord, IdHash<TerminalInstanceId>> instances;
 	std::unordered_map<TerminalInstanceId, CaptureState, IdHash<TerminalInstanceId>> captures;
 	std::vector<Subscriber> subscribers;
 	std::uint64_t nextInstanceId{ 1 };
@@ -202,7 +211,7 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 	[[nodiscard]] std::shared_ptr<TerminalInstance> FindLocked(const TerminalInstanceId id) const
 	{
 		const auto found = instances.find(id);
-		return found == instances.end() ? nullptr : found->second;
+		return found == instances.end() || found->second.removed ? nullptr : found->second.instance;
 	}
 
 	[[nodiscard]] std::optional<TerminalInstanceId> AllocateInstanceIdLocked()
@@ -263,6 +272,7 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 	[[nodiscard]] TerminalCreateRequest PrepareCreateRequest(TerminalCreateRequest request) const
 	{
 		request.launch.initialSize = NormalizeSize(request.launch.initialSize);
+		if (request.origin == TerminalInstanceOrigin::Task && dependencies.createTaskSession) return request;
 		if (request.launch.executablePath.empty() && dependencies.resolveLaunch) {
 			try {
 				if (const auto resolved = dependencies.resolveLaunch(
@@ -328,9 +338,21 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 		}
 		try {
 			const auto weak = weak_from_this();
+			TerminalRuntimeSessionFactory factory;
+			if (request.origin == TerminalInstanceOrigin::Task && dependencies.createTaskSession) {
+				if (request.environmentPolicy != TerminalChildEnvironmentPolicy::TaskWithoutHarnessShim ||
+					request.launch.executablePath.empty() || request.launch.workingDirectory.empty() ||
+					!request.launch.prependPathDirectories.empty()) {
+					return { TerminalRuntimeOperationCode::InvalidRequest };
+				}
+				factory = [start = dependencies.createTaskSession, id](TerminalSessionCallbacks callbacks) {
+					return start(id, std::move(callbacks));
+				};
+			} else {
+				factory = dependencies.createSession;
+			}
 			instance = std::make_shared<TerminalInstance>(id, runtimeGeneration, generation,
-				request, TerminalInstanceDependencies{ dependencies.createSession,
-					dependencies.coordinateBase },
+				request, TerminalInstanceDependencies{ std::move(factory), dependencies.coordinateBase },
 				[weak](const TerminalInstanceEvent& event) {
 					if (const auto service = weak.lock()) service->Dispatch(event);
 				});
@@ -340,7 +362,7 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 					: TerminalRuntimeOperationCode::InternalError;
 				return result;
 			}
-			instances.emplace(id, instance);
+			instances.emplace(id, InstanceRecord{ instance });
 			captures.emplace(id, CaptureState{});
 		} catch (...) {
 			result.code = TerminalRuntimeOperationCode::InternalError;
@@ -396,9 +418,18 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 
 	void Dispatch(const TerminalInstanceEvent& event) noexcept
 	{
+		std::shared_ptr<TerminalInstance> retired;
 		std::vector<TerminalRuntimeEventCallback> callbacks;
 		try {
 			std::lock_guard lock(mutex);
+			if (event.kind == TerminalInstanceEventKind::Completed && event.outcome) {
+				const auto found = instances.find(event.coordinate.instanceId);
+				if (found != instances.end()) {
+					auto& record = found->second;
+					record.outcome = event.outcome;
+					if (record.removed) retired = std::move(record.instance);
+				}
+			}
 			callbacks.reserve(subscribers.size());
 			for (const auto& subscriber : subscribers) callbacks.push_back(subscriber.callback);
 		} catch (...) {
@@ -434,8 +465,9 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 			std::lock_guard lock(mutex);
 			if (closing) return;
 			closing = true;
-			values.reserve(instances.size());
-			for (const auto& entry : instances) values.push_back(entry.second);
+			for (const auto& entry : instances) {
+				if (entry.second.instance) values.push_back(entry.second.instance);
+			}
 		}
 		for (const auto& instance : values) {
 			if (instance) instance->BeginClose(TerminalInstanceCloseReason::Shutdown);
@@ -453,6 +485,22 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 		if (instance) instance->BeginClose(reason);
 	}
 
+	void CloseRemovedPane(const TerminalInstanceId id) noexcept
+	{
+		std::shared_ptr<TerminalInstance> instance;
+		{
+			std::lock_guard lock(mutex);
+			const auto found = instances.find(id);
+			if (found == instances.end() || found->second.removed) return;
+			auto& record = found->second;
+			record.removed = true;
+			captures.erase(id);
+			instance = record.outcome ? std::move(record.instance) : record.instance;
+		}
+		// Never call the backend or destroy its last owner under the service lock.
+		if (instance) instance->BeginClose(TerminalInstanceCloseReason::Explicit);
+	}
+
 	[[nodiscard]] TerminalRuntimeCloseResult WaitForCloseAll(
 		const std::chrono::steady_clock::time_point deadline) noexcept
 	{
@@ -460,8 +508,9 @@ struct CTerminalRuntimeService::Impl final : std::enable_shared_from_this<Impl> 
 		std::vector<std::shared_ptr<TerminalInstance>> values;
 		{
 			std::lock_guard lock(mutex);
-			values.reserve(instances.size());
-			for (const auto& entry : instances) values.push_back(entry.second);
+			for (const auto& entry : instances) {
+				if (entry.second.instance) values.push_back(entry.second.instance);
+			}
 		}
 		bool deadlineExceeded = false;
 		for (const auto& instance : values) {
@@ -594,6 +643,11 @@ CTerminalRuntimeService::~CTerminalRuntimeService()
 	if (!m_impl) return;
 	m_impl->BeginCloseAll();
 	static_cast<void>(m_impl->WaitForCloseAll(std::chrono::steady_clock::time_point::max()));
+}
+
+bool CTerminalRuntimeService::HasDedicatedTaskSessionFactory() const noexcept
+{
+	return m_impl && static_cast<bool>(m_impl->dependencies.createTaskSession);
 }
 
 TerminalCreateResult CTerminalRuntimeService::CreateInstance(const TerminalCreateRequest& request)
@@ -769,7 +823,7 @@ TerminalTopologyResult CTerminalRuntimeService::ClosePane(const TerminalPaneClos
 		instanceId = pane->instanceId;
 		topologyResult = m_impl->collection.ClosePane(pane->sessionId, pane->windowId, pane->id);
 	}
-	if (topologyResult.Succeeded() && instanceId) m_impl->BeginCloseInstance(*instanceId, TerminalInstanceCloseReason::Explicit);
+	if (topologyResult.Succeeded() && instanceId) m_impl->CloseRemovedPane(*instanceId);
 	m_impl->PublishTopologyChanged(topologyResult);
 	return MapTopologyResult(topologyResult);
 }
@@ -790,7 +844,7 @@ TerminalTopologyResult CTerminalRuntimeService::CloseWindow(const TerminalWindow
 		topologyResult = m_impl->collection.CloseWindow(window->sessionId, request.windowId);
 	}
 	if (topologyResult.Succeeded()) {
-		for (const auto id : instanceIds) m_impl->BeginCloseInstance(id, TerminalInstanceCloseReason::Explicit);
+		for (const auto id : instanceIds) m_impl->CloseRemovedPane(id);
 	}
 	m_impl->PublishTopologyChanged(topologyResult);
 	return MapTopologyResult(topologyResult);
@@ -814,7 +868,7 @@ TerminalTopologyResult CTerminalRuntimeService::CloseSession(const TerminalSessi
 		topologyResult = m_impl->collection.CloseSession(request.sessionId);
 	}
 	if (topologyResult.Succeeded()) {
-		for (const auto id : instanceIds) m_impl->BeginCloseInstance(id, TerminalInstanceCloseReason::Explicit);
+		for (const auto id : instanceIds) m_impl->CloseRemovedPane(id);
 	}
 	m_impl->PublishTopologyChanged(topologyResult);
 	return MapTopologyResult(topologyResult);
@@ -1185,12 +1239,16 @@ TerminalRuntimeCloseResult CTerminalRuntimeService::WaitForClose(
 		: TerminalRuntimeCloseResult{ TerminalRuntimeCloseWaitStatus::Unavailable };
 }
 
-TerminalInstance* CTerminalRuntimeService::Instance(const TerminalInstanceId id) noexcept
+std::shared_ptr<TerminalInstance> CTerminalRuntimeService::AcquireProjection(const TerminalInstanceId id) noexcept
 {
 	if (!m_impl) return nullptr;
 	std::lock_guard lock(m_impl->mutex);
-	const auto instance = m_impl->FindLocked(id);
-	return instance.get();
+	return m_impl->FindLocked(id);
+}
+
+TerminalInstance* CTerminalRuntimeService::Instance(const TerminalInstanceId id) noexcept
+{
+	return const_cast<TerminalInstance*>(std::as_const(*this).Instance(id));
 }
 
 const TerminalInstance* CTerminalRuntimeService::Instance(const TerminalInstanceId id) const noexcept
@@ -1220,7 +1278,14 @@ TerminalInstanceCloseWaitResult CTerminalRuntimeService::WaitForInstanceClose(
 	std::shared_ptr<TerminalInstance> instance;
 	{
 		std::lock_guard lock(m_impl->mutex);
-		instance = m_impl->FindLocked(id);
+		const auto found = m_impl->instances.find(id);
+		if (found != m_impl->instances.end()) {
+			const auto& record = found->second;
+			if (!record.instance && record.outcome) {
+				return { TerminalInstanceCloseWaitStatus::Closed, record.outcome };
+			}
+			instance = record.instance;
+		}
 	}
 	return instance ? instance->WaitForClose(deadline)
 		: TerminalInstanceCloseWaitResult{ TerminalInstanceCloseWaitStatus::Unavailable, std::nullopt };
@@ -1236,18 +1301,6 @@ const TerminalModel* CTerminalRuntimeService::Model(const TerminalInstanceId id)
 {
 	const auto* instance = Instance(id);
 	return instance ? instance->Model() : nullptr;
-}
-
-SakuraTerminalInputAdapter* CTerminalRuntimeService::InputAdapter(const TerminalInstanceId id) noexcept
-{
-	const auto* self = std::as_const(*this).Instance(id);
-	return self ? const_cast<SakuraTerminalInputAdapter*>(self->InputAdapter()) : nullptr;
-}
-
-const SakuraTerminalInputAdapter* CTerminalRuntimeService::InputAdapter(const TerminalInstanceId id) const noexcept
-{
-	const auto* instance = Instance(id);
-	return instance ? instance->InputAdapter() : nullptr;
 }
 
 TerminalRuntimeGeneration CTerminalRuntimeService::RuntimeGeneration() const noexcept

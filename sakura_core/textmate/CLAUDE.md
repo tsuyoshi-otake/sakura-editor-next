@@ -213,13 +213,20 @@ glob:
 
 `TextMateLineCache` (`TextMateLineCache.h/.cpp`) is the per-line incremental
 owner, modeled on VS Code's `TrackingTokenizationStateStore`
-(`textModelTokens.ts`): one entry per logical line (`stateAfter` +
-`tokens`) plus a sorted vector of disjoint half-open `[start,end)`
-invalid-line ranges (O(R) per edit, O(log R) lookup; R is the range count).
+(`textModelTokens.ts`). `LineCount()` covers the whole document. Only the
+prefix reached by tokenization needs physical entries (`stateAfter` +
+`tokens`). The unvisited suffix is always invalid and has no stored state.
+Its lines use the same sorted vector of disjoint half-open `[start,end)`
+invalid-line ranges as the prefix (O(R) per edit, O(log R) lookup; R is the
+range count). A reset before grammar selection therefore allocates no
+per-line entries, even for a million-line document (#459).
 
 - `AcceptChange(firstLine, oldLineCount, newLineCount)` splices only the
   difference in place (a 1->1 in-line edit moves nothing) and keeps the last
   old line's `stateAfter` on the last new entry as the convergence anchor.
+  An edit wholly in the unvisited suffix updates only the logical count
+  and invalid ranges. An edit crossing into it drops the affected stored
+  tail because the last replaced line has no convergence anchor.
   At least one line is always marked invalid, matching VS Code's
   `eolCount + 1` produced-lines rule.
 - `EnsureResolved(uptoLine, budget, initialState, lineText, tokenize)`

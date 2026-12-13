@@ -42,10 +42,10 @@
 class CFileLoad::MappedFile
 {
 public:
-    MappedFile(LPCWSTR path, bool ignoreLimit)
+    MappedFile(LPCWSTR path, bool ignoreLimit, OpenMode mode) : m_mode(mode)
     {
         const auto file = ::CreateFileW(path, GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+            mode == OpenMode::StableSnapshot ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
             FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (file == INVALID_HANDLE_VALUE) throw CError_FileOpen();
         m_file.reset(file);
@@ -62,6 +62,7 @@ public:
             if (!m_view) throw CError_FileOpen();
         }
     }
+    bool IsStableSnapshot() const noexcept { return m_mode == OpenMode::StableSnapshot; }
     const char* Data() const noexcept { return m_view.get(); }
     LONGLONG Size() const noexcept { return m_size; }
     BOOL GetFileTime(FILETIME* create, FILETIME* access, FILETIME* write) const
@@ -69,6 +70,7 @@ public:
         return ::GetFileTime(m_file.get(), create, access, write);
     }
 private:
+    OpenMode m_mode;
     cxx::ResourceHolder<&::CloseHandle> m_file{nullptr};
     cxx::ResourceHolder<&::CloseHandle> m_mapping{nullptr};
     cxx::ResourceHolder<&::UnmapViewOfFile, const char*> m_view{nullptr};
@@ -195,12 +197,12 @@ void CFileLoad::Prepare( const CFileLoad& other, size_t nReadBufOffsetBegin, siz
 	@date 2003.06.08 Moca CODE_AUTODETECTを指定できるように変更
 	@date 2003.07.26 ryoji BOM引数追加
 */
-ECodeType CFileLoad::FileOpen( LPCWSTR pFileName, bool bBigFile, ECodeType CharCode, int nFlag, bool* pbBomExist )
+ECodeType CFileLoad::FileOpen( LPCWSTR pFileName, bool bBigFile, ECodeType CharCode, int nFlag, bool* pbBomExist, OpenMode mode )
 {
     if (m_mapping) throw CError_FileOpen();
     auto closeOnFailure = std::unique_ptr<CFileLoad, void(*)(CFileLoad*)>(
         this, [](CFileLoad* reader) { reader->FileClose(); });
-    m_mapping = std::make_shared<MappedFile>(pFileName, bBigFile);
+    m_mapping = std::make_shared<MappedFile>(pFileName, bBigFile, mode);
     m_nFileSize = m_mapping->Size();
     m_pReadBufTop = m_mapping->Data();
 
@@ -218,6 +220,7 @@ ECodeType CFileLoad::FileOpen( LPCWSTR pFileName, bool bBigFile, ECodeType CharC
 	// The converter consumes MIME options at construction, not in CIoBridge.
 	m_nFlag = nFlag;
 	m_pCodeBase.reset(CCodeFactory::CreateCodeBase(m_CharCode, m_nFlag));
+	if (!m_pCodeBase) throw CError_FileOpen();
 	m_encodingTrait = CCodePage::GetEncodingTrait(m_CharCode);
 
 	m_nFileDataLen = m_nReadBufOffsetEnd = (size_t)m_nFileSize;
@@ -373,11 +376,25 @@ EConvertResult CFileLoad::ReadLine_core(
 		&nEolLen
 	);
 	if( pLine != nullptr ){
+		if (m_mapping->IsStableSnapshot()) {
+			const auto size = nBufLineLen + nEolLen;
+			if (size > static_cast<size_t>(INT_MAX / sizeof(wchar_t) - 1)) throw CError_FileOpen();
+			// CUtf8 can preserve invalid bytes as binary markers while returning
+			// RESULT_COMPLETE. A destructive replacement needs well-formed input.
+			if ((m_CharCode == CODE_UTF8 || m_CharCode == CP_UTF8) &&
+				!::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, pLine, static_cast<int>(size), nullptr, 0)) {
+				throw CError_FileOpen();
+			}
+			if ((m_CharCode == CODE_UTF16LE || m_CharCode == CODE_UTF16BE) && size % 2) throw CError_FileOpen();
+		}
 		m_cLineBuffer.AppendRawData( pLine, nBufLineLen + nEolLen );
 	}
 
 	// 文字コード変換 cLineBuffer -> pUnicodeBuffer
 	EConvertResult eConvertResult = CIoBridge::FileToImpl(m_cLineBuffer, pUnicodeBuffer, m_pCodeBase.get(),m_nFlag);
+	// Validate before removing the BOM: a BOM-only file is valid empty text.
+	if (pLine && m_mapping->IsStableSnapshot() &&
+		(eConvertResult != RESULT_COMPLETE || !pUnicodeBuffer->GetStringLength())) throw CError_FileOpen();
 	if(eConvertResult==RESULT_LOSESOME){
 		eRet = RESULT_LOSESOME;
 	}

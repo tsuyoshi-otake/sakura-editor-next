@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cwchar>
 #include <filesystem>
+#include <memory>
 #include <utility>
 #include <windows.h>
 
@@ -51,10 +52,16 @@ std::wstring_view EntryName( std::wstring_view entry ) noexcept
 	return separator == std::wstring_view::npos ? std::wstring_view{} : entry.substr(0, separator);
 }
 
+// Windows compares environment names independently of the host's CRT locale.
+int CompareNames( std::wstring_view left, std::wstring_view right ) noexcept
+{
+	return ::CompareStringOrdinal(left.data(), static_cast<int>(left.size()),
+		right.data(), static_cast<int>(right.size()), TRUE);
+}
+
 bool EqualName( std::wstring_view left, std::wstring_view right ) noexcept
 {
-	if( left.size() != right.size() ) return false;
-	return _wcsnicmp(left.data(), right.data(), left.size()) == 0;
+	return left.size() == right.size() && CompareNames(left, right) == CSTR_EQUAL;
 }
 
 std::vector<std::wstring>::iterator FindEntry(
@@ -206,7 +213,7 @@ TerminalEnvironmentBuildResult BuildTerminalEnvironmentBlock(
 	}
 
 	std::sort(entries.begin(), entries.end(), [](const std::wstring& left, const std::wstring& right) {
-		return _wcsicmp(left.c_str(), right.c_str()) < 0;
+		return CompareNames(EntryName(left), EntryName(right)) == CSTR_LESS_THAN;
 	});
 	std::size_t characterCount = 1;
 	for( const auto& entry : entries ) {
@@ -230,17 +237,16 @@ TerminalEnvironmentBuildResult BuildTerminalEnvironmentBlock(
 TerminalEnvironmentBuildResult BuildTerminalEnvironmentBlock(
 	const TerminalLaunchOptions& options ) noexcept
 {
-	LPWCH raw = ::GetEnvironmentStringsW();
+	const std::unique_ptr<wchar_t, decltype(&::FreeEnvironmentStringsW)> raw(
+		::GetEnvironmentStringsW(), &::FreeEnvironmentStringsW);
 	if( raw == nullptr ) return Failure(TerminalEnvironmentBuildStatus::ReadFailed);
 	try {
 		std::vector<std::wstring> entries;
-		for( const wchar_t* entry = raw; *entry != L'\0'; entry += std::wcslen(entry) + 1 ) {
+		for( const wchar_t* entry = raw.get(); *entry != L'\0'; entry += std::wcslen(entry) + 1 ) {
 			entries.emplace_back(entry);
 		}
-		::FreeEnvironmentStringsW(raw);
 		return BuildTerminalEnvironmentBlock(options, entries);
 	} catch( ... ) {
-		::FreeEnvironmentStringsW(raw);
 		return Failure(TerminalEnvironmentBuildStatus::TooLarge);
 	}
 }

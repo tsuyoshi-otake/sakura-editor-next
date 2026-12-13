@@ -7,7 +7,6 @@
 #include "StdAfx.h"
 #include "terminal/window/TerminalTabManager.h"
 
-#include "terminal/input/SakuraTerminalInputAdapter.h"
 
 #include <algorithm>
 #include <limits>
@@ -111,6 +110,17 @@ struct TerminalTabManager::Impl {
 		TerminalSessionId sessionId;
 		TerminalWindowId windowId;
 		TerminalPaneId paneId;
+		std::wstring taskLabel;
+		bool closeOnExit{};
+		bool revealOnFailure{};
+		// The owning runtime outlives all tabs in this projection. The lease
+		// hands parsing back on workspace detach and on failed batch attach.
+		TerminalInstance* task{};
+
+		~Tab()
+		{
+			if( task ) task->DetachTaskProjection();
+		}
 	};
 
 	TerminalTabEventCallback eventCallback;
@@ -134,6 +144,20 @@ struct TerminalTabManager::Impl {
 	//! Runtime current pane seen by the previous ReconcileTopology (#403), so a
 	//! selection is reported once per change rather than on every reconcile.
 	TerminalPaneId lastRuntimeCurrentPane;
+
+	void SelectTask( std::uint64_t id ) noexcept
+	{
+		// Task tabs have no topology pane of their own. A topology wake queued
+		// before this local selection must not switch back to the shell.
+		activeTabId = id;
+		try {
+			if( const auto snapshot = runtimeService->CollectionSnapshot() ) {
+				lastRuntimeCurrentPane = CurrentPane(*snapshot);
+			}
+		} catch( ... ) {
+			// Keep the local selection. The next topology wake can reconcile it.
+		}
+	}
 
 	Tab* Find( std::uint64_t id ) noexcept
 	{
@@ -345,6 +369,11 @@ TerminalTabManager::~TerminalTabManager()
 	Close();
 }
 
+void TerminalTabManager::ContinueTabIdsAfter( const TerminalTabManager& previous ) noexcept
+{
+	m_impl->nextTabId = std::max(m_impl->nextTabId, previous.m_impl->nextTabId);
+}
+
 std::optional<std::uint64_t> TerminalTabManager::Activate( TerminalSize size, std::wstring_view workingDirectory )
 {
 	if( m_impl->closed ) return std::nullopt;
@@ -388,11 +417,70 @@ std::optional<std::uint64_t> TerminalTabManager::AddTab( TerminalSize size, std:
 	}
 }
 
+std::optional<std::uint64_t> TerminalTabManager::AttachTaskTab( TerminalInstanceId instanceId,
+	std::wstring_view label, bool reveal, bool closeOnExit, bool revealOnFailure )
+{
+	if( m_impl->closed || !m_impl->runtimeService || !instanceId || label.empty() ) return std::nullopt;
+	for( const auto& existing : m_impl->tabs ) {
+		if( existing->instanceId != instanceId ) continue;
+		if( !existing->task ) return std::nullopt;
+		if( reveal ) m_impl->SelectTask(existing->id);
+		return existing->id;
+	}
+	if( m_impl->nextTabId == std::numeric_limits<std::uint64_t>::max() ) return std::nullopt;
+	auto* instance = m_impl->runtimeService->Instance(instanceId);
+	if( !instance || instance->Origin() != TerminalInstanceOrigin::Task ) return std::nullopt;
+	const auto id = m_impl->nextTabId++;
+	try {
+		auto tab = std::make_unique<Impl::Tab>();
+		tab->id = id;
+		tab->instanceId = instanceId;
+		tab->taskLabel = label;
+		tab->closeOnExit = closeOnExit;
+		tab->revealOnFailure = revealOnFailure;
+		if( !instance->AttachTaskProjection() ) return std::nullopt;
+		tab->task = instance;
+		if( auto* model = instance->Model() ) {
+			model->SetScrollbackLimit(m_impl->scrollbackLimit);
+			static_cast<void>(model->ConsumeScrollbackChange());
+		}
+		m_impl->tabs.emplace_back(std::move(tab));
+		m_impl->RegisterEventRoute(instanceId, id);
+		m_impl->startedAnySession = true;
+		if( reveal || !m_impl->activeTabId ) m_impl->SelectTask(id);
+		// Fast exits may have happened before the route was registered.
+		m_impl->PublishTabEvent(instanceId, TerminalTabEventKind::StateChanged,
+			instance->SessionState(), instance->LastError());
+		return id;
+	} catch( ... ) {
+		m_impl->RemoveEventRoute(instanceId);
+		if( !m_impl->tabs.empty() && m_impl->tabs.back()->id == id ) m_impl->tabs.pop_back();
+		return std::nullopt;
+	}
+}
+
+TerminalTabManager::TaskCompletionAction TerminalTabManager::TakeTaskCompletionAction(
+	const TerminalTabSnapshot& snapshot ) noexcept
+{
+	auto* tab = m_impl->Find(snapshot.id);
+	if( !tab || !tab->task || !snapshot.taskOutcome ) return TaskCompletionAction::None;
+	if( std::exchange(tab->closeOnExit, false) ) {
+		tab->revealOnFailure = false;
+		return TaskCompletionAction::Close;
+	}
+	return std::exchange(tab->revealOnFailure, false) && snapshot.Failed()
+		? TaskCompletionAction::Reveal : TaskCompletionAction::None;
+}
+
 bool TerminalTabManager::SelectTab( std::uint64_t tabId ) noexcept
 {
 	if( m_impl->closed ) return false;
 	const auto* tab = m_impl->Find(tabId);
 	if( tab == nullptr ) return false;
+	if( tab->task ) {
+		m_impl->SelectTask(tabId);
+		return true;
+	}
 	if( m_impl->runtimeService && tab->paneId.IsValid() ) {
 		TerminalPaneSelectRequest request;
 		request.operationId = MakeOperationId(tabId);
@@ -413,7 +501,8 @@ bool TerminalTabManager::RestartTab( std::uint64_t tabId, TerminalSize size, std
 {
 	if( m_impl->closed ) return false;
 	auto* tab = m_impl->Find(tabId);
-	if( tab == nullptr ) return false;
+	// A task rerun must pass through the task service's launch/observer path.
+	if( tab == nullptr || tab->task ) return false;
 	TerminalSessionCreateRequest request;
 	request.operationId = MakeOperationId(tabId);
 	request.name = std::to_string(tabId) + "-replacement-" + std::to_string(m_impl->nextReplacementId++);
@@ -450,7 +539,9 @@ bool TerminalTabManager::DeleteTab( std::uint64_t tabId ) noexcept
 	const auto found = std::find_if( m_impl->tabs.begin(), m_impl->tabs.end(), [tabId](const auto& tab) { return tab->id == tabId; } );
 	if( found == m_impl->tabs.end() ) return false;
 	m_impl->RemoveEventRoute((*found)->instanceId);
-	if( m_impl->runtimeService ) {
+	if( (*found)->task ) {
+		(*found)->task->BeginClose(TerminalInstanceCloseReason::Cancel);
+	} else if( m_impl->runtimeService ) {
 		m_impl->ClosePaneOrInstance((*found)->paneId, (*found)->sessionId, (*found)->instanceId,
 			MakeOperationId(tabId));
 	}
@@ -497,8 +588,9 @@ TerminalDetachedTabProjection TerminalTabManager::DetachTabs() noexcept
 	TerminalDetachedTabProjection result;
 	if( !m_impl || m_impl->closed ) return result;
 	result.tabs.reserve(m_impl->tabs.size());
-	for( const auto& tab : m_impl->tabs ) {
-		result.tabs.push_back({ tab->id, tab->instanceId, tab->sessionId, tab->windowId, tab->paneId });
+	for( auto& tab : m_impl->tabs ) {
+		result.tabs.push_back({ tab->id, tab->instanceId, tab->sessionId, tab->windowId, tab->paneId,
+			std::move(tab->taskLabel), tab->closeOnExit, tab->revealOnFailure });
 	}
 	result.activeTabId = m_impl->activeTabId;
 	m_impl->ClearEventRoutes();
@@ -550,6 +642,20 @@ TerminalTabProjectionAttachResult TerminalTabManager::AttachTabs(
 			tab->sessionId = record.sessionId;
 			tab->windowId = record.windowId;
 			tab->paneId = record.paneId;
+			auto* instance = m_impl->runtimeService->Instance(record.instanceId);
+			if( instance->Origin() == TerminalInstanceOrigin::Task || !record.taskLabel.empty() ) {
+				if( record.taskLabel.empty() || record.paneId || record.sessionId || record.windowId
+					|| !instance->AttachTaskProjection() ) {
+					m_impl->tabs.clear();
+					result.code = TerminalTabProjectionAttachCode::InvalidState;
+					result.errorCode = ERROR_INVALID_STATE;
+					return result;
+				}
+				tab->task = instance;
+				tab->taskLabel = record.taskLabel;
+				tab->closeOnExit = record.closeOnExit;
+				tab->revealOnFailure = record.revealOnFailure;
+			}
 			m_impl->tabs.push_back(std::move(tab));
 			if( m_impl->nextTabId <= record.tabId ) {
 				m_impl->nextTabId = record.tabId == std::numeric_limits<std::uint64_t>::max()
@@ -559,6 +665,11 @@ TerminalTabProjectionAttachResult TerminalTabManager::AttachTabs(
 		m_impl->activeTabId = projection.activeTabId;
 		if( !m_impl->activeTabId && !m_impl->tabs.empty() ) m_impl->activeTabId = m_impl->tabs.front()->id;
 		m_impl->RegisterProjectionRoutes();
+		for( const auto& tab : m_impl->tabs ) {
+			if( tab->task && m_impl->activeTabId == tab->id ) m_impl->SelectTask(tab->id);
+			if( tab->task ) m_impl->PublishTabEvent(tab->instanceId, TerminalTabEventKind::StateChanged,
+				tab->task->SessionState(), tab->task->LastError());
+		}
 		if( !m_impl->tabs.empty() ) m_impl->startedAnySession = true;
 		result.code = TerminalTabProjectionAttachCode::Succeeded;
 		result.attachedTabCount = m_impl->tabs.size();
@@ -702,7 +813,7 @@ std::vector<TerminalTabScrollbackChange> TerminalTabManager::SetScrollbackLimit(
 		if( auto* model = m_impl->runtimeService->Model(tab->instanceId) ) {
 			model->SetScrollbackLimit(m_impl->scrollbackLimit);
 			auto change = model->ConsumeScrollbackChange();
-			if( change.Changed() ) changes.push_back({ tab->id, change });
+			if( !change.Steps().empty() ) changes.push_back({ tab->id, std::move(change) });
 		}
 	}
 	return changes;
@@ -743,6 +854,11 @@ TerminalDrainResult TerminalTabManager::DrainOutput( std::uint64_t tabId )
 	result.found = true;
 	result.active = m_impl->activeTabId == tabId;
 	const auto drained = m_impl->runtimeService->DrainOutput(tab->instanceId);
+	// The session clears callbacks on completion. A final queue larger than
+	// one frame still needs a wake for each remaining bounded publication.
+	if( tab->task && drained.bytesDrained != 0 ) {
+		m_impl->AnnounceUndrainedOutput(tab->instanceId);
+	}
 	result.sequenceChanged = drained.sequenceChanged;
 	result.synchronizedOutputCommitted = drained.synchronizedOutputCommitted;
 	result.protocolInputPending = drained.protocolInputPending;
@@ -827,28 +943,11 @@ TerminalModel* TerminalTabManager::ActiveModel() noexcept
 	return const_cast<TerminalModel*>(std::as_const(*this).ActiveModel());
 }
 
-const SakuraTerminalInputAdapter* TerminalTabManager::ActiveInputAdapter() const noexcept
-{
-	if( m_impl->closed || !m_impl->activeTabId ) return nullptr;
-	const auto* tab = m_impl->Find(*m_impl->activeTabId);
-	return tab && m_impl->runtimeService ? m_impl->runtimeService->InputAdapter(tab->instanceId) : nullptr;
-}
-
-SakuraTerminalInputAdapter* TerminalTabManager::ActiveInputAdapter() noexcept
-{
-	return const_cast<SakuraTerminalInputAdapter*>(std::as_const(*this).ActiveInputAdapter());
-}
-
-const SakuraTerminalInputAdapter* TerminalTabManager::InputAdapter( std::uint64_t tabId ) const noexcept
+std::shared_ptr<TerminalInstance> TerminalTabManager::AcquireProjection( std::uint64_t tabId ) noexcept
 {
 	if( m_impl->closed ) return nullptr;
 	const auto* tab = m_impl->Find(tabId);
-	return tab && m_impl->runtimeService ? m_impl->runtimeService->InputAdapter(tab->instanceId) : nullptr;
-}
-
-SakuraTerminalInputAdapter* TerminalTabManager::InputAdapter( std::uint64_t tabId ) noexcept
-{
-	return const_cast<SakuraTerminalInputAdapter*>(std::as_const(*this).InputAdapter(tabId));
+	return tab && m_impl->runtimeService ? m_impl->runtimeService->AcquireProjection(tab->instanceId) : nullptr;
 }
 
 std::optional<std::uint64_t> TerminalTabManager::ActiveTabId() const noexcept
@@ -868,14 +967,15 @@ std::vector<TerminalTabSnapshot> TerminalTabManager::Snapshot() const
 		const auto snapshot = instance->Snapshot();
 		result.push_back({ tab->id, snapshot.processName, snapshot.profileLabel, snapshot.sequenceTitle,
 			snapshot.initialWorkingDirectory, snapshot.sessionState, snapshot.errorCode,
-			m_impl->activeTabId == tab->id, snapshot.interactiveInputAccepted });
+			m_impl->activeTabId == tab->id, snapshot.interactiveInputAccepted,
+			tab->taskLabel, tab->task ? snapshot.outcome : std::nullopt });
 	}
 	return result;
 }
 
 bool IsTerminalAtFirstPrompt( const TerminalTabSnapshot& tab, std::wstring_view workingDirectory ) noexcept
 {
-	if( tab.state != TerminalSessionState::Running || tab.interactiveInputAccepted ) return false;
+	if( !tab.taskLabel.empty() || tab.state != TerminalSessionState::Running || tab.interactiveInputAccepted ) return false;
 	const auto trim = []( std::wstring_view path ) noexcept {
 		while( path.size() > 1 && (path.back() == L'\\' || path.back() == L'/') ) path.remove_suffix(1);
 		return path;
@@ -895,7 +995,8 @@ std::vector<TerminalTabProjectionRecord> TerminalTabManager::ProjectionSnapshot(
 	if( m_impl->closed ) return result;
 	result.reserve(m_impl->tabs.size());
 	for( const auto& tab : m_impl->tabs ) {
-		result.push_back({ tab->id, tab->instanceId, tab->sessionId, tab->windowId, tab->paneId });
+		result.push_back({ tab->id, tab->instanceId, tab->sessionId, tab->windowId, tab->paneId,
+			tab->taskLabel, tab->closeOnExit, tab->revealOnFailure });
 	}
 	return result;
 }

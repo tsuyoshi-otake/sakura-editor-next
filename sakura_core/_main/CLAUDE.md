@@ -18,6 +18,12 @@ It binds platform contracts to the hidden control process or an editor process.
 
 ## Lifecycle
 
+- Explicit New Text File on an occupied editor sends `-NEWUNTITLED` to the
+  new tab's process. This suppresses session adoption and uses the same
+  `CreateUntitledEditorInput` operation as an empty editor. An explicit file
+  takes precedence. Ordinary pathless startup and New Window still permit
+  a genuinely empty group.
+
 Use explicit phases: profile resolution, platform services, storage migration,
 workspace/configuration, workbench creation, restore, extension session, ready,
 and reverse shutdown. Each failure declares rollback ownership and one terminal

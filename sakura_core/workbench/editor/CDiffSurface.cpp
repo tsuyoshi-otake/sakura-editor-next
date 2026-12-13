@@ -68,8 +68,8 @@ void FillSolid(HDC dc, const RECT& bounds, COLORREF color) noexcept
 }
 } // namespace
 
-CDiffSurface::CDiffSurface()
-	: CWnd(L"CDiffSurface")
+CDiffSurface::CDiffSurface(Host host)
+	: CWnd(L"CDiffSurface"), m_host(host)
 {
 }
 
@@ -84,19 +84,20 @@ HWND CDiffSurface::Open(HINSTANCE hInstance, HWND hwndParent)
 	if (hInstance == nullptr || hwndParent == nullptr || GetHwnd() != nullptr) return nullptr;
 	if (RegisterWC(hInstance, nullptr, nullptr, ::LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, kWindowClass) == 0
 		&& ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return nullptr;
-	const HWND window = Create(hwndParent, 0, kWindowClass, L"Diff",
-		WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_TABSTOP | WS_VSCROLL, 0, 0, 0, 0, nullptr);
-	if (window == nullptr) return nullptr;
+	if (!Create(hwndParent, 0, kWindowClass, L"Diff",
+		WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_TABSTOP | WS_VSCROLL, 0, 0, 0, 0, nullptr))
+		return nullptr;
 	EnsureFont();
+	if (m_host == Host::EditorTab) return GetHwnd();
 	m_hwndClose = ::CreateWindowExW(0, WC_BUTTONW, L"", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-		0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCloseButtonId)), hInstance, nullptr);
+		0, 0, 0, 0, GetHwnd(), reinterpret_cast<HMENU>(static_cast<INT_PTR>(kCloseButtonId)), hInstance, nullptr);
 	if (m_hwndClose == nullptr) {
 		Destroy();
 		return nullptr;
 	}
 	::SendMessageW(m_hwndClose, WM_SETFONT, reinterpret_cast<WPARAM>(m_font), TRUE);
 	LayoutChildren();
-	return window;
+	return GetHwnd();
 }
 
 void CDiffSurface::Destroy() noexcept
@@ -136,11 +137,6 @@ void CDiffSurface::Hide() noexcept
 void CDiffSurface::Focus() noexcept
 {
 	if (GetHwnd() != nullptr && ::IsWindowVisible(GetHwnd())) ::SetFocus(GetHwnd());
-}
-
-bool CDiffSurface::IsVisible() const noexcept
-{
-	return GetHwnd() != nullptr && ::IsWindowVisible(GetHwnd()) != FALSE;
 }
 
 void CDiffSurface::SetPalette(const theme::ThemePalette& palette) noexcept
@@ -344,9 +340,15 @@ int CDiffSurface::RowHeight() const noexcept
 	return m_rowHeight > 0 ? m_rowHeight : ScaleDip(18);
 }
 
+int CDiffSurface::HeaderHeight() const noexcept
+{
+	if (m_host == Host::EditorTab) return m_content.truncated ? ScaleDip(24) : 0;
+	return ScaleDip(44);
+}
+
 int CDiffSurface::ContentTop() const noexcept
 {
-	return ScaleDip(44) + ScaleDip(24);
+	return HeaderHeight() + ScaleDip(24);
 }
 
 int CDiffSurface::GutterWidth(HDC dc) const
@@ -513,35 +515,47 @@ void CDiffSurface::PaintSide(HDC dc, const RECT& column, int headerBottom, bool 
 void CDiffSurface::Paint()
 {
 	PAINTSTRUCT ps{};
-	const HDC dc = ::BeginPaint(GetHwnd(), &ps);
-	if (dc == nullptr) return;
+	const auto target = ::BeginPaint(GetHwnd(), &ps);
+	if (target == nullptr) return;
 	RECT client{};
 	::GetClientRect(GetHwnd(), &client);
+	// Present both sides and their captions together, including the first
+	// frame after switching tabs. Fall back to this paint's DC on GDI failure.
+	const bool buffered = m_buffer.Ensure(target, client.right, client.bottom);
+	if (buffered) PaintContent(m_buffer.Dc(), client);
+	if (!buffered || !m_buffer.Present(target, ps.rcPaint)) PaintContent(target, client);
+	::EndPaint(GetHwnd(), &ps);
+}
+
+void CDiffSurface::PaintContent(HDC dc, const RECT& client)
+{
 	FillSolid(dc, client, m_palette.canvas.ToColorRef());
 
 	const int padding = ScaleDip(10);
-	const int headerHeight = ScaleDip(44);
+	const int headerHeight = HeaderHeight();
 	// The caption strip is whatever `ContentTop()` leaves below the header, so its
 	// height is never computed a second time here.
 	const int contentTop = ContentTop();
-	const int closeSide = ScaleDip(28);
-
-	const RECT header{ 0, 0, client.right, headerHeight };
-	FillSolid(dc, header, m_palette.raised.ToColorRef());
-	const std::wstring title = m_content.title.empty()
-		? LocalizedString(STR_WORKBENCH_DIFF_TITLE, L"Diff") : m_content.title;
-	int titleRight = (std::max<int>)(padding, static_cast<int>(client.right) - padding * 2 - closeSide);
-	if (m_content.truncated) {
-		const int noteWidth = ScaleDip(200);
-		RECT note{ (std::max)(padding, titleRight - noteWidth), 0, titleRight, headerHeight };
-		const auto truncatedLabel = LocalizedString(STR_WORKBENCH_DIFF_COMPARISON_TRUNCATED,
-			L"Comparison truncated");
-		PaintText(dc, truncatedLabel.c_str(), note, m_palette.warning.ToColorRef(),
-			DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-		titleRight = (std::max)(padding, static_cast<int>(note.left) - ScaleDip(8));
+	if (headerHeight > 0) {
+		const bool standalone = m_host == Host::Standalone;
+		const RECT header{ 0, 0, client.right, headerHeight };
+		FillSolid(dc, header, m_palette.raised.ToColorRef());
+		const int reserved = standalone ? padding + ScaleDip(28) : 0;
+		int titleRight = (std::max<int>)(padding, static_cast<int>(client.right) - padding - reserved);
+		if (m_content.truncated) {
+			const int noteLeft = standalone ? (std::max)(padding, titleRight - ScaleDip(200)) : padding;
+			const auto label = LocalizedString(STR_WORKBENCH_DIFF_COMPARISON_TRUNCATED, L"Comparison truncated");
+			PaintText(dc, label.c_str(), RECT{ noteLeft, 0, titleRight, headerHeight }, m_palette.warning.ToColorRef(),
+				(standalone ? DT_RIGHT : DT_LEFT) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+			titleRight = (std::max)(padding, noteLeft - ScaleDip(8));
+		}
+		if (standalone) {
+			const auto title = m_content.title.empty()
+				? LocalizedString(STR_WORKBENCH_DIFF_TITLE, L"Diff") : m_content.title;
+			PaintText(dc, title.c_str(), RECT{ padding, 0, titleRight, headerHeight },
+				m_palette.primaryText.ToColorRef(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, true);
+		}
 	}
-	PaintText(dc, title.c_str(), RECT{ padding, 0, titleRight, headerHeight },
-		m_palette.primaryText.ToColorRef(), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS, true);
 
 	const int mid = static_cast<int>(client.right) / 2;
 	const RECT caption{ 0, headerHeight, client.right, contentTop };
@@ -557,15 +571,12 @@ void CDiffSurface::Paint()
 			: LocalizedString(STR_WORKBENCH_DIFF_NO_COMPARISON, L"No comparison is open.");
 		PaintText(dc, message.c_str(), RECT{ padding, contentTop + ScaleDip(16), (std::max<int>)(padding, static_cast<int>(client.right) - padding), client.bottom },
 			m_palette.disabledText.ToColorRef(), DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
-		::EndPaint(GetHwnd(), &ps);
 		return;
 	}
 
 	PaintSide(dc, RECT{ 0, contentTop, mid, client.bottom }, contentTop, true);
 	PaintSide(dc, RECT{ mid + 1, contentTop, client.right, client.bottom }, contentTop, false);
 	FillSolid(dc, RECT{ mid, headerHeight, mid + 1, client.bottom }, m_palette.border.ToColorRef());
-
-	::EndPaint(GetHwnd(), &ps);
 }
 
 void CDiffSurface::InvokeClose()
@@ -578,9 +589,59 @@ void CDiffSurface::InvokeClose()
 	}
 }
 
+bool CDiffSurface::HandleSelectionKey(std::uint32_t key, bool extend, bool control)
+{
+	const int rowCount = static_cast<int>(m_content.rows.size());
+	const int focus = m_selectionFocusRow;
+	switch (key) {
+	case VK_UP:
+		if (rowCount > 0) { MoveSelectionTo(focus < 0 ? 0 : focus - 1, extend); return true; }
+		ScrollTo(m_scrollOffset - RowHeight());
+		return true;
+	case VK_DOWN:
+		if (rowCount > 0) { MoveSelectionTo(focus < 0 ? 0 : focus + 1, extend); return true; }
+		ScrollTo(m_scrollOffset + RowHeight());
+		return true;
+	case VK_PRIOR:
+		if (rowCount > 0) { MoveSelectionTo(focus < 0 ? 0 : focus - 10, extend); return true; }
+		ScrollTo(m_scrollOffset - (std::max)(RowHeight(), m_maxScrollOffset > 0 ? RowHeight() * 10 : 0));
+		return true;
+	case VK_NEXT:
+		if (rowCount > 0) { MoveSelectionTo(focus < 0 ? 0 : focus + 10, extend); return true; }
+		ScrollTo(m_scrollOffset + RowHeight() * 10);
+		return true;
+	case VK_HOME:
+		if (rowCount > 0) { MoveSelectionTo(0, extend); return true; }
+		ScrollTo(0);
+		return true;
+	case VK_END:
+		if (rowCount > 0) { MoveSelectionTo(rowCount - 1, extend); return true; }
+		ScrollTo(m_maxScrollOffset);
+		return true;
+	case 'A':
+		if (control && rowCount > 0) {
+			m_selectionAnchorRow = 0;
+			m_selectionFocusRow = rowCount - 1;
+			::InvalidateRect(GetHwnd(), nullptr, FALSE);
+			return true;
+		}
+		break;
+	case VK_ESCAPE:
+		if (m_host == Host::EditorTab) ClearSelection();
+		else InvokeClose();
+		return true;
+	default: break;
+	}
+	return false;
+}
+
 LRESULT CDiffSurface::DispatchEvent(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
 	switch (msg) {
+	case WM_SHOWWINDOW:
+		// Inactive comparisons retain text and selection, not full-size bitmaps.
+		if (!wp) m_buffer.Reset();
+		break;
 	case WM_ERASEBKGND:
 		return 1;
 	case WM_PAINT:
@@ -661,50 +722,12 @@ LRESULT CDiffSurface::DispatchEvent(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 	case WM_GETDLGCODE:
 		// Arrow keys move the selection here, so they must not be consumed as
 		// dialog navigation before this surface sees them.
+		if (m_host == Host::EditorTab && wp == VK_ESCAPE) return DLGC_WANTMESSAGE;
 		return DLGC_WANTARROWS | DLGC_WANTCHARS;
-	case WM_KEYDOWN: {
-		const bool extend = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
-		const bool control = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
-		const int rowCount = static_cast<int>(m_content.rows.size());
-		const int focus = m_selectionFocusRow;
-		switch (wp) {
-		case VK_UP:
-			if (rowCount > 0) { MoveSelectionTo(focus < 0 ? 0 : focus - 1, extend); return 0; }
-			ScrollTo(m_scrollOffset - RowHeight());
-			return 0;
-		case VK_DOWN:
-			if (rowCount > 0) { MoveSelectionTo(focus < 0 ? 0 : focus + 1, extend); return 0; }
-			ScrollTo(m_scrollOffset + RowHeight());
-			return 0;
-		case VK_PRIOR:
-			if (rowCount > 0) { MoveSelectionTo(focus < 0 ? 0 : focus - 10, extend); return 0; }
-			ScrollTo(m_scrollOffset - (std::max)(RowHeight(), m_maxScrollOffset > 0 ? RowHeight() * 10 : 0));
-			return 0;
-		case VK_NEXT:
-			if (rowCount > 0) { MoveSelectionTo(focus < 0 ? 0 : focus + 10, extend); return 0; }
-			ScrollTo(m_scrollOffset + RowHeight() * 10);
-			return 0;
-		case VK_HOME:
-			if (rowCount > 0) { MoveSelectionTo(0, extend); return 0; }
-			ScrollTo(0);
-			return 0;
-		case VK_END:
-			if (rowCount > 0) { MoveSelectionTo(rowCount - 1, extend); return 0; }
-			ScrollTo(m_maxScrollOffset);
-			return 0;
-		case 'A':
-			if (control && rowCount > 0) {
-				m_selectionAnchorRow = 0;
-				m_selectionFocusRow = rowCount - 1;
-				::InvalidateRect(hwnd, nullptr, FALSE);
-				return 0;
-			}
-			break;
-		case VK_ESCAPE: InvokeClose(); return 0;
-		default: break;
-		}
+	case WM_KEYDOWN:
+		if (HandleSelectionKey(static_cast<std::uint32_t>(wp), (::GetKeyState(VK_SHIFT) & 0x8000) != 0,
+			(::GetKeyState(VK_CONTROL) & 0x8000) != 0)) return 0;
 		break;
-	}
 	case WM_DPICHANGED:
 		ReleaseFont();
 		ReleaseCodiconFont();

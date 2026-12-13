@@ -394,16 +394,17 @@ CLayout* CLayoutMgr::CreateLayout(
 	EColorIndexType	nTypePrev,
 	CLayoutInt		nIndent,
 	CLayoutInt		nPosX,
-	CLayoutColorInfo*	colorInfo
+	CLayoutExInfo&		exInfo
 )
 {
+	// Keep the previous color information owned until pool allocation succeeds.
 	CLayout* pLayout = new (m_layoutMemRes->allocate(sizeof(CLayout))) CLayout(
 		pCDocLine,
 		ptLogicPos,
 		nLength,
 		nTypePrev,
 		nIndent,
-		colorInfo
+		exInfo.DetachColorInfo()
 	);
 
 	if( pCDocLine->GetEol().IsNone() ){

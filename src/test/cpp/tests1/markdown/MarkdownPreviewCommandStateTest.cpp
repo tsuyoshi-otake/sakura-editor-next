@@ -27,6 +27,30 @@ constexpr std::array<MarkdownPreviewCommand, 10> kAllCommands{
 	MarkdownPreviewCommand::TogglePreview,
 };
 
+TEST(MarkdownPreviewCommandState, LinuxIdentityIsExactAndReplacementOwnsTheMinimap)
+{
+	MarkdownPreviewCommandState state;
+	const auto* first = L"vscode-remote://wsl+Linux/project/A.md";
+	const auto* second = L"vscode-remote://wsl+Linux/project/a.md";
+	EXPECT_EQ(MarkdownPreviewCommandOutcome::Applied, state.Apply(MarkdownPreviewCommand::ShowPreview, first, true).outcome);
+	EXPECT_TRUE(state.ReplacesSource());
+	EXPECT_TRUE(state.ObserveActiveSource(second, true));
+	EXPECT_EQ(second, state.SourceIdentity());
+	EXPECT_EQ(MarkdownPreviewCommandOutcome::Applied, state.Apply(MarkdownPreviewCommand::ToggleLock, second, true).outcome);
+	EXPECT_FALSE(state.ObserveActiveSource(first, true));
+	EXPECT_EQ(second, state.SourceIdentity());
+	EXPECT_EQ(MarkdownPreviewCommandOutcome::UnavailableLockedSource,
+		state.Apply(MarkdownPreviewCommand::Refresh, first, true).outcome);
+	for (auto command : { MarkdownPreviewCommand::ShowPreviewToSide, MarkdownPreviewCommand::ShowLockedPreviewToSide })
+		EXPECT_EQ(MarkdownPreviewCommandOutcome::UnsupportedSideEditorGroup, state.Apply(command, first, true).outcome);
+	EXPECT_TRUE(state.ReplacesSource());
+	EXPECT_EQ(MarkdownPreviewCommandOutcome::Applied, state.ToggleNativeSibling(first, true).outcome);
+	EXPECT_FALSE(state.ReplacesSource());
+	EXPECT_EQ(first, state.SourceIdentity());
+	EXPECT_TRUE(state.ObserveActiveSource(L"vscode-remote://wsl+Linux/project/test.tex", false));
+	EXPECT_FALSE(state.IsVisible());
+}
+
 TEST(MarkdownPreviewCommandState, EveryCommandTerminatesInATypedOutcomeFromAFreshState)
 {
 	for (const auto command : kAllCommands) {

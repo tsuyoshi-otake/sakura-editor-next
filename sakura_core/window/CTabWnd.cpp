@@ -137,10 +137,10 @@ LRESULT CTabWnd::TabWndDispatchEvent( [[maybe_unused]] HWND hwnd, UINT uMsg, WPA
 	switch( uMsg )
 	{
 	case WM_LBUTTONDOWN:
-		return OnTabLButtonDown( wParam, lParam );
+		return OnTabLButtonDown( MAKEPOINTS(lParam) );
 
 	case WM_LBUTTONUP:
-		return OnTabLButtonUp( wParam, lParam );
+		return OnTabLButtonUp( MAKEPOINTS(lParam) );
 
 	case WM_MOUSEMOVE:
 		return OnTabMouseMove( wParam, lParam );
@@ -182,12 +182,11 @@ LRESULT CTabWnd::TabWndDispatchEvent( [[maybe_unused]] HWND hwnd, UINT uMsg, WPA
 }
 
 /*! タブ部 WM_LBUTTONDOWN 処理 */
-LRESULT CTabWnd::OnTabLButtonDown( [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+LRESULT CTabWnd::OnTabLButtonDown( POINTS point )
 {
 	// ボタンが押された位置を確認する
 	TCHITTESTINFO hitinfo;
-	hitinfo.pt.x = LOWORD( (DWORD)lParam );
-	hitinfo.pt.y = HIWORD( (DWORD)lParam );
+	hitinfo.pt = { point.x, point.y };
 	int nSrcTab = TabCtrl_HitTest( m_hwndTab, (LPARAM)&hitinfo );
 	if( 0 > nSrcTab )
 		return 1L;
@@ -226,11 +225,10 @@ LRESULT CTabWnd::OnTabLButtonDown( [[maybe_unused]] WPARAM wParam, LPARAM lParam
 }
 
 /*! タブ部 WM_LBUTTONUP 処理 */
-LRESULT CTabWnd::OnTabLButtonUp( [[maybe_unused]] WPARAM wParam, LPARAM lParam )
+LRESULT CTabWnd::OnTabLButtonUp( POINTS point )
 {
 	TCHITTESTINFO	hitinfo;
-	hitinfo.pt.x = LOWORD( (DWORD)lParam );
-	hitinfo.pt.y = HIWORD( (DWORD)lParam );
+	hitinfo.pt = { point.x, point.y };
 	int nDstTab = TabCtrl_HitTest( m_hwndTab, (LPARAM)&hitinfo );
 	if (HasEditorProjection()) {
 		const int capturedClose = m_nTabCloseCapture;
@@ -267,7 +265,7 @@ LRESULT CTabWnd::OnTabLButtonUp( [[maybe_unused]] WPARAM wParam, LPARAM lParam )
 		TabCtrl_GetItemRect(m_hwndTab, m_nTabCloseCapture, &rcItem);
 		GetTabCloseBtnRect(&rcItem, &rcClose, m_nTabCloseCapture == TabCtrl_GetCurSel(m_hwndTab));
 		if( ::PtInRect(&rcClose, hitinfo.pt) ){
-			ExecTabCommand( F_WINCLOSE, MAKEPOINTS(lParam) );
+			ExecTabCommand( F_WINCLOSE, point );
 		}
 		// キャプチャ解除
 		BreakDrag();
@@ -1071,6 +1069,7 @@ void CTabWnd::Close( void )
 	BreakDrag();
 	m_editorProjection.clear();
 	m_editorProjectionActive.reset();
+	m_projectedDirtyInput.clear();
 	m_selectProjectedEditor = {};
 	m_closeProjectedEditor = {};
 	if( GetHwnd() )
@@ -1525,11 +1524,14 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 		const bool bDrawTabCloseBtn = bDispTabClose != DISPTABCLOSE_NO
 			&& (bSelected || bDispTabClose == DISPTABCLOSE_ALLWAYS
 				|| (bDispTabClose == DISPTABCLOSE_AUTO && nTabIndex == m_nTabHover));
+		const bool showDirty = static_cast<std::size_t>(nTabIndex) < m_editorProjection.size()
+			&& m_editorProjection[nTabIndex].inputId == m_projectedDirtyInput
+			&& !(bDrawTabCloseBtn && nTabIndex == m_nTabHover);
 		RECT rcGetItemRect{};
 		TabCtrl_GetItemRect(m_hwndTab, nTabIndex, &rcGetItemRect);
 		const auto content = tabbar::CalculateDocumentTabContentLayout(
 			{ rcGetItemRect.left, rcGetItemRect.top, rcGetItemRect.right, rcGetItemRect.bottom },
-			dpi, m_pShareData->m_Common.m_sTabBar.m_bDispTabIcon != FALSE, bDrawTabCloseBtn);
+			dpi, m_pShareData->m_Common.m_sTabBar.m_bDispTabIcon != FALSE, bDrawTabCloseBtn || showDirty);
 
 		// VS Code と同じ汎用ファイル Codicon を、設定が有効で収まる場合だけ描画する。
 		const COLORREF glyphColor = IsDarkModeActive()
@@ -1562,7 +1564,22 @@ LRESULT CTabWnd::OnDrawItem( [[maybe_unused]] HWND hwnd, [[maybe_unused]] UINT u
 		gr.PopTextForeColor();
 
 		// タブを閉じるボタンを描画
-		if( bDrawTabCloseBtn ){
+		if (showDirty && !content.close.IsEmpty()) {
+			const int inset = tabbar::ScaleDocumentTabDip(4, dpi);
+			const workbench::icons::IconRect box{
+				content.close.left + inset, content.close.top + inset,
+				content.close.right - inset, content.close.bottom - inset };
+			if (!workbench::icons::PaintCodiconByName(hdc, box, L"circle-filled", clrText, m_cCodiconGlyphFont)) {
+				const int x = (content.close.left + content.close.right) / 2;
+				const int y = (content.close.top + content.close.bottom) / 2;
+				gr.PushPen(clrText, 1);
+				gr.PushBrushColor(clrText);
+				::Ellipse(hdc, x - inset, y - inset, x + inset, y + inset);
+				gr.PopBrushColor();
+				gr.PopPen();
+			}
+		}
+		else if( bDrawTabCloseBtn ){
 			DrawTabCloseBtn( gr, &rcGetItemRect, bSelected, (nTabIndex == m_nTabHover) && m_bTabCloseHover );
 		}
 
@@ -2313,12 +2330,20 @@ bool CTabWnd::SetEditorProjection(std::vector<EditorTabProjectionItem> items,
 	return true;
 }
 
+void CTabWnd::SetProjectedDirtyInput(std::string_view inputId)
+{
+	if (!HasEditorProjection() || m_projectedDirtyInput == inputId) return;
+	m_projectedDirtyInput = inputId;
+	if (m_hwndTab) ::InvalidateRect(m_hwndTab, nullptr, FALSE);
+}
+
 void CTabWnd::ClearEditorProjection()
 {
 	if (!HasEditorProjection()) return;
 	BreakDrag();
 	m_editorProjection.clear();
 	m_editorProjectionActive.reset();
+	m_projectedDirtyInput.clear();
 	m_selectProjectedEditor = {};
 	m_closeProjectedEditor = {};
 	Refresh(TRUE, TRUE);

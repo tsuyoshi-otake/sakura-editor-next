@@ -240,11 +240,6 @@ EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::SaveAs(const Save
 	return result;
 }
 
-EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::Revert(const RevertWorkingCopyRequest& request)
-{
-	return RevertTransactional(request.operation, request.inputId);
-}
-
 EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::Close(const CloseWorkingCopyRequest& request)
 {
 	const auto fingerprint = Fingerprint("close", request.operation, request.inputId)
@@ -365,10 +360,12 @@ EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::SaveOrRevert(cons
 	return result;
 }
 
-EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::RevertTransactional(
-	const EditorWorkingCopyOperationMetadata& operation, const std::string& inputId)
+EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::Revert(const RevertWorkingCopyRequest& request)
 {
-	const auto fingerprint = Fingerprint("revert", operation, inputId);
+	const auto& operation = request.operation;
+	const auto& inputId = request.inputId;
+	auto fingerprint = Fingerprint("revert", operation, inputId);
+	if (request.encodingId) fingerprint += "|encoding=" + *request.encodingId;
 	std::optional<LocatedInput> located;
 	bool handled = false;
 	auto result = ValidateAndFind(operation, inputId, fingerprint, located, handled);
@@ -381,6 +378,7 @@ EditorWorkingCopyOperationResult EditorWorkingCopyCoordinator::RevertTransaction
 		.identity = located->document.identity,
 		.version = located->document.documentRevision,
 		.dirty = located->document.dirty,
+		.revertEncodingId = request.encodingId,
 	};
 	EditorWorkingCopyBackendRevertPrepareResult prepared;
 	try {

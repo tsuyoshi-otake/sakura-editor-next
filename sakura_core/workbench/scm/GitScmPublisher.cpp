@@ -339,7 +339,8 @@ ScmCommand BuildSyncStatusBarCommand(const GitScmState& state)
 }
 
 GitPublication BuildGitPublication(const ScmOwner& owner, std::wstring_view repositoryRoot,
-	const GitScmState& state, EUntrackedChangesPolicy policy, const GitDiffTextResolver& text)
+	const GitScmState& state, EUntrackedChangesPolicy policy, const GitDiffTextResolver& text,
+	const GitReadOnlyUriResolver& readOnly)
 {
 	GitPublication publication;
 	auto& provider = publication.provider;
@@ -350,32 +351,38 @@ GitPublication BuildGitPublication(const ScmOwner& owner, std::wstring_view repo
 	// derives `name` from `basename(rootUri)` and falls back to `label`; the
 	// repository row renders `name` and puts `label` in its title.
 	provider.label = std::string(kGitProviderLabel);
-	provider.name = ToUtf8(RepositoryName(repositoryRoot));
-	if (auto root = platform::uri::Uri::FromWindowsPath(repositoryRoot)) {
-		provider.rootUri = *root.value;
+	if (readOnly) {
+		provider.name = ToUtf8(repositoryRoot.substr(repositoryRoot.rfind(L'/') + 1));
+		provider.rootUri = readOnly({});
+		if (!provider.rootUri) publication.rejectedPaths.emplace_back(repositoryRoot);
+		provider.inputBox.enabled = false;
+		provider.inputBox.visible = false;
 	}
+	else {
+		provider.name = ToUtf8(RepositoryName(repositoryRoot));
+		provider.rootUri = platform::uri::Uri::FromWindowsPath(repositoryRoot).value;
+		provider.inputBox.value.clear();
+		// `updateInputBoxPlaceholder` resolves the shortcut and branch through the
+		// same composition boundary as the rest of the SCM strings. The fallback
+		// keeps headless publishers and older callers useful without a resolver.
+		const auto headShortName = GitHeadShortName(state);
+		const auto headShortNameWide = ToWide(headShortName);
+		const std::string fallback = headShortName.empty()
+			? std::string("Message (Ctrl+Enter to commit)")
+			: "Message (Ctrl+Enter to commit on \"" + headShortName + "\")";
+		provider.inputBox.placeholder = headShortName.empty()
+			? LocalizedLabel(text, "GitCommitMessage", {}, fallback)
+			: LocalizedLabel(text, "GitCommitMessageOnBranch", headShortNameWide, fallback);
+		provider.inputBox.enabled = true;
+		provider.inputBox.visible = true;
 
-	provider.inputBox.value.clear();
-	// `updateInputBoxPlaceholder` resolves the shortcut and branch through the
-	// same composition boundary as the rest of the SCM strings. The fallback
-	// keeps headless publishers and older callers useful without a resolver.
-	const auto headShortName = GitHeadShortName(state);
-	const auto headShortNameWide = ToWide(headShortName);
-	const std::string fallback = headShortName.empty()
-		? std::string("Message (Ctrl+Enter to commit)")
-		: "Message (Ctrl+Enter to commit on \"" + headShortName + "\")";
-	provider.inputBox.placeholder = headShortName.empty()
-		? LocalizedLabel(text, "GitCommitMessage", {}, fallback)
-		: LocalizedLabel(text, "GitCommitMessageOnBranch", headShortNameWide, fallback);
-	provider.inputBox.enabled = true;
-	provider.inputBox.visible = true;
-
-	ScmCommand accept;
-	accept.command = "git.commit";
-	accept.title = "Commit";
-	accept.argumentsJson = "[]";
-	provider.acceptInputCommand = accept;
-	provider.statusBarCommands = { BuildCheckoutStatusBarCommand(state, policy), BuildSyncStatusBarCommand(state) };
+		ScmCommand accept;
+		accept.command = "git.commit";
+		accept.title = "Commit";
+		accept.argumentsJson = "[]";
+		provider.acceptInputCommand = accept;
+		provider.statusBarCommands = { BuildCheckoutStatusBarCommand(state, policy), BuildSyncStatusBarCommand(state) };
+	}
 
 	// Upstream declaration order; the SCM view renders groups in this order.
 	auto merge = MakeGroup(owner, provider.handle, kGitMergeGroupId,
@@ -396,8 +403,8 @@ GitPublication BuildGitPublication(const ScmOwner& owner, std::wstring_view repo
 	for (const auto& change : state.changes) {
 		const auto groups = ClassifyChange(change, policy);
 		if (!groups.Any()) continue;
-		const auto absolute = JoinRepositoryPath(repositoryRoot, change.path);
-		auto uri = platform::uri::Uri::FromWindowsPath(absolute);
+		auto uri = readOnly ? readOnly(change.path) :
+			platform::uri::Uri::FromWindowsPath(JoinRepositoryPath(repositoryRoot, change.path)).value;
 		if (!uri) {
 			publication.rejectedPaths.push_back(change.path);
 			continue;
@@ -419,9 +426,11 @@ GitPublication BuildGitPublication(const ScmOwner& owner, std::wstring_view repo
 			case EGitResourceGroup::Untracked: target = &untracked; break;
 			}
 			if (!target) return;
-			ScmResourceState resource{ *uri.value };
-			resource.command = MakeChangeCommand(
-				MakeGitDiffRow(change, status, stagedInIndex), repositoryRoot, text);
+			ScmResourceState resource{ *uri };
+			if (!readOnly) {
+				resource.command = MakeChangeCommand(
+					MakeGitDiffRow(change, status, stagedInIndex), repositoryRoot, text);
+			}
 			resource.tooltip = std::string(GitFileStatusText(status));
 			resource.strikeThrough = IsGitFileStatusStruckThrough(status);
 			target->resources.push_back(std::move(resource));
@@ -433,14 +442,15 @@ GitPublication BuildGitPublication(const ScmOwner& owner, std::wstring_view repo
 		// on screen.
 		if (const auto decoration = GitDecorationStatus(change, groups)) {
 			publication.decorations.push_back(
-				{ uri.value->ToString(), GitFileStatusLetter(*decoration), *decoration });
+				{ uri->ToString(), GitFileStatusLetter(*decoration), *decoration });
 		}
+		if (readOnly) continue;
 		// The rows this change contributes, in the same order they were pushed
 		// into the groups above, so each operand names exactly one rendered row.
 		operandScratch.clear();
 		AppendStageResources(change, groups, operandScratch);
 		for (auto& operand : operandScratch) {
-			publication.operands.push_back({ uri.value->ToString(), std::move(operand) });
+			publication.operands.push_back({ uri->ToString(), std::move(operand) });
 		}
 	}
 
@@ -515,7 +525,7 @@ GitScmPublisher::~GitScmPublisher()
 }
 
 EScmOperationStatus GitScmPublisher::Publish(std::wstring_view repositoryRoot, const GitScmState& state,
-	EUntrackedChangesPolicy policy, const GitDiffTextResolver& text)
+	EUntrackedChangesPolicy policy, const GitDiffTextResolver& text, const GitReadOnlyUriResolver& readOnly)
 {
 	if (m_service == nullptr || !m_owner.IsValid()) return EScmOperationStatus::NotApplicable;
 	if (repositoryRoot.empty() || !state.repository) return Retract();
@@ -523,7 +533,7 @@ EScmOperationStatus GitScmPublisher::Publish(std::wstring_view repositoryRoot, c
 	// repository state stayed identical. Replaying the old provider in that case
 	// would leave stale group labels and diff titles visible, so only the
 	// resolver-free path uses the cheap state cache.
-	if (!text && m_created && policy == m_lastPolicy && m_lastRoot == repositoryRoot && m_lastState == state) {
+	if (!readOnly && !text && m_created && policy == m_lastPolicy && m_lastRoot == repositoryRoot && m_lastState == state) {
 		return EScmOperationStatus::Replayed;
 	}
 
@@ -532,16 +542,17 @@ EScmOperationStatus GitScmPublisher::Publish(std::wstring_view repositoryRoot, c
 	// followed by four ReplaceResources calls is what keeps a refresh from being
 	// observable in a half-applied state, where the branch has already changed
 	// but the file list still belongs to the previous one.
-	auto publication = BuildGitPublication(m_owner, repositoryRoot, state, policy, text);
+	auto publication = BuildGitPublication(m_owner, repositoryRoot, state, policy, text, readOnly);
+	if (readOnly && !publication.rejectedPaths.empty()) return EScmOperationStatus::InvalidPayload;
 	// The build is pure and always yields an empty box; the typed message belongs
 	// to the publisher, not to the repository state, so a refresh triggered by an
 	// unrelated file change cannot discard it.
-	publication.provider.inputBox.value = m_inputBox.value;
-	m_inputBox = publication.provider.inputBox;
+	if (!readOnly) publication.provider.inputBox.value = m_inputBox.value;
 	ScmCreateProviderRequest create;
 	create.provider = std::move(publication.provider);
 	const auto result = m_service->CreateProvider(create);
 	if (!result.Succeeded()) return result.status;
+	m_inputBox = create.provider.inputBox;
 	m_created = true;
 	m_decorations = std::move(publication.decorations);
 	m_operands = std::move(publication.operands);
@@ -554,6 +565,7 @@ EScmOperationStatus GitScmPublisher::Publish(std::wstring_view repositoryRoot, c
 
 EScmOperationStatus GitScmPublisher::SetInputBoxValue(std::string value)
 {
+	if (m_created && !m_inputBox.enabled) return EScmOperationStatus::NotApplicable;
 	if (m_inputBox.value == value) return EScmOperationStatus::Replayed;
 	m_inputBox.value = std::move(value);
 	if (m_service == nullptr || !m_owner.IsValid() || !m_created) return EScmOperationStatus::NotApplicable;

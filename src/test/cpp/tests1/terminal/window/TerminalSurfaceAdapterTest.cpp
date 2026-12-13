@@ -7,19 +7,103 @@
 #include "pch.h"
 
 #include "terminal/model/TerminalModel.h"
+#include "terminal/parser/TerminalParser.h"
+#include "terminal/window/CTerminalWnd.h"
 #include "terminal/window/TerminalRenderMapping.h"
 #include "terminal/window/TerminalSurfaceAdapter.h"
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
+#include <thread>
 #include <vector>
 
 namespace terminal {
 namespace {
 
 using workbench::rendering::EFrameSurfaceAdapterStatus;
+
+TEST(TerminalSurfaceAdapter, StreamingRowsPublishNativePixelsWithoutAnotherParentLayout)
+{
+	// Completely off-screen children can receive empty PAINTSTRUCT clips.
+	// A transparent, nonactivating parent keeps a drawable client area.
+	const auto instance = ::GetModuleHandleW(nullptr);
+	struct Parent {
+		HWND hwnd;
+		~Parent() { if (hwnd) ::DestroyWindow(hwnd); }
+	} parent{ ::CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+		L"STATIC", L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0,
+		480, 240, nullptr, nullptr, instance, nullptr) };
+	ASSERT_NE(nullptr, parent.hwnd);
+	ASSERT_TRUE(::SetLayeredWindowAttributes(parent.hwnd, 0, 0, LWA_ALPHA));
+	::ShowWindow(parent.hwnd, SW_SHOWNOACTIVATE);
+
+	std::shared_ptr<const CTerminalWnd::NativeFrame> frame;
+	auto bridge = std::make_shared<TerminalNativeFrameBridge>(nullptr, nullptr, nullptr,
+		[&](auto pixels) { frame = std::move(pixels); });
+	TerminalModel model(32, 8);
+	TerminalParser parser(model);
+	parser.Feed("START\r\nshown-1\r\n");
+	static_cast<void>(model.ConsumeDirtyRows());
+	CTerminalWnd pane;
+	ASSERT_TRUE(pane.Create(parent.hwnd, instance));
+	pane.SetNativeFrameBridge(bridge);
+	pane.SetNativeFrameReadySink([&] { bridge->Submit(pane.TakeNativeFrame()); });
+	pane.SetModel(&model);
+	pane.Layout(RECT{ 0, 0, 480, 240 }, 96);
+	const auto awaitFrame = [&](std::uint64_t previous) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+		while (std::chrono::steady_clock::now() < deadline) {
+			MSG message{};
+			if (::PeekMessageW(&message, pane.GetHwnd(), WM_APP, 0xBFFF, PM_REMOVE)) {
+				::DispatchMessageW(&message);
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			if (frame && frame->requestId > previous) return true;
+		}
+		return false;
+	};
+	// The panel's first synchronous layout commits the initial complete DIB.
+	ASSERT_TRUE(::RedrawWindow(parent.hwnd, nullptr, nullptr, RDW_ALLCHILDREN | RDW_INVALIDATE | RDW_UPDATENOW));
+	ASSERT_TRUE(::GdiFlush());
+	ASSERT_TRUE(pane.CommitGdiFrame());
+	ASSERT_TRUE(awaitFrame(0));
+	const auto first = frame;
+	ASSERT_TRUE(first->IsValid());
+	ASSERT_EQ(first->width * 4, first->pitch);
+	ASSERT_EQ(static_cast<LONG>(first->height), first->dirtyRect.bottom);
+
+	// Subsequent task lines invalidate only their row. No parent resize,
+	// focus change or explicit CommitGdiFrame may be needed to see them.
+	for (const auto* line : { "shown-2\r\n", "shown-3\r\n" }) {
+		const auto previous = frame->requestId;
+		parser.Feed(line);
+		ASSERT_TRUE(pane.NotifyFrameContent().Accepted());
+		pane.InvalidateDirtyRows(model.ConsumeDirtyRows());
+		ASSERT_TRUE(::UpdateWindow(pane.GetHwnd()));
+		ASSERT_TRUE(awaitFrame(previous));
+		ASSERT_TRUE(frame->IsValid());
+		EXPECT_EQ(first->layoutEpoch, frame->layoutEpoch);
+		EXPECT_GT(frame->dirtyRect.top, 0);
+		EXPECT_LT(frame->dirtyRect.bottom, static_cast<LONG>(first->height));
+		bool changed = false;
+		for (LONG y = frame->dirtyRect.top; y < frame->dirtyRect.bottom; ++y) {
+			const auto original = static_cast<std::size_t>(y) * first->pitch + frame->dirtyRect.left * 4;
+			const auto current = static_cast<std::size_t>(y - frame->dirtyRect.top) * frame->pitch;
+			if (std::memcmp(first->pixels->data() + original, frame->pixels->data() + current, frame->pitch) != 0) {
+				changed = true;
+				break;
+			}
+		}
+		EXPECT_TRUE(changed);
+		EXPECT_FALSE(pane.HasPendingFrame());
+	}
+}
 
 TEST(TerminalSurfaceAdapter, DirtyRowsStayLimitedToTheVisibleViewport)
 {

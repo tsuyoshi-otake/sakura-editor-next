@@ -264,6 +264,13 @@ void CMainStatusBar::SetProblemsStatus(ProblemsStatusbarState state)
 	if (m_hwndStatusBar != nullptr) ::InvalidateRect(m_hwndStatusBar, nullptr, FALSE);
 }
 
+void CMainStatusBar::SetRemoteHost(std::wstring label)
+{
+	if (m_remoteHost == label) return;
+	m_remoteHost = std::move(label);
+	if (m_hwndStatusBar) ::InvalidateRect(m_hwndStatusBar, nullptr, FALSE);
+}
+
 void CMainStatusBar::SetRepositoryStatus(RepositoryStatusbarState state)
 {
 	if (m_repositoryStatus == state) return;
@@ -423,14 +430,14 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 	// high-contrast foreground.
 	FillSolidRect(target, client, m_palette.accent.ToColorRef());
 	::SetBkMode(target, TRANSPARENT);
-	::SetTextColor(target, m_palette.highlightText.ToColorRef());
+	::SetTextColor(target, GetTextColor());
 	const HFONT font = reinterpret_cast<HFONT>(::SendMessageW(m_hwndStatusBar, WM_GETFONT, 0, 0));
 	const HGDIOBJ oldFont = font == nullptr ? nullptr : ::SelectObject(target, font);
 	m_statusbarHitTargets.clear();
 
 	const UINT dpi = static_cast<UINT>(::GetDpiForWindow(m_hwndStatusBar));
 	const int itemInset = workbench::icons::ScaleDip(workbench::icons::kStatusItemInsetDip, dpi);
-	const COLORREF iconColor = m_palette.highlightText.ToColorRef();
+	const COLORREF iconColor = GetTextColor();
 
 	// 実 VS Code は StatusBarItem.text も SourceControl.statusBarCommands の
 	// Command.title も同じ renderLabelWithIcons で描く。
@@ -466,7 +473,8 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 	if (IsStatusbarEntryVisible(kRemoteHostStatusId)) {
 		const int remoteIconSide = InlineStatusIconSide(height, dpi);
 		const auto runs = workbench::icons::ParseLabelWithIcons(
-			kRemoteHostLabel, workbench::icons::CCodiconFont::Instance().FaceName());
+			m_remoteHost.empty() ? std::wstring(kRemoteHostLabel) : kRemoteHostLabel + (L" " + m_remoteHost),
+			workbench::icons::CCodiconFont::Instance().FaceName());
 		const int itemWidth = workbench::icons::StatusItemPartWidthPixels(
 			measureLabelRuns(runs, remoteIconSide), dpi);
 		const int right = std::min(width, leftCursor + itemWidth);
@@ -616,8 +624,11 @@ void CMainStatusBar::PaintStatusBar(HDC dc) const noexcept
 		if ((style & SBT_OWNERDRAW) != 0) {
 			DRAWITEMSTRUCT drawItem{ ODT_STATIC, 0, static_cast<UINT>(part), ODA_DRAWENTIRE, 0,
 				m_hwndStatusBar, target, partRect, static_cast<ULONG_PTR>(itemData) };
+			// A part must not change the text, font or clipping of its neighbours.
+			const int saved = ::SaveDC(target);
 			::SendMessageW(::GetParent(m_hwndStatusBar), WM_DRAWITEM,
 				static_cast<WPARAM>(::GetDlgCtrlID(m_hwndStatusBar)), reinterpret_cast<LPARAM>(&drawItem));
+			if (saved) ::RestoreDC(target, saved);
 		} else if (textLength != 0) {
 			// Each part already reserves the full adjacent gap. Keep half before the
 			// label and leave the other half after it so exact GDI extents do not

@@ -810,20 +810,15 @@ adding one-off HWND branches. Unsupported capabilities are explicit.
   `outline`. VS Code's Activity Bar toggle compares containers, so any code
   answering "is this Activity Bar entry already active" reads
   `activeContainers.sideBar`, not the container's active view.
-- Recorded divergence (omit, don't fake): the bottom Panel header renders only
-  Problems, Output, and Terminal. VS Code also contributes Ports
-  (`~remote.forwardedPortsContainer`) and Debug Console (`workbench.panel.repl`)
-  to this Part, and both stay in the contribution catalog, but neither gets a tab.
-  Ports forwards through a Remote Development authority this fork already refuses,
-  and a Debug Console reads a DAP adapter process and transport that do not exist
-  here, so a tab for either could never resolve to a view. Both previously shipped
-  as `WS_DISABLED` buttons; a permanently inert tab is chrome that promises a
-  surface, so the container is omitted from the header instead. `PortForwardingService`,
-  `DebugConsoleModel`, `DapSession`, `DapProtocolCodec`, and
-  `LaunchConfigurationCatalog` are untouched and still pass their suites; only the
-  header buttons and their `BottomPanelTab` selection paths were removed. Restoring
-  a tab means implementing its view projection, not re-adding the button.
-- Run and Debug, Ports, Debug Console, moving the whole Panel
+- The Panel header follows VS Code contribution order (b0c938524): Problems,
+  Output, Debug Console (`workbench.panel.repl`), Terminal and Ports
+  (`~remote.forwardedPortsContainer`). `CBottomPanelTool` borrows its auxiliary
+  tools before Create, creates each page on first attachment, and projects only
+  the committed container. Omit unavailable tools and require a live connection
+  for Ports. The layout owner chooses a replacement container on disconnect.
+  The workbench pumps debug and tunnel lifetimes even while hidden. Detaching
+  a page only changes the projection, without stopping either service (#457, #458).
+- Moving the whole Panel
   (`workbench.action.movePanelToSecondarySideBar`), and panel position/alignment
   remain typed unsupported boundaries. A unified command/context route is still
   required. Moving a built-in Activity

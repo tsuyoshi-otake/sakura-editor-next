@@ -57,11 +57,87 @@ and `searchWidget.ts`, read as source rather than inferred from a screenshot.
 
 ## Activation Goes Through the Marker Path
 
-Activating a result calls `CEditWnd::OpenDocumentAtMarkerPosition`, which is the
+Activating a local result calls `CEditWnd::OpenDocumentAtMarkerPosition`, which is the
 same function the Problems panel activates a marker with. Search records 1-based
 UTF-16 line/column and `OpenSearchMatch` converts to the zero-based form that
 path takes. There is deliberately only one activation path: a marker and a search
 match must never land differently.
+
+## Remote search (#318 G2)
+
+`CSearchWorkbenchTool::SetRemoteRoot` binds one connection epoch to
+`remote::RemoteDevelopment::Search`. The same query widget, 300 ms debounce
+and grouped result list serve that connection. The transport completes on the
+owning UI thread. Every query change advances the generation before cancelling
+the previous operation, including cancellation that completes inline. Late
+callbacks hold a weak reference to the original connection projection.
+
+- The Linux service supplies the exact URI, workspace-relative path, version
+  and one-based UTF-16 match coordinates. `ActivateRow` looks up the target by
+  URI, so dismissing a file cannot associate another row with its version.
+  The composition root opens the matching version through the remote service.
+- Switching connection clears the input fields and debounce. A disconnected
+  projection stays remote and reports unavailability. Only an explicit
+  `ClearRemoteRoot` restores the local engine. The local replace admission and
+  activation callbacks cannot consume remote matches.
+- **Divergence.** Match Case and Match Whole Word apply to a single line
+  (128 UTF-16 units, 256 candidates). VS Code [checks word boundaries on
+  the search expression](https://github.com/microsoft/vscode/blob/main/src/vs/editor/common/model/textModelSearch.ts).
+  To keep results and edits consistent with this editor's existing local
+  search, `RemoteSearchWords` uses `CSearchAgent::CreateWordList` and
+  `SearchStringWord`. A multi-word query matches any of the parsed terms.
+  The Linux agent can only propose candidates because the native parser
+  depends on editor settings and character widths. Truncation remains
+  visible even if the host rejects candidates. Regex and legacy Grep are
+  outside this path.
+- `SearchRequestSafetyTest.Remote*` exercises dismissal, activation,
+  replacement isolation, disconnection and results from prior generations.
+
+### Version-pinned remote replace (#318 F05, #464)
+
+`SearchRemoteOperations::replace` enables single-hit, per-file and cross-file
+replacement. `ReplaceRemote` maps each surviving URI and exact match to its
+pinned snapshot. A file gesture requires its entire original hit list.
+Replace All captures the remaining matches in order, including collapsed
+rows and excluding dismissed hits and files. A truncated search blocks both
+operations. A fresh confirmation covers the count, target, literal edit,
+word and Preserve Case options and skipped entries. The modal return must still match the
+original view, generation, connection, snapshot and edit.
+
+`ApplyPreserveCase` is the shared transformation used by preview, local
+replacement and remote replacement. It uses Windows invariant case mapping.
+The [VS Code case rules](https://github.com/microsoft/vscode/blob/main/src/vs/base/common/search.ts#L6-L42)
+pair equal numbers of hyphens or underscores when just one separator qualifies.
+Other mixed-case matches affect the initial letter. The mapping can differ
+from JavaScript Unicode expansions. The service still verifies the original
+preview and word boundaries against the pinned bytes. Unsupported folds fail closed.
+
+The Linux agent has no atomic multi-file transaction. `remote::RemoteReplace`
+owns one immutable plan and one file transfer at a time. The host rejects a
+batch containing an open document before the first write. Each file must be
+strict UTF-8 or BOM-marked UTF-16 LE/BE within 2 MiB before and after the
+edit. `PinnedText` preserves the BOM and byte order. The literal replacement
+is limited to one line and 4096 UTF-16 units. Empty text deletes a match.
+The server checks each version during an optimistic save. Concurrent writers
+can race the last version check.
+
+`RemoteReplaceResult::Completed()` lists confirmed files in order, including
+verified no-ops with zero changes. A conflict, failure or cancellation stops
+the remaining files. Esc or the stop button cancels a read or staging. Once
+commit starts, its reply determines the outcome before the batch can stop.
+Query edits never cancel a submitted save. Only a validated full set of
+receipts refreshes automatically. A partial status lists the failed path,
+completed count and saved files. Do not report zero matches while the old
+rows are invalidated. The window text preserves the full status. Inspect
+unknown publications and search explicitly before another user decision.
+Switching authorities discards the old terms and status. The host owns late
+outcomes and reloads settings on confirmed changes even after a partial run.
+
+`RemoteReplaceTest` covers ordering, cancellation during commit, lost
+acknowledgements and no-op files. `SearchRequestSafetyTest.RemoteReplaceAll*`
+exercises consent and display. `RemoteEditLiveTest` performs byte readback
+and forces a concurrent edit on the second of three Linux files. A separate
+trial cancels after the first confirmed save and checks both remaining pins.
 
 ## Divergences
 

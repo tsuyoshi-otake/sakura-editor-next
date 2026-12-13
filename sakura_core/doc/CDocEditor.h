@@ -12,6 +12,8 @@
 #include "doc/CDocListener.h"
 #include "cmd/COpeBuf.h"
 
+#include <string_view>
+
 class CEditDoc;
 class CDocLineMgr;
 class CNativeW;
@@ -89,6 +91,9 @@ public:
 	void AddLineStrX( const wchar_t*, int );	/* 末尾に行を追加 Ver1.5 */
 	//! Transfers a decoded line buffer into the logical document without a final copy.
 	void AddLineStrXMove(CNativeW* pcData);
+	//! Split decoded memory into a detached line list, preserving mixed EOL.
+	//! A rejected or throwing append leaves staged lines for the caller to discard.
+	[[nodiscard]] bool AppendDecodedLines(std::wstring_view content, std::size_t maxLines = 0);
 
 private:
 	CDocLineMgr* m_pcDocLineMgr;

@@ -75,6 +75,9 @@
     <Filter Include="Test Files\theme">
       <UniqueIdentifier>{76a0a45e-2586-4076-a6cb-76407e8e9e7b}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Test Files\tex">
+      <UniqueIdentifier>{dce110e3-1a99-4182-8c55-f4f8a336c4c6}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Test Files\markdown">
       <UniqueIdentifier>{812bfa2c-bc3f-4632-9877-fd0db69f872a}</UniqueIdentifier>
     </Filter>
@@ -96,6 +99,15 @@
       <Filter>Test Files</Filter>
     </ClInclude>
     <ClInclude Include="..\src\test\cpp\tests1\ScopedLanguageSelection.h">
+      <Filter>Test Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\test\cpp\tests1\remote\RemoteTransferFixture.h">
+      <Filter>Test Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\test\cpp\tests1\remote\RemoteFileFixture.h">
+      <Filter>Test Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\test\cpp\tests1\remote\RemoteLiveFixture.h">
       <Filter>Test Files</Filter>
     </ClInclude>
     <ClInclude Include="..\src\test\cpp\tests1\workbench\OutputServiceRustShadowAbi.h">
@@ -126,6 +138,9 @@
       <Filter>Test Files</Filter>
     </ClCompile>
     <ClCompile Include="..\src\test\cpp\tests1\window\EditorTestSuite.cpp">
+      <Filter>Other Files\window</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\window\WorkbenchSaveAllTest.cpp">
       <Filter>Other Files\window</Filter>
     </ClCompile>
     <ClCompile Include="..\src\test\cpp\tests1\window\UiaTestSuite.cpp">
@@ -228,10 +243,76 @@
     <ClCompile Include="..\src\test\cpp\tests1\workbench\PortForwardingServiceTest.cpp">
       <Filter>Test Files\workbench</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteSaveAsDialogTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteRecoveryTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteTaskLiveTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteTaskCatalogTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteExplorerLiveTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteTransferTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteGitTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteSettingsTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteReplaceTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteTerminalBackendTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteScmTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteEditorTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteDevelopmentTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteMarkdownLiveTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteFilesTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteSessionTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteIdentityTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\remote\RemoteConnectionDialogTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\workbench\PortForwardingControllerTest.cpp">
+      <Filter>Test Files\workbench</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\test\cpp\tests1\debug\DapProtocolCodecTest.cpp">
       <Filter>Test Files\debug</Filter>
     </ClCompile>
     <ClCompile Include="..\src\test\cpp\tests1\debug\DapSessionTest.cpp">
+      <Filter>Test Files\debug</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\debug\LocalDebugServiceTest.cpp">
+      <Filter>Test Files\debug</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\debug\DebugWorkbenchWindowTest.cpp">
+      <Filter>Test Files\debug</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\debug\DebugAdapterProcessTest.cpp">
       <Filter>Test Files\debug</Filter>
     </ClCompile>
     <ClCompile Include="..\src\test\cpp\tests1\debug\DebugConsoleModelTest.cpp">
@@ -391,6 +472,9 @@
 	  <Filter>Test Files\workbench</Filter>
 	</ClCompile>
 	<ClCompile Include="..\src\test\cpp\tests1\workbench\ControlPlatformWorkingCopyPersistenceStoreTest.cpp">
+	  <Filter>Test Files\workbench</Filter>
+	</ClCompile>
+	<ClCompile Include="..\src\test\cpp\tests1\workbench\CEditDocWorkingCopyBackendTest.cpp">
 	  <Filter>Test Files\workbench</Filter>
 	</ClCompile>
 	<ClCompile Include="..\src\test\cpp\tests1\workbench\CEditDocWorkingCopyPersistenceAdapterTest.cpp">
@@ -818,6 +902,9 @@
     </ClCompile>
     <ClCompile Include="..\src\test\cpp\tests1\markdown\MarkdownParserTest.cpp">
       <Filter>Test Files\markdown</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\test\cpp\tests1\tex\TexDocumentTest.cpp">
+      <Filter>Test Files\tex</Filter>
     </ClCompile>
     <ClCompile Include="..\src\test\cpp\tests1\markdown\MarkdownRemoteImageFetcherTest.cpp">
       <Filter>Test Files\markdown</Filter>

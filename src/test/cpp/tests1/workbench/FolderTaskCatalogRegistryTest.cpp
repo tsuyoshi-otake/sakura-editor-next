@@ -20,6 +20,7 @@ using config::WorkspaceContextSnapshot;
 using config::WorkspaceFolderDescriptor;
 using workbench::tasks::CFolderTaskCatalogRegistry;
 using workbench::tasks::EFolderTaskCatalogRegistryStatus;
+using workbench::tasks::SelectTaskCommandCandidates;
 using workbench::workspace::CWorkspaceArtifactDocumentService;
 using workbench::workspace::EWorkspaceArtifactDocumentKind;
 using workbench::workspace::EWorkspaceArtifactDocumentSource;
@@ -211,6 +212,71 @@ TEST(FolderTaskCatalogRegistry, StoppedArtifactBatchDoesNotPublishASeparatelyRea
 		registry.Reconcile(Context(EWorkspaceKind::Folder, 29, { engine }), artifacts).status);
 	EXPECT_EQ(accepted.revision, registry.Snapshot().revision);
 	EXPECT_EQ(L"good", registry.SnapshotForFolder(engine)->catalog.definitions.front().label);
+}
+
+TEST(FolderTaskCatalogRegistry, BuildAndTestPromptWithoutAnExplicitRunnableDefault)
+{
+	CWorkspaceArtifactDocumentService artifacts;
+	CFolderTaskCatalogRegistry registry;
+	const auto engine = ParseUri(L"file:///C:/Work/engine");
+	const auto tasks = ParseUri(L"file:///C:/Work/engine/.vscode/tasks.json");
+	ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::Folder, tasks, 30, 1,
+		R"json({"version":"2.0.0","tasks":[
+			{"label":"release","command":"release","group":"build"},
+			{"label":"debug","command":"debug","group":"build"},
+			{"label":"unit","command":"test","group":"test"},
+			{"label":"background","command":"watch","isBackground":true,"group":{"kind":"build","isDefault":true}},
+			{"label":"other","command":"other"}
+		]})json", engine)).Succeeded());
+	ASSERT_TRUE(registry.Reconcile(Context(EWorkspaceKind::Folder, 30, { engine }), artifacts).Succeeded());
+	const auto folders = registry.Snapshot().folders;
+	const auto build = SelectTaskCommandCandidates(folders, L"build");
+	EXPECT_FALSE(build.runDirectly);
+	ASSERT_EQ(2U, build.candidates.size());
+	EXPECT_EQ(L"debug", build.candidates[0].label);
+	EXPECT_EQ(L"release", build.candidates[1].label);
+	const auto test = SelectTaskCommandCandidates(folders, L"test");
+	EXPECT_FALSE(test.runDirectly);
+	ASSERT_EQ(1U, test.candidates.size());
+	EXPECT_EQ(L"unit", test.candidates.front().label);
+	EXPECT_EQ(4U, SelectTaskCommandCandidates(folders, {}).candidates.size());
+}
+
+TEST(FolderTaskCatalogRegistry, OnlyOneDistinctDefaultMayBypassTheGroupPicker)
+{
+	CWorkspaceArtifactDocumentService artifacts;
+	CFolderTaskCatalogRegistry registry;
+	const auto workspace = ParseUri(L"file:///C:/Work/demo.code-workspace");
+	const auto engine = ParseUri(L"file:///C:/Work/engine");
+	const auto tools = ParseUri(L"file:///C:/Work/tools");
+	const auto context = Context(EWorkspaceKind::Workspace, 30, { engine, tools });
+	ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::WorkspaceFile, workspace, 30, 1,
+		R"json({"tasks":{"version":"2.0.0","tasks":[
+			{"label":"a","command":"a","group":"test"},
+			{"label":"default","command":"workspace","group":{"kind":"test","isDefault":true}}
+		]}})json")).Succeeded());
+	ASSERT_TRUE(registry.Reconcile(context, artifacts).Succeeded());
+	const auto single = SelectTaskCommandCandidates(registry.Snapshot().folders, L"test");
+	ASSERT_EQ(1U, single.candidates.size());
+	EXPECT_TRUE(single.runDirectly);
+	EXPECT_EQ(L"workspace", single.candidates.front().command);
+	const auto missing = SelectTaskCommandCandidates(registry.Snapshot().folders, L"build");
+	EXPECT_FALSE(missing.runDirectly);
+	EXPECT_TRUE(missing.candidates.empty());
+
+	const auto tasks = ParseUri(L"file:///C:/Work/engine/.vscode/tasks.json");
+	ASSERT_TRUE(artifacts.Apply(Update(EWorkspaceArtifactDocumentSource::Folder, tasks, 30, 2,
+		R"json({"version":"2.0.0","tasks":[
+			{"label":"default","command":"engine","group":{"kind":"test","isDefault":true}},
+			{"label":"z","command":"z","group":"test"}
+		]})json", engine)).Succeeded());
+	ASSERT_TRUE(registry.Reconcile(context, artifacts).Succeeded());
+	const auto multiple = SelectTaskCommandCandidates(registry.Snapshot().folders, L"test");
+	ASSERT_EQ(2U, multiple.candidates.size());
+	EXPECT_FALSE(multiple.runDirectly);
+	// Registry snapshots enumerate slots by identity, not workspace order.
+	EXPECT_THAT((std::vector<std::wstring>{ multiple.candidates[0].command, multiple.candidates[1].command }),
+		::testing::UnorderedElementsAre(L"engine", L"workspace"));
 }
 
 TEST(FolderTaskCatalogRegistry, StopClearsSlotsAndRejectsLaterReconcile)

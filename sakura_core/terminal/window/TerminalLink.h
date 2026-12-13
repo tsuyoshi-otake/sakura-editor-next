@@ -3,7 +3,11 @@
 
 #include "terminal/window/TerminalRenderMapping.h"
 
+#include <cstdint>
+#include <functional>
 #include <optional>
+#include <string>
+#include <string_view>
 
 namespace terminal {
 
@@ -22,5 +26,12 @@ struct TerminalWebLink final {
 inline constexpr std::size_t kTerminalLinkScanLimit = 8192;
 [[nodiscard]] std::optional<TerminalWebLink> DetectTerminalWebLink(
 	const TerminalModel& model, TerminalSelectionPoint point );
+
+using TerminalRemotePortResolver = std::function<std::optional<std::uint16_t>(std::uint16_t)>;
+
+//! The Ports service forwards explicit IPv4 loopback leases only. Never open
+//! a remote loopback URL on a Windows port by assuming the two ports match.
+[[nodiscard]] std::optional<std::wstring> ResolveRemoteTerminalWebLink(
+	std::wstring_view uri, const TerminalRemotePortResolver& resolve );
 
 } // namespace terminal

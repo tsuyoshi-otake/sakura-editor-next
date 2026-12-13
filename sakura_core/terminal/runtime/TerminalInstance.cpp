@@ -191,6 +191,21 @@ struct TerminalInstance::Impl {
 			const std::lock_guard lock(stateMutex);
 			if (outcomePublished || state == TerminalInstanceState::Retired) return;
 		}
+		if (request.origin == TerminalInstanceOrigin::Task) {
+			try {
+				const std::lock_guard lock(taskProjectionMutex);
+				if (!taskProjected) {
+					// A task can start before the tab exists, or keep running
+					// while its workspace is detached. No renderer borrows the
+					// model until the acquiring UI has crossed this barrier.
+					(void)DrainOutput(CTerminalSession::DrainMode::DetachedTask);
+					return;
+				}
+			} catch (...) {
+				RequestClose(TerminalInstanceCloseReason::HostLost);
+				return;
+			}
+		}
 		Publish(TerminalInstanceEventKind::OutputAvailable);
 	}
 
@@ -356,6 +371,7 @@ struct TerminalInstance::Impl {
 
 		const std::weak_ptr<Impl> weak = weakSelf;
 		TerminalSessionCallbacks callbacks;
+		if (request.origin == TerminalInstanceOrigin::Task) callbacks.outputRead = std::move(request.taskOutput);
 		callbacks.outputAvailable = [weak] {
 			if (const auto current = weak.lock()) current->OnOutputAvailable();
 		};
@@ -408,13 +424,22 @@ struct TerminalInstance::Impl {
 		} catch (...) {
 			startResult = TerminalStartResult::Failure(ERROR_UNHANDLED_EXCEPTION, L"Terminal session start raised an exception.");
 		}
-		const auto sessionState = sessionToStart->GetState();
+		TerminalSessionState sessionState;
 		bool closeAfterStart = false;
 		{
 			const std::lock_guard lock(stateMutex);
 			startInProgress = false;
+			sessionState = sessionToStart->GetState();
 			sessionStateValue = sessionState;
 			closeAfterStart = closeRequested;
+		}
+
+		// A short task may reach EOF while Start is still constructing the
+		// writer. A successful backend launch still has a real instance and
+		// output to project. Only the completion callback owns its outcome.
+		if (request.origin == TerminalInstanceOrigin::Task && startResult.succeeded && !closeAfterStart
+			&& sessionState != TerminalSessionState::Running) {
+			return { TerminalInstanceStartStatus::Started, 0, {} };
 		}
 
 		if (startResult.succeeded && !closeAfterStart && sessionState == TerminalSessionState::Running) {
@@ -535,24 +560,25 @@ struct TerminalInstance::Impl {
 	bool HasUndrainedOutput() const noexcept
 	{
 		const std::lock_guard lock(stateMutex);
-		return session && !outcomePublished && session->GetQueuedOutputBytes() > 0;
+		return session && (!outcomePublished || request.origin == TerminalInstanceOrigin::Task)
+			&& session->GetQueuedOutputBytes() > 0;
 	}
 
-	TerminalInstanceDrainResult DrainOutput()
+	TerminalInstanceDrainResult DrainOutput(CTerminalSession::DrainMode mode = CTerminalSession::DrainMode::Frame)
 	{
 		TerminalInstanceDrainResult result;
 		CTerminalSession* sessionValue = nullptr;
 		{
 			const std::lock_guard lock(stateMutex);
-			if (!session || outcomePublished) return result;
+			// Task completion can reach the UI before the last coalesced wake.
+			if (!session || (outcomePublished && request.origin != TerminalInstanceOrigin::Task)) return result;
 			sessionValue = session.get();
 			result.sessionRunning = sessionStateValue == TerminalSessionState::Running;
 		}
 		result.found = true;
 		static_cast<void>(FlushPendingProtocolInput());
-		const auto bytes = sessionValue->DrainOutput();
+		const auto bytes = sessionValue->DrainOutput(mode);
 		result.bytesDrained = bytes.size();
-		if (request.origin == TerminalInstanceOrigin::Task) result.drainedOutput = bytes;
 		bool parserFailed = false;
 		std::wstring beforeTitle;
 		std::uint64_t beforeSynchronizedCommit = 0;
@@ -816,6 +842,8 @@ struct TerminalInstance::Impl {
 	std::weak_ptr<Impl> weakSelf;
 	mutable std::mutex stateMutex;
 	mutable std::mutex modelMutex;
+	std::mutex taskProjectionMutex;
+	bool taskProjected{};
 	TerminalTargetCoordinate coordinate;
 	//! Assigned once at construction and never reassigned. Origin, environment
 	//! policy, and task run id are read from here rather than mirrored into
@@ -1021,6 +1049,30 @@ TerminalInstanceDrainResult TerminalInstance::DrainOutput()
 	return m_impl ? m_impl->DrainOutput() : TerminalInstanceDrainResult{};
 }
 
+bool TerminalInstance::AttachTaskProjection() noexcept
+{
+	if (!m_impl || Origin() != TerminalInstanceOrigin::Task) return false;
+	const std::lock_guard lock(m_impl->taskProjectionMutex);
+	if (m_impl->taskProjected) return false;
+	m_impl->taskProjected = true;
+	return true;
+}
+
+void TerminalInstance::DetachTaskProjection() noexcept
+{
+	if (!m_impl || Origin() != TerminalInstanceOrigin::Task) return;
+	try {
+		const std::lock_guard lock(m_impl->taskProjectionMutex);
+		if (!m_impl->taskProjected) return;
+		m_impl->taskProjected = false;
+		if (m_impl->HasUndrainedOutput()) {
+			(void)m_impl->DrainOutput(CTerminalSession::DrainMode::DetachedTask);
+		}
+	} catch (...) {
+		m_impl->RequestClose(TerminalInstanceCloseReason::HostLost);
+	}
+}
+
 bool TerminalInstance::HasUndrainedOutput() const noexcept
 {
 	return m_impl && m_impl->HasUndrainedOutput();
@@ -1056,6 +1108,18 @@ bool TerminalInstance::HasPendingProtocolInput() const noexcept
 	if (!m_impl) return false;
 	const std::lock_guard lock(m_impl->stateMutex);
 	return !m_impl->pendingProtocolInput.empty();
+}
+
+bool TerminalInstance::HasQueuedInput() const noexcept
+{
+	if (!m_impl) return false;
+	CTerminalSession* session = nullptr;
+	{
+		const std::lock_guard lock(m_impl->stateMutex);
+		if (!m_impl->pendingProtocolInput.empty()) return true;
+		session = m_impl->session.get();
+	}
+	return session && session->GetQueuedInputBytes() != 0;
 }
 
 bool TerminalInstance::ProtocolInputRejected() const noexcept

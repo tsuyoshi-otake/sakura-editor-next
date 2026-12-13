@@ -13,7 +13,7 @@ the only remote content admitted, through a bounded anonymous native loader.
 | Headings, paragraphs, emphasis, strong, inline code | Typed blocks/spans, native measurement and paint | Implemented |
 | Lists, block quotes, rules, fenced code | Typed blocks with stable source-line ranges | Implemented |
 | Tables | Native rows/cells/alignment; no HTML execution | Implemented |
-| Links and images | Typed URI disposition; local images and Strict HTTPS image responses render; unsafe schemes, non-image responses, and insecure redirects fail closed | Partial: link activation remains gated |
+| Links and images | Local, Linux workspace and bounded Strict HTTPS images render. Linux workspace file links use the active remote provider | Partial. No external or local link launch |
 | Raw HTML | Allowlisted harmless wrappers projected to native blocks/spans; active content and attributes never execute | Safe subset (explicit allowlist) |
 | Live update | Persistent worker; one in flight plus latest pending; stale generations discarded | Implemented |
 | Live width resize | Transient native geometry per pointer sample; one committed Markdown reflow on mouse-up; explicit rollback on cancellation | Implemented and frame-measured |
@@ -22,7 +22,7 @@ the only remote content admitted, through a bounded anonymous native loader.
 | Preview lock | Dynamic follows active Markdown; locked retains source identity | Implemented state boundary |
 | Commands/keybindings | Exact VS Code IDs and default Markdown preview bindings, compared against a pinned upstream manifest | Implemented; to-side commands are typed unsupported |
 | Typography | Font family, sizes, weights, line heights and body padding taken from upstream `media/markdown.css`; ClearType on every face | Implemented; per-element block margins and the h1/h2 rule are not drawn |
-| Math | Inert literal source with an explicit native-fallback notice; never executed | Deliberate divergence: `mathTypesetting` stays `Unsupported` |
+| Math | Dollar spans, display blocks and math fences use bounded native typesetting. Unsupported expressions remain literal | Partial. See [examples and limits](../../docs/tex.md) |
 | Mermaid | The flowchart subset is parsed and drawn natively; every other family, and every flowchart feature outside the subset, stays inert literal source with a notice | `mermaidFlowchartRendering` is `Supported`; `mermaidNonFlowchartRendering` stays `Unsupported` |
 
 Unsupported syntax must remain visible as literal text or a typed unsupported
@@ -78,11 +78,11 @@ other does not:
 |---|---|---|
 | `localImageProjection` | Supported | - |
 | `secureRemoteImageProjection` | Supported | Strict `img-src ... https: data:` policy |
-| `linkActivation` | Unsupported | - |
+| `linkActivation` | Partial for bound Linux documents, otherwise Unsupported | - |
 | `scrollPreviewWithEditor` | Supported | `markdown.preview.scrollPreviewWithEditor` |
 | `scrollEditorWithPreview` | Supported | `markdown.preview.scrollEditorWithPreview` |
 | `rawHtmlExecution` | Unsupported | - |
-| `mathTypesetting` | Unsupported | - |
+| `mathTypesetting` | Partial | - |
 | `mermaidFlowchartRendering` | Supported | - |
 | `mermaidNonFlowchartRendering` | Unsupported | - |
 
@@ -153,8 +153,10 @@ is not verified, however obviously correct the code looks.
    content was absent. Four divider samples had preview `PrintWindow` versus
    screen difference 0/4, no `WS_VSCROLL`, and no run-owned process survivors.
 9. Declared capabilities: the typed boundary matches this table.
-   Verify: `MarkdownParserTest.ExposesUnsupportedNativeCapabilitiesAsTypedBoundaries`.
-   Expect: math and Mermaid stay `Unsupported`.
+   Verify: `MarkdownParser.ExposesUnsupportedNativeCapabilitiesAsTypedBoundaries`,
+   `MarkdownMath.*`, `MarkdownPreviewSurfaceAdapter.ChildPaintPublishesNewDocumentWithoutAnotherParentLayout`.
+   Expect: math remains partial, only Mermaid flowcharts are supported and
+   external links stay inert. A child paint publishes without a parent resize.
 10. Dependency boundary: source/project/package search.
    Verify: search for embedded-browser and script-runtime dependencies. Expect:
    no production dependency or bundled script asset.

@@ -6,6 +6,7 @@
 */
 #include "StdAfx.h"
 #include "workbench/viewcontainer/CViewContainerPages.h"
+#include "debug/window/DebugWorkbenchTool.h"
 #include "workbench/controls/COverlayScrollbar.h"
 #include "CSelectLang.h"
 
@@ -174,6 +175,17 @@ public:
 					return false;
 				}
 				break;
+			case PageKind::RunAndDebug:
+				if (!m_owner.m_runAndDebug || m_owner.m_runAndDebug->GetHwnd()) {
+					Cleanup();
+					return false;
+				}
+				m_debug = m_owner.m_runAndDebug;
+				if (!m_debug->Create(m_window)) {
+					Cleanup();
+					return false;
+				}
+				break;
 			}
 		} catch (...) {
 			Cleanup();
@@ -196,6 +208,7 @@ public:
 		case PageKind::SourceControl: return pageIds::SourceControl;
 		case PageKind::Search: return pageIds::Search;
 		case PageKind::Extensions: return pageIds::Extensions;
+		case PageKind::RunAndDebug: return pageIds::RunAndDebug;
 		}
 		return {};
 	}
@@ -363,6 +376,7 @@ public:
 		case PageKind::SourceControl: return m_scm ? m_scm->GetHwnd() : nullptr;
 		case PageKind::Search: return m_search ? m_search->GetHwnd() : nullptr;
 		case PageKind::Extensions: return m_extensions ? m_extensions->GetHwnd() : nullptr;
+		case PageKind::RunAndDebug: return m_debug ? m_debug->GetHwnd() : nullptr;
 		}
 		return nullptr;
 	}
@@ -389,7 +403,8 @@ private:
 	void ApplyVisible(const bool visible) noexcept
 	{
 		if (!visible) ShowPageWindow(m_window, false);
-		ShowPageWindow(ContentWindow(), visible);
+		if (m_debug) m_debug->SetVisible(visible);
+		else ShowPageWindow(ContentWindow(), visible);
 		if (m_kind == PageKind::Explorer && m_outline) {
 			m_outline->SetVisible(visible && m_owner.m_outlineExpanded);
 		}
@@ -404,6 +419,7 @@ private:
 		if (m_outline) m_outline->Close();
 		if (m_search) m_search->Close();
 		if (m_extensions) m_extensions->Close();
+		if (auto* debug = std::exchange(m_debug, nullptr)) debug->Close();
 		if (m_scm) m_scm->Close();
 		if (m_explorer) m_explorer->Close();
 		m_outline.reset();
@@ -424,6 +440,7 @@ private:
 	std::unique_ptr<scm::CScmWorkbenchTool> m_scm;
 	std::unique_ptr<search::CSearchWorkbenchTool> m_search;
 	std::unique_ptr<extensions::CExtensionsWorkbenchTool> m_extensions;
+	::debug::window::DebugWorkbenchTool* m_debug = nullptr;
 	std::optional<ViewContainerPageHost> m_attachedHost;
 	HWND m_window = nullptr;
 	HWND m_parkingParent = nullptr;
@@ -531,8 +548,9 @@ void ContributedViewContainerPageHost::RefreshContent(
 	}
 }
 
-CViewContainerPages::CViewContainerPages(CDlgFuncList& dialog)
+CViewContainerPages::CViewContainerPages(CDlgFuncList& dialog, ::debug::window::DebugWorkbenchTool* runAndDebug)
 	: m_dialog(dialog)
+	, m_runAndDebug(runAndDebug)
 	, m_pool(m_registry)
 	, m_contributedPages(m_pool)
 {
@@ -542,6 +560,10 @@ CViewContainerPages::CViewContainerPages(CDlgFuncList& dialog)
 		PageKind::SourceControl, nullptr });
 	m_pages.push_back({ std::string(pageIds::Search), STR_WORKBENCH_SEARCH_TITLE,
 		PageKind::Search, nullptr });
+	if (m_runAndDebug) {
+		m_pages.push_back({ std::string(pageIds::RunAndDebug), STR_WORKBENCH_DEBUG_TITLE,
+			PageKind::RunAndDebug, nullptr });
+	}
 	m_pages.push_back({ std::string(pageIds::Extensions), STR_WORKBENCH_EXTENSIONS_TITLE,
 		PageKind::Extensions, nullptr });
 }
@@ -973,6 +995,8 @@ void CViewContainerPages::ActivatePage(const std::string_view containerId) noexc
 		if (auto* page = Search()) page->Activate();
 	} else if (containerId == pageIds::Extensions) {
 		if (auto* page = Extensions()) page->Activate();
+	} else if (containerId == pageIds::RunAndDebug) {
+		if (auto* page = RunAndDebug()) page->Activate();
 	} else if (containerId == pageIds::Explorer) {
 		if (auto* page = Explorer()) page->Activate();
 	} else {
@@ -989,6 +1013,8 @@ void CViewContainerPages::DeactivatePage(const std::string_view containerId) noe
 		if (auto* page = Search()) page->Deactivate();
 	} else if (containerId == pageIds::Extensions) {
 		if (auto* page = Extensions()) page->Deactivate();
+	} else if (containerId == pageIds::RunAndDebug) {
+		if (auto* page = RunAndDebug()) page->Deactivate();
 	} else if (containerId == pageIds::Explorer) {
 		if (auto* page = Explorer()) page->Deactivate();
 		if (auto* outline = Outline()) outline->Deactivate();
@@ -1017,6 +1043,10 @@ bool CViewContainerPages::PreTranslatePage(
 		auto* page = Extensions();
 		return page != nullptr && page->PreTranslateMessage(message);
 	}
+	if (containerId == pageIds::RunAndDebug) {
+		auto* page = RunAndDebug();
+		return page != nullptr && page->PreTranslateMessage(message);
+	}
 	if (containerId != pageIds::Explorer) return false;
 	const auto belongsTo = [&message](HWND root) noexcept {
 		return root != nullptr && (message.hwnd == root || ::IsChild(root, message.hwnd));
@@ -1041,6 +1071,8 @@ void CViewContainerPages::LayoutPageContent(const std::string_view containerId,
 		if (auto* page = Search()) page->Layout(bounds, dpi);
 	} else if (containerId == pageIds::Extensions) {
 		if (auto* page = Extensions()) page->Layout(bounds, dpi);
+	} else if (containerId == pageIds::RunAndDebug) {
+		if (auto* page = RunAndDebug()) page->Layout(bounds, dpi);
 	} else if (containerId == pageIds::Explorer) {
 		auto* explorer = Explorer();
 		auto* outline = Outline();
@@ -1127,6 +1159,7 @@ void CViewContainerPages::SetPalette(const theme::ThemePalette& palette)
 	if (auto* scm = SourceControl()) scm->SetPalette(palette);
 	if (auto* search = Search()) search->SetPalette(palette);
 	if (auto* extensions = Extensions()) extensions->SetPalette(palette);
+	if (auto* debug = RunAndDebug()) debug->SetPalette(palette);
 	for (const auto& containerId : m_contributedPageIds) {
 		m_contributedPages.SetPalette(containerId, palette);
 	}
@@ -1144,6 +1177,7 @@ void CViewContainerPages::RefreshStrings()
 	if (auto* explorer = Explorer()) explorer->RefreshStrings();
 	if (auto* scm = SourceControl()) scm->RefreshStrings();
 	if (auto* extensions = Extensions()) extensions->RefreshStrings();
+	if (auto* debug = RunAndDebug()) debug->RefreshStrings();
 	ApplySearchTexts();
 	for (const auto& containerId : m_contributedPageIds) {
 		m_contributedPages.RefreshStrings(containerId);
@@ -1156,6 +1190,9 @@ void CViewContainerPages::RefreshStrings()
 void CViewContainerPages::RefreshPageContent(const std::string_view containerId) noexcept
 {
 	if (!IsUsable() || !Contains(containerId)) return;
+	if (containerId == pageIds::RunAndDebug) {
+		if (auto* debug = RunAndDebug()) debug->Refresh();
+	}
 	if (Find(containerId) == nullptr) m_contributedPages.RefreshContent(containerId);
 }
 
@@ -1165,27 +1202,46 @@ void CViewContainerPages::ApplySearchTexts()
 {
 	auto* search = Search();
 	if (!search) return;
-	search::SearchViewTexts texts;
-	texts.searchPlaceholder = LS(STR_WORKBENCH_SEARCH_PLACEHOLDER);
-	texts.replacePlaceholder = LS(STR_WORKBENCH_SEARCH_REPLACE_PLACEHOLDER);
-	texts.toggleReplace = LS(STR_WORKBENCH_SEARCH_TOGGLE_REPLACE);
-	texts.matchCase = LS(STR_WORKBENCH_SEARCH_MATCH_CASE);
-	texts.wholeWord = LS(STR_WORKBENCH_SEARCH_WHOLE_WORD);
-	texts.useRegex = LS(STR_WORKBENCH_SEARCH_USE_REGEX);
-	texts.preserveCase = LS(STR_WORKBENCH_SEARCH_PRESERVE_CASE);
-	texts.replaceAll = LS(STR_WORKBENCH_SEARCH_REPLACE_ALL);
-	texts.replaceOne = LS(STR_WORKBENCH_SEARCH_REPLACE_ONE);
-	texts.replaceInFile = LS(STR_WORKBENCH_SEARCH_REPLACE_IN_FILE);
-	texts.dismiss = LS(STR_WORKBENCH_SEARCH_DISMISS);
-	texts.noResults = LS(STR_WORKBENCH_SEARCH_NO_RESULTS);
-	texts.resultSummary = LS(STR_WORKBENCH_SEARCH_RESULT_SUMMARY);
-	texts.searching = LS(STR_WORKBENCH_SEARCH_SEARCHING);
-	texts.limitHit = LS(STR_WORKBENCH_SEARCH_LIMIT_HIT);
-	texts.regexUnavailable = LS(STR_WORKBENCH_SEARCH_REGEX_UNAVAILABLE);
-	texts.invalidPattern = LS(STR_WORKBENCH_SEARCH_INVALID_PATTERN);
-	texts.noWorkspace = LS(STR_WORKBENCH_SEARCH_NO_WORKSPACE);
-	texts.replaceFailed = LS(STR_WORKBENCH_SEARCH_REPLACE_FAILED);
-	search->SetTexts(std::move(texts));
+	search->SetTexts({
+		.searchPlaceholder = LS(STR_WORKBENCH_SEARCH_PLACEHOLDER),
+		.replacePlaceholder = LS(STR_WORKBENCH_SEARCH_REPLACE_PLACEHOLDER),
+		.toggleReplace = LS(STR_WORKBENCH_SEARCH_TOGGLE_REPLACE),
+		.matchCase = LS(STR_WORKBENCH_SEARCH_MATCH_CASE),
+		.wholeWord = LS(STR_WORKBENCH_SEARCH_WHOLE_WORD),
+		.useRegex = LS(STR_WORKBENCH_SEARCH_USE_REGEX),
+		.preserveCase = LS(STR_WORKBENCH_SEARCH_PRESERVE_CASE),
+		.replaceAll = LS(STR_WORKBENCH_SEARCH_REPLACE_ALL),
+		.replaceOne = LS(STR_WORKBENCH_SEARCH_REPLACE_ONE),
+		.replaceInFile = LS(STR_WORKBENCH_SEARCH_REPLACE_IN_FILE),
+		.dismiss = LS(STR_WORKBENCH_SEARCH_DISMISS),
+		.noResults = LS(STR_WORKBENCH_SEARCH_NO_RESULTS),
+		.resultSummary = LS(STR_WORKBENCH_SEARCH_RESULT_SUMMARY),
+		.searching = LS(STR_WORKBENCH_SEARCH_SEARCHING),
+		.limitHit = LS(STR_WORKBENCH_SEARCH_LIMIT_HIT),
+		.regexUnavailable = LS(STR_WORKBENCH_SEARCH_REGEX_UNAVAILABLE),
+		.invalidPattern = LS(STR_WORKBENCH_SEARCH_INVALID_PATTERN),
+		.noWorkspace = LS(STR_WORKBENCH_SEARCH_NO_WORKSPACE),
+		.replaceFailed = LS(STR_WORKBENCH_SEARCH_REPLACE_FAILED),
+		.remoteUnavailable = LS(STR_WORKBENCH_SEARCH_REMOTE_UNAVAILABLE),
+		.remoteUnsupported = LS(STR_WORKBENCH_SEARCH_REMOTE_UNSUPPORTED),
+		.remoteSkipped = LS(STR_WORKBENCH_SEARCH_REMOTE_SKIPPED),
+		.remoteConfirm = LS(STR_WORKBENCH_SEARCH_REMOTE_CONFIRM),
+		.remoteReplacing = LS(STR_WORKBENCH_SEARCH_REMOTE_REPLACING),
+		.remoteReplaced = LS(STR_WORKBENCH_SEARCH_REMOTE_REPLACED),
+		.remoteReplaceFailed = LS(STR_WORKBENCH_SEARCH_REMOTE_REPLACE_FAILED),
+		.remoteActiveFile = LS(STR_WORKBENCH_SEARCH_REMOTE_ACTIVE_FILE),
+		.remoteUnknown = LS(STR_WORKBENCH_SEARCH_REMOTE_UNKNOWN),
+		.remoteConfirmAll = LS(STR_WORKBENCH_SEARCH_REMOTE_CONFIRM_ALL),
+		.remoteProgress = LS(STR_WORKBENCH_SEARCH_REMOTE_PROGRESS),
+		.remoteDone = LS(STR_WORKBENCH_SEARCH_REMOTE_DONE),
+		.remotePartial = LS(STR_WORKBENCH_SEARCH_REMOTE_PARTIAL),
+		.remoteCancelling = LS(STR_WORKBENCH_SEARCH_REMOTE_CANCELLING),
+		.remoteCancelled = LS(STR_WORKBENCH_SEARCH_REMOTE_CANCELLED),
+		.remoteNoChange = LS(STR_WORKBENCH_SEARCH_REMOTE_NO_CHANGE),
+		.remoteReplaceInvalid = LS(STR_WORKBENCH_SEARCH_REMOTE_REPLACE_INVALID),
+		.remoteConflict = LS(STR_WORKBENCH_SEARCH_REMOTE_CONFLICT),
+		.remoteReplaceUnavailable = LS(STR_WORKBENCH_SEARCH_REMOTE_REPLACE_UNAVAILABLE),
+	});
 }
 
 explorer::CExplorerTool* CViewContainerPages::Explorer() const noexcept
@@ -1216,6 +1272,12 @@ extensions::CExtensionsWorkbenchTool* CViewContainerPages::Extensions() const no
 {
 	const Page* page = Find(pageIds::Extensions);
 	return page && page->adapter ? page->adapter->Extensions() : nullptr;
+}
+
+::debug::window::DebugWorkbenchTool* CViewContainerPages::RunAndDebug() const noexcept
+{
+	const Page* page = Find(pageIds::RunAndDebug);
+	return page && page->adapter ? m_runAndDebug : nullptr;
 }
 
 } // namespace workbench::viewcontainer

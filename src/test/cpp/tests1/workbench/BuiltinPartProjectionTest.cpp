@@ -311,11 +311,11 @@ TEST(BuiltinPartProjection, RejectsUnsupportedActiveSurfaceWithoutAffectingPhysi
 	};
 	constexpr std::array unsupported{
 		UnsupportedSurface{ workbench::layout::ids::viewContainer::RunAndDebug,
-			workbench::layout::ids::view::DebugVariables, workbench::layout::EWorkbenchViewContainerLocation::SideBar },
+			workbench::layout::ids::view::DebugWatch, workbench::layout::EWorkbenchViewContainerLocation::SideBar },
 		UnsupportedSurface{ workbench::layout::ids::viewContainer::Ports, workbench::layout::ids::view::Ports,
-			workbench::layout::EWorkbenchViewContainerLocation::Panel },
+			workbench::layout::EWorkbenchViewContainerLocation::SideBar },
 		UnsupportedSurface{ workbench::layout::ids::viewContainer::DebugConsole,
-			workbench::layout::ids::view::DebugConsole, workbench::layout::EWorkbenchViewContainerLocation::Panel },
+			workbench::layout::ids::view::DebugConsole, workbench::layout::EWorkbenchViewContainerLocation::SideBar },
 		// A Panel container stays in the Panel here. Relocating the whole Panel is
 		// `workbench.action.movePanelToSecondarySideBar`, a separate unsupported gate.
 		UnsupportedSurface{ workbench::layout::ids::viewContainer::Terminal,
@@ -394,7 +394,9 @@ TEST(BuiltinPartProjection, StillFailsClosedForBuiltinViewContainersWithNoNative
 {
 	constexpr std::array unimplemented{
 		std::pair{ workbench::layout::ids::viewContainer::RunAndDebug,
-			workbench::layout::ids::view::DebugVariables },
+			workbench::layout::ids::view::DebugWatch },
+		std::pair{ workbench::layout::ids::viewContainer::RunAndDebug,
+			workbench::layout::ids::view::DebugLoadedScripts },
 	};
 
 	for (const auto& [containerId, viewId] : unimplemented) {
@@ -502,15 +504,33 @@ TEST(BuiltinPartProjection, ProjectsCompleteWorkbenchAtomicallyFromOneSnapshot)
 	EXPECT_EQ(BuiltinActiveSurface::Terminal, *result.projection->surfaces.panel);
 }
 
+TEST(BuiltinPartProjection, NativeDebugAndForwardingPagesResolveInTheirOwnParts)
+{
+	namespace ids = workbench::layout::ids;
+	using Location = workbench::layout::EWorkbenchViewContainerLocation;
+	for (const auto view : { ids::view::DebugVariables, ids::view::DebugCallStack, ids::view::DebugBreakpoints }) {
+		auto snapshot = ActiveSurfaceSample();
+		SelectActiveSurface(snapshot, ids::viewContainer::RunAndDebug, view, Location::SideBar);
+		const auto result = ProjectBuiltinActiveSurfaces(snapshot);
+		ASSERT_TRUE(result.Succeeded());
+		EXPECT_EQ(result.projection->sidebar, BuiltinActiveSurface::RunAndDebug);
+	}
+	for (const bool ports : { false, true }) {
+		auto snapshot = ActiveSurfaceSample();
+		SelectActiveSurface(snapshot, ports ? ids::viewContainer::Ports : ids::viewContainer::DebugConsole,
+			ports ? ids::view::Ports : ids::view::DebugConsole, Location::Panel);
+		const auto result = ProjectBuiltinActiveSurfaces(snapshot);
+		ASSERT_TRUE(result.Succeeded());
+		EXPECT_EQ(result.projection->panel, ports ? BuiltinActiveSurface::Ports : BuiltinActiveSurface::DebugConsole);
+	}
+}
+
 TEST(BuiltinPartProjection, DoesNotExposePhysicalProjectionWhenActiveSurfaceProjectionFails)
 {
 	auto snapshot = ActiveSurfaceSample();
-	// Debug Console is a real VS Code ViewContainer with no native surface here, so it is the
-	// honest way to fail this projection; an extension-contributed container is not, because it
-	// is outside this projector's vocabulary rather than an unimplemented capability.
-	SelectActiveSurface(snapshot, workbench::layout::ids::viewContainer::DebugConsole,
-		workbench::layout::ids::view::DebugConsole,
-		workbench::layout::EWorkbenchViewContainerLocation::Panel);
+	SelectActiveSurface(snapshot, workbench::layout::ids::viewContainer::RunAndDebug,
+		workbench::layout::ids::view::DebugWatch,
+		workbench::layout::EWorkbenchViewContainerLocation::SideBar);
 
 	const auto result = ProjectBuiltinWorkbench(snapshot);
 	EXPECT_EQ(EBuiltinWorkbenchProjectionStatus::ActiveSurfaceProjectionFailed, result.status);

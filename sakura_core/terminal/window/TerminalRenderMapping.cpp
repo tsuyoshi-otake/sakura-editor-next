@@ -89,18 +89,18 @@ TerminalSelectionRange NormalizeTerminalSelection( const TerminalModel& model, T
 	const auto snapStart = [&model]( TerminalSelectionPoint value ) noexcept {
 		const auto* row = GetTerminalRow(model, value.row);
 		if( row == nullptr ) return value;
-		value.column = std::min(value.column, row->cells.size());
-		while( value.column > 0 && value.column < row->cells.size() && row->cells[value.column].continuation ) --value.column;
+		value.column = std::min(value.column, row->Columns());
+		while( value.column > 0 && value.column < row->Columns() && row->CellAt(value.column).continuation ) --value.column;
 		return value;
 	};
 	const auto snapEnd = [&model]( TerminalSelectionPoint value ) noexcept {
 		const auto* row = GetTerminalRow(model, value.row);
 		if( row == nullptr ) return value;
-		value.column = std::min(value.column, row->cells.size());
-		if( value.column < row->cells.size() ) {
-			const auto width = std::max<std::size_t>(1, row->cells[value.column].width);
-			value.column = std::min(row->cells.size(), value.column + width);
-			while( value.column < row->cells.size() && row->cells[value.column].continuation ) ++value.column;
+		value.column = std::min(value.column, row->Columns());
+		if( value.column < row->Columns() ) {
+			const auto width = std::max<std::size_t>(1, row->CellAt(value.column).width);
+			value.column = std::min(row->Columns(), value.column + width);
+			while( value.column < row->Columns() && row->CellAt(value.column).continuation ) ++value.column;
 		}
 		return value;
 	};
@@ -110,32 +110,32 @@ TerminalSelectionRange NormalizeTerminalSelection( const TerminalModel& model, T
 TerminalSelectionRange SelectTerminalWord( const TerminalModel& model, TerminalSelectionPoint point ) noexcept
 {
 	const auto* row = GetTerminalRow(model, point.row);
-	if( row == nullptr || point.column >= row->cells.size() ) return { point, point };
+	if( row == nullptr || point.column >= row->Columns() ) return { point, point };
 	const auto isSeparator = [row]( std::size_t column ) noexcept {
-		const auto text = row->cells[column].Text();
+		const auto text = row->CellAt(column).Text();
 		if( text.empty() ) return true;
 		constexpr std::wstring_view separators = L" ()[]{}',\"`\u2500\u2018\u2019\u201c\u201d|";
 		return text.size() == 1 && separators.find(text.front()) != std::wstring_view::npos;
 	};
 	auto column = point.column;
-	while( column > 0 && row->cells[column].continuation ) --column;
+	while( column > 0 && row->CellAt(column).continuation ) --column;
 	// Half-open end: skip the continuation cells of the last wide grapheme.
 	const auto endAfter = [row]( std::size_t lead ) noexcept {
 		auto next = lead + 1;
-		while( next < row->cells.size() && row->cells[next].continuation ) ++next;
+		while( next < row->Columns() && row->CellAt(next).continuation ) ++next;
 		return next;
 	};
 	if( isSeparator(column) ) return { { point.row, column }, { point.row, endAfter(column) } };
 	auto begin = column;
 	while( begin > 0 ) {
 		auto previous = begin - 1;
-		while( previous > 0 && row->cells[previous].continuation ) --previous;
+		while( previous > 0 && row->CellAt(previous).continuation ) --previous;
 		if( isSeparator(previous) ) break;
 		begin = previous;
 	}
 	auto end = column;
-	for( auto next = column + 1; next < row->cells.size(); ++next ) {
-		if( row->cells[next].continuation ) continue;
+	for( auto next = column + 1; next < row->Columns(); ++next ) {
+		if( row->CellAt(next).continuation ) continue;
 		if( isSeparator(next) ) break;
 		end = next;
 	}
@@ -165,15 +165,15 @@ std::wstring ExtractTerminalSelection( const TerminalModel& model, TerminalSelec
 	for( auto rowIndex = anchor.row; rowIndex <= active.row; ++rowIndex ) {
 		const auto* row = GetTerminalRow(model, rowIndex);
 		if( row == nullptr ) break;
-		const auto begin = rowIndex == anchor.row ? std::min(anchor.column, row->cells.size()) : 0;
+		const auto begin = rowIndex == anchor.row ? std::min(anchor.column, row->Columns()) : 0;
 		// A wrapped row contributes up to its last written cell (R5): the
 		// written space at a wrap point is kept, while the unwritten gap a
 		// wide cell or a short boundary row leaves adds nothing.
-		const auto end = rowIndex == active.row ? std::min(active.column, row->cells.size())
-			: (row->wrapped ? TerminalRowWrittenEnd(*row) : row->cells.size());
+		const auto end = rowIndex == active.row ? std::min(active.column, row->Columns())
+			: (row->wrapped ? TerminalRowWrittenEnd(*row) : row->Columns());
 		std::wstring line;
 		for( auto column = begin; column < end; ++column ) {
-			const auto& cell = row->cells[column];
+			const auto& cell = row->CellAt(column);
 			if( cell.continuation ) continue;
 			// An unwritten cell (for example a column a horizontal tab jumped over
 			// without printing anything) still occupies exactly one selected

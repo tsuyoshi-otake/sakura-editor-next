@@ -24,7 +24,9 @@
 #include "StdAfx.h"
 // Oct 6, 2000 ao
 #include <stdio.h>
+#include <limits>
 #include <list>
+#include <utility>
 #include "CDocLineMgr.h"
 #include "CDocLine.h"// 2002/2/10 aroka ヘッダー整理
 #include "charset/charcode.h"
@@ -160,6 +162,37 @@ void CDocLineMgr::AppendAsMove( CDocLineMgr& other )
 
 	// 所有権が移ったので空っぽにしておく
 	other._Init();
+}
+
+bool CDocLineMgr::PrepareRevertLines( CDocLineMgr& staged ) const
+{
+	if( this == &staged || m_inDocMutation || staged.m_inDocMutation ||
+		!m_docLineMemRes || m_docLineMemRes != staged.m_docLineMemRes ||
+		m_textRevision == (std::numeric_limits<std::uint64_t>::max)() ){
+		return false;
+	}
+
+	// Detached load edits are private. Extend the live log once, retaining the
+	// original log (including its oldest record at capacity) for rollback.
+	auto log = m_textEditLog;
+	staged.m_textEditLog.swap( log );
+	staged.m_textRevision = m_textRevision;
+	staged.RecordTextEditFull();
+	return !staged.m_textEditLog.empty();
+}
+
+void CDocLineMgr::SwapRevertLines( CDocLineMgr& staged ) noexcept
+{
+	assert( this != &staged && !m_inDocMutation && !staged.m_inDocMutation );
+	assert( m_docLineMemRes && m_docLineMemRes == staged.m_docLineMemRes );
+	std::swap( m_pDocLineTop, staged.m_pDocLineTop );
+	std::swap( m_pDocLineBot, staged.m_pDocLineBot );
+	std::swap( m_nLines, staged.m_nLines );
+	std::swap( m_pDocLineCurrent, staged.m_pDocLineCurrent );
+	std::swap( m_nPrevReferLine, staged.m_nPrevReferLine );
+	std::swap( m_pCodePrevRefer, staged.m_pCodePrevRefer );
+	std::swap( m_textRevision, staged.m_textRevision );
+	m_textEditLog.swap( staged.m_textEditLog );
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //

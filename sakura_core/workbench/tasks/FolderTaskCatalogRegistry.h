@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace workbench::tasks {
@@ -29,6 +30,16 @@ struct FolderTaskCatalogSnapshot final {
 	platform::uri::Uri folderUri;
 	TaskConfigurationCatalogSnapshot catalog;
 };
+
+struct TaskCommandSelection final {
+	std::vector<TaskConfigurationDefinition> candidates;
+	bool runDirectly = false;
+};
+
+//! Empty group means Run Task. Build/test prefer the group's defaults across
+//! all folders and bypass the picker only for a unique explicit default.
+[[nodiscard]] TaskCommandSelection SelectTaskCommandCandidates(
+	std::vector<FolderTaskCatalogSnapshot> folders, std::wstring_view group);
 
 struct FolderTaskCatalogRegistrySnapshot final {
 	//! The maximum current workspace/artifact generation observed at reconcile.

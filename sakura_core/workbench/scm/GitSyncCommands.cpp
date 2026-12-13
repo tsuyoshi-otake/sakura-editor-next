@@ -10,6 +10,7 @@
 #include "workbench/scm/GitFailureText.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cwctype>
 #include <utility>
 
@@ -366,6 +367,71 @@ using GitFailureClassifier = EGitSyncFailureReason (*)(const GitExecutionResult&
 	}
 	cancelled = true;
 	return false;
+}
+
+// Git for Windows adds a vendor suffix (e.g. 2.47.1.windows.2).
+[[nodiscard]] bool SupportsPullAutoStash(const GitExecutionResult& version)
+{
+	if (version.standardOutput.empty()) return false;
+	std::string_view text(reinterpret_cast<const char*>(version.standardOutput.data()), version.standardOutput.size());
+	constexpr std::string_view prefix = "git version ";
+	if (!text.starts_with(prefix)) return false;
+	const auto* end = text.data() + text.size();
+	unsigned int major = 0;
+	unsigned int minor = 0;
+	const auto first = std::from_chars(text.data() + prefix.size(), end, major);
+	if (first.ec != std::errc{} || first.ptr == end || *first.ptr != '.') return false;
+	const auto second = std::from_chars(first.ptr + 1, end, minor);
+	if (second.ec != std::errc{} || second.ptr == end || *second.ptr != '.') return false;
+	return major > 2 || (major == 2 && minor >= 27);
+}
+
+// Both pull routes use the same Git-owned stash lifetime. Never pop or drop
+// stash@{0}: it could belong to a different command or another editor.
+[[nodiscard]] GitSyncCommandResult PullWith(const GitSyncCommandContext& context, bool rebase,
+	std::wstring_view remote, std::wstring_view branch)
+{
+	const auto failure = [&](const GitExecutionResult& result) {
+		auto described = DescribeGitSyncFailure(ClassifyGitPullFailure(result), result, context.text);
+		Notify(context, described.message);
+		return Failed(std::move(described));
+	};
+	GitPullOptions options;
+	options.tags = context.configuration.pullTags;
+	if (context.configuration.autoStash) {
+		const auto version = context.run({ L"--version" });
+		if (!version.Succeeded() || version.exitCode != 0) return failure(version);
+		options.autoStash = SupportsPullAutoStash(version);
+		if (!options.autoStash) {
+			// Upstream's pre-2.27 fallback pops an unqualified stash after
+			// pulling. A clean tracked tree needs no fallback at all.
+			const auto status = context.run({ L"status", L"--porcelain", L"--untracked-files=no" });
+			if (!status.Succeeded() || status.exitCode != 0) return failure(status);
+			if (!status.standardOutput.empty()) {
+				auto message = ResolveText(context, "GitAutoStashRequiresGit",
+					L"Automatic stashing requires Git 2.27 or later. Update Git or stash your local changes before pulling.");
+				Notify(context, message);
+				return Failed({ EGitSyncFailureReason::DirtyWorkTree, EGitSyncRecovery::CleanWorkingTree, std::move(message) });
+			}
+		}
+	}
+
+	const auto pull = context.run(BuildGitPullArguments(rebase, remote, branch, options));
+	if (!pull.Succeeded() || pull.exitCode != 0) return failure(pull);
+	if (options.autoStash) {
+		// A successful integration can still leave unresolved files after
+		// applying the stash. Inspect the index irrespective of Git's locale.
+		const auto unmerged = context.run({ L"ls-files", L"--unmerged", L"-z" });
+		if (!unmerged.Succeeded() || unmerged.exitCode != 0) return failure(unmerged);
+		if (!unmerged.standardOutput.empty() ||
+			pull.standardError.find("Applying autostash resulted in conflicts.") != std::string::npos) {
+			auto message = ResolveText(context, "GitAutoStashConflict",
+				L"Local changes could not be restored cleanly. Resolve conflicts and inspect git stash list before applying any saved changes.");
+			Notify(context, message);
+			return Failed({ EGitSyncFailureReason::Conflict, EGitSyncRecovery::ResolveConflicts, std::move(message) });
+		}
+	}
+	return Succeeded();
 }
 
 //! The push half of a sync, and the whole of `git.push` / `git.publish`.
@@ -918,23 +984,10 @@ GitSyncCommandResult RunGitPull(
 		return cancelled ? Cancelled(ResolveText(context, "GitSyncDismissed", kDismissed)) : Succeeded();
 	}
 
-	GitPullOptions options;
-	options.tags = context.configuration.pullTags;
-	options.autoStash = context.configuration.autoStash;
-
-	std::wstring remote;
-	std::wstring branch;
 	if (state.HasUpstream()) {
-		remote = state.upstreamRemote;
-		branch = state.upstreamName;
+		return PullWith(context, rebase, state.upstreamRemote, state.upstreamName);
 	}
-
-	GitSyncCommandResult failure;
-	if (!RunStep(
-			context, BuildGitPullArguments(rebase, remote, branch, options), &ClassifyGitPullFailure, failure)) {
-		return failure;
-	}
-	return Succeeded();
+	return PullWith(context, rebase, {}, {});
 }
 
 GitSyncCommandResult RunGitPush(const GitSyncCommandContext& context, const GitSyncRepositoryState& state)
@@ -1031,17 +1084,8 @@ GitSyncCommandResult RunGitSync(
 			return Cancelled(ResolveText(context, "GitSyncDismissed", kDismissed));
 		}
 	} else {
-		GitPullOptions pullOptions;
-		pullOptions.tags = context.configuration.pullTags;
-		pullOptions.autoStash = context.configuration.autoStash;
-		GitSyncCommandResult failure;
-		if (!RunStep(
-				context,
-				BuildGitPullArguments(rebase, state.upstreamRemote, state.upstreamName, pullOptions),
-				&ClassifyGitPullFailure,
-				failure)) {
-			return failure;
-		}
+		const auto pull = PullWith(context, rebase, state.upstreamRemote, state.upstreamName);
+		if (!pull.Succeeded()) return pull;
 	}
 
 	if (readOnly) {

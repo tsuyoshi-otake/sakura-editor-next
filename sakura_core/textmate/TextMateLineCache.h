@@ -19,8 +19,8 @@
 namespace textmate {
 
 //! Per-line incremental tokenization state, modeled on vscode-textmate's
-//! `TrackingTokenizationStateStore` (`textModelTokens.ts`): one entry per
-//! logical line plus an explicit set of INVALID lines. Re-tokenization always
+//! `TrackingTokenizationStateStore` (`textModelTokens.ts`): a logical slot per
+//! line plus an explicit set of INVALID lines. Re-tokenization always
 //! resumes at the first invalid line; after tokenizing line L its produced end
 //! state is compared (`Equivalent`) against the state previously stored for
 //! that position -- if equal, line L+1 is *not* invalidated ("convergence"),
@@ -110,8 +110,13 @@ public:
 	[[nodiscard]] bool IsInvalid(std::size_t line) const noexcept;
 	//! Smallest invalid index, or `LineCount()` when fully resolved.
 	[[nodiscard]] std::size_t FirstInvalidLine() const noexcept;
-	[[nodiscard]] std::size_t LineCount() const noexcept { return m_entries.size(); }
-	[[nodiscard]] const LineEntry& Entry(std::size_t line) const { return m_entries[line]; }
+	[[nodiscard]] std::size_t LineCount() const noexcept { return m_lineCount; }
+	[[nodiscard]] std::size_t StoredLineCount() const noexcept { return m_entries.size(); }
+	[[nodiscard]] const LineEntry& Entry(std::size_t line) const
+	{
+		static const LineEntry unresolved;
+		return line < StoredLineCount() ? m_entries[line] : unresolved;
+	}
 
 	using LineTextFn = std::function<std::wstring_view(std::size_t)>;
 	using TokenizeFn = std::function<std::vector<TextMateToken>(
@@ -127,13 +132,18 @@ public:
 		const LineTextFn& lineText, const TokenizeFn& tokenize);
 
 private:
+	void SpliceStoredLines(std::size_t firstLine, std::size_t oldLineCount, std::size_t newLineCount);
+	void ShiftInvalidRanges(std::size_t firstLine, std::size_t oldEnd, std::size_t newLineCount);
 	// Sorted disjoint half-open ranges, the RangePriorityQueueImpl shape.
 	void AddInvalidRange(std::size_t start, std::size_t end);
 	//! Pops `m_invalid.front().first` after it was tokenized.
 	void PopFrontInvalidLine() noexcept;
 	[[nodiscard]] bool InvalidContains(std::size_t line) const noexcept;
 
-	std::deque<LineEntry> m_entries;                  //!< one slot per logical line
+	// The unvisited suffix is always invalid. It needs no entries until the
+	// tokenizer reaches it, including when a document has no grammar at all.
+	std::size_t m_lineCount = 0;
+	std::deque<LineEntry> m_entries;
 	std::vector<std::pair<std::size_t, std::size_t>> m_invalid; //!< lines needing (re)tokenization
 };
 

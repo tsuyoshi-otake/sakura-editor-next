@@ -133,6 +133,8 @@ struct SaveWorkingCopyAsRequest {
 struct RevertWorkingCopyRequest {
 	EditorWorkingCopyOperationMetadata operation;
 	std::string inputId;
+	//! Explicit reopen requests a decoder. Ordinary Revert uses the last loaded encoding.
+	std::optional<std::string> encodingId;
 };
 
 //! Specifies what the native document adapter does after the core has accepted an input close.

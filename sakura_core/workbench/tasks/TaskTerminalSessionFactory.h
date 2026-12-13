@@ -52,13 +52,14 @@ class ITaskShellLaunchPolicy {
 public:
 	virtual ~ITaskShellLaunchPolicy() = default;
 	virtual TaskShellLaunchResult Resolve(std::wstring_view command, std::span<const std::wstring> arguments,
-		std::wstring_view workingDirectory, terminal::TerminalSize initialSize) = 0;
+		std::wstring_view workingDirectory, terminal::TerminalSize initialSize, bool commandIsPath = false) = 0;
 };
 
 /*! 
 	@brief PowerShell task policy backed by the product's terminal-profile provider.
 
-	The configured command fragment is retained verbatim. Each separate task
+	A path command is quoted and invoked via the call operator. A literal
+	configured command fragment is retained verbatim. Each separate task
 	argument is encoded as a PowerShell single-quoted literal; embedded apostrophes
 	are doubled. This deliberately does not add `-NoProfile`: normal profile
 	behavior remains owned by the selected terminal profile/product policy.
@@ -67,7 +68,7 @@ class PowerShellTaskShellLaunchPolicy final : public ITaskShellLaunchPolicy {
 public:
 	explicit PowerShellTaskShellLaunchPolicy(terminal::ITerminalProfileProvider& profiles);
 	TaskShellLaunchResult Resolve(std::wstring_view command, std::span<const std::wstring> arguments,
-		std::wstring_view workingDirectory, terminal::TerminalSize initialSize) override;
+		std::wstring_view workingDirectory, terminal::TerminalSize initialSize, bool commandIsPath = false) override;
 
 	[[nodiscard]] static std::wstring QuoteArgument(std::wstring_view value);
 

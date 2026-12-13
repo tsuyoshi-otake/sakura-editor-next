@@ -12,6 +12,8 @@ SPDX-License-Identifier: Zlib
 #include <utility>
 
 #include "workbench/search/CSearchWorkbenchTool.h"
+#include "remote/development/RemoteDevelopment.h"
+#include "remote/development/RemoteReplace.h"
 
 namespace {
 
@@ -133,6 +135,9 @@ TEST(SearchWorkbenchToolGeometry, MeasuredLineHeightStaysCenteredAcrossSupported
 		// The horizontal contract must survive the vertical change.
 		EXPECT_EQ(ScaleDip(1, dpi), geometry.queryEdit.left - geometry.queryBox.left);
 		EXPECT_LE(geometry.queryEdit.right, geometry.queryBox.right);
+		const int inset = ScaleDip(2, dpi) * 2 + ScaleDip(20, dpi);
+		EXPECT_EQ(inset + ScaleDip(20, dpi) * 3, geometry.queryBox.right - geometry.queryEdit.right);
+		EXPECT_EQ(inset + ScaleDip(20, dpi), geometry.replaceBox.right - geometry.replaceEdit.right);
 	}
 }
 
@@ -195,6 +200,553 @@ protected:
     }
     std::filesystem::path root;
 };
+
+namespace {
+
+struct RemoteSearchRequests {
+    using Reply = std::function<void(remote::RemoteSearchResults)>;
+    std::vector<workbench::search::SearchQuery> queries;
+    std::vector<Reply> replies;
+    std::vector<std::uint64_t> cancelled;
+
+    workbench::search::SearchRemoteOperations Operations()
+    {
+        return {
+            .search = [this](workbench::search::SearchQuery query, Reply reply) -> std::uint64_t {
+                queries.push_back(std::move(query));
+                replies.push_back(std::move(reply));
+                return replies.size();
+            },
+            .cancel = [this](std::uint64_t id) { cancelled.push_back(id); },
+        };
+    }
+
+    static remote::RemoteSearchResults Results(std::uint64_t epoch)
+    {
+        remote::RemoteSearchResults reply;
+        reply.epoch = epoch;
+        for (const std::wstring path : { L"src/A", L"src/a" }) {
+            reply.paths.push_back(path);
+            reply.versions.emplace_back(); // opaque to the view, validated by RemoteFiles
+            reply.results.files.push_back({
+                .fullPath = L"vscode-remote://wsl+Example/home/dev/" + path,
+                .folderLabel = L"src",
+                .fileName = path.substr(4),
+                .matches = { { .line = 5, .column = 3, .length = 6,
+                    .preview = L"\U0001F30Fneedle", .previewOffset = 2, .previewLength = 6 } },
+            });
+            ++reply.results.matchCount;
+        }
+        return reply;
+    }
+};
+
+struct RemoteReplaceView {
+    const cxx::ResourceHolder<&::DestroyWindow> parent{::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+        0, 0, 440, 370, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr)};
+    RemoteSearchRequests reads;
+    std::vector<std::wstring> prompts;
+    std::function<bool()> confirm;
+    std::vector<remote::RemoteReplace::Callback> writes;
+    std::function<void(std::size_t)> progress;
+    std::uint64_t stoppedId{};
+    bool batch{};
+    std::wstring reject;
+    std::size_t fileIndex{};
+    std::optional<std::size_t> matchIndex;
+    workbench::search::SearchQuery submitted;
+    remote::RemoteSearchResults source;
+    workbench::search::CSearchWorkbenchTool tool;
+    HWND list{};
+    HWND replace{};
+
+    void Open()
+    {
+        ASSERT_NE(nullptr, parent.get());
+        ASSERT_TRUE(tool.Create(parent.get()));
+        tool.Layout({0, 0, 440, 370}, 96);
+        tool.Activate();
+        auto operations = reads.Operations();
+        operations.confirmReplace = [this](HWND, std::wstring_view prompt) {
+            prompts.emplace_back(prompt);
+            return !confirm || confirm();
+        };
+        operations.cancelReplace = [this](auto id) {
+            EXPECT_EQ(0u, stoppedId);
+            stoppedId = id;
+            return true;
+        };
+        operations.replace = [this](const remote::RemoteSearchResults& pinned, std::optional<std::size_t> file,
+            std::optional<std::size_t> match, const auto& query, bool consent,
+            remote::RemoteReplace::Callback complete, std::function<void(std::size_t)> notify) -> std::uint64_t {
+            EXPECT_TRUE(consent);
+            source = pinned;
+            progress = std::move(notify);
+            batch = !file;
+            fileIndex = file.value_or(0);
+            matchIndex = match;
+            submitted = query;
+            writes.push_back(complete);
+            if (reject.empty()) return writes.size();
+            remote::RemoteReplaceResult failure;
+            failure.epoch = 8;
+            failure.errorCode = reject;
+            failure.path = pinned.paths.at(fileIndex);
+            complete(std::move(failure));
+            return 0;
+        };
+        tool.SetFilesChangedCallback([](const auto&) { ADD_FAILURE() << "local write during remote replace"; });
+        tool.SetRemoteRoot(8, std::move(operations), {});
+        tool.SetQueryText(L"needle");
+        ASSERT_EQ(1u, reads.replies.size());
+        tool.FocusReplace();
+        list = ::GetDlgItem(tool.GetHwnd(), 3);
+        replace = ::GetDlgItem(tool.GetHwnd(), 2);
+        ASSERT_NE(0, ::GetWindowLongPtrW(replace, GWL_STYLE) & WS_VISIBLE);
+        ASSERT_TRUE(::SetWindowTextW(replace, L"new text"));
+    }
+
+    void ClickAll(bool preserve = false)
+    {
+        const auto geometry = workbench::search::CalculateSearchWidgetGeometry({0, 0, 440, 370}, 96, true, 0);
+        const auto& box = preserve ? geometry.replaceBox : geometry.replaceAll;
+        const auto x = preserve ? geometry.replaceEdit.right + 12 : (box.left + box.right) / 2;
+        ::SendMessageW(tool.GetHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(x, (box.top + box.bottom) / 2));
+    }
+
+    void ClickReplace(int row)
+    {
+        RECT bounds{};
+        ASSERT_NE(LB_ERR, ::SendMessageW(list, LB_GETITEMRECT, row, reinterpret_cast<LPARAM>(&bounds)));
+        // The 22-DIP Replace action immediately precedes Dismiss and the 4-DIP inset.
+        ::SendMessageW(list, WM_LBUTTONUP, 0, MAKELPARAM(bounds.right - 37, (bounds.top + bounds.bottom) / 2));
+    }
+
+    void Dismiss(int row)
+    {
+        ASSERT_EQ(row, ::SendMessageW(list, LB_SETCURSEL, row, 0));
+        MSG message{list, WM_KEYDOWN, VK_DELETE};
+        ASSERT_TRUE(tool.PreTranslateMessage(message));
+    }
+
+    std::wstring Status() const
+    {
+        wchar_t buffer[512]{};
+        ::GetWindowTextW(tool.GetHwnd(), buffer, 512);
+        return buffer;
+    }
+};
+
+} // namespace
+
+TEST_F(SearchRequestSafetyTest, RemoteReplacePinsOriginalFileAndMatchAfterDismissalAndRequiresFreshConsent)
+{
+    RemoteReplaceView view;
+    ASSERT_NO_FATAL_FAILURE(view.Open());
+    auto result = RemoteSearchRequests::Results(8);
+    auto another = result.results.files[1].matches.front();
+    another.line = 9;
+    result.results.files[1].matches.push_back(another);
+    ++result.results.matchCount;
+    view.reads.replies.front()(result);
+    view.Dismiss(0);
+    view.Dismiss(1);
+    view.ClickReplace(0);
+    EXPECT_TRUE(view.writes.empty());
+    EXPECT_TRUE(view.prompts.empty());
+    view.confirm = [] { return false; };
+    view.ClickReplace(1);
+    ASSERT_EQ(1u, view.prompts.size());
+    EXPECT_NE(std::wstring::npos, view.prompts.front().find(L"optimistic"));
+    EXPECT_NE(std::wstring::npos, view.prompts.front().find(result.results.files[1].fullPath));
+    EXPECT_TRUE(view.writes.empty());
+    view.confirm = [] { return true; };
+    view.ClickReplace(1);
+    ASSERT_EQ(2u, view.prompts.size());
+    ASSERT_EQ(1u, view.writes.size());
+    EXPECT_EQ(result.results, view.source.results);
+    EXPECT_EQ(result.paths, view.source.paths);
+    EXPECT_EQ(1u, view.fileIndex);
+    EXPECT_EQ(1u, view.matchIndex);
+    EXPECT_EQ(L"needle", view.submitted.text);
+    EXPECT_EQ(L"new text", view.submitted.replaceText);
+    ASSERT_EQ(0, ::SendMessageW(view.list, LB_GETCOUNT, 0, 0));
+    view.tool.SetQueryText(L"changed during write");
+    EXPECT_EQ(1u, view.reads.replies.size());
+    remote::RemoteReplaceResult success;
+    success.epoch = 8;
+    success.scope = { remote::RemoteKind::Wsl, L"Example", L"/home/dev" };
+    success.path = L"src/a";
+    success.RecordConfirmed({}, 1);
+    view.writes.front()(success);
+    ASSERT_EQ(2u, view.reads.queries.size());
+    EXPECT_EQ(L"changed during write", view.reads.queries.back().text);
+    EXPECT_TRUE(view.reads.queries.back().replaceText.empty());
+    EXPECT_NE(std::wstring::npos, view.Status().find(L"Replaced 1"));
+    view.writes.front()({});
+    EXPECT_NE(std::wstring::npos, view.Status().find(L"Replaced 1"));
+}
+
+TEST_F(SearchRequestSafetyTest, RemoteReplaceRequiresFreshConsentAfterChangingWordBoundaries)
+{
+    RemoteReplaceView view;
+    ASSERT_NO_FATAL_FAILURE(view.Open());
+    view.reads.replies.front()(RemoteSearchRequests::Results(8));
+    view.confirm = [&] {
+        ::SendMessageW(view.tool.GetHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(396, 19));
+        return true;
+    };
+    view.ClickAll();
+    ASSERT_EQ(1u, view.prompts.size());
+    EXPECT_EQ(view.prompts.front().npos, view.prompts.front().find(L"Match Whole Word"));
+    EXPECT_TRUE(view.writes.empty());
+    ASSERT_EQ(2u, view.reads.queries.size());
+    EXPECT_TRUE(view.reads.queries.back().wholeWord);
+    view.reads.replies.back()(RemoteSearchRequests::Results(8));
+    view.confirm = {};
+    view.ClickAll();
+    ASSERT_EQ(2u, view.prompts.size());
+    EXPECT_NE(view.prompts.back().npos, view.prompts.back().find(L"Match Whole Word"));
+    ASSERT_EQ(1u, view.writes.size());
+    EXPECT_TRUE(view.submitted.wholeWord);
+    EXPECT_TRUE(view.batch);
+}
+
+TEST_F(SearchRequestSafetyTest, RemoteReplaceAllConfirmsOnlyRemainingMatchesAndCaseMode)
+{
+    RemoteReplaceView view;
+    ASSERT_NO_FATAL_FAILURE(view.Open());
+    auto result = RemoteSearchRequests::Results(8);
+    auto extra = result.results.files.back().matches.front();
+    extra.line = 17;
+    result.results.files.back().matches.push_back(extra);
+    ++result.results.matchCount;
+    result.skipped = 7;
+    view.reads.replies.front()(result);
+    view.Dismiss(0);
+    view.Dismiss(1);
+    view.ClickAll(true);
+    view.confirm = [] { return false; };
+    view.ClickAll();
+    ASSERT_EQ(1u, view.prompts.size());
+    EXPECT_NE(view.prompts.front().npos, view.prompts.front().find(L"1 matches across 1"));
+    EXPECT_NE(view.prompts.front().npos, view.prompts.front().find(L"Preserve Case"));
+    EXPECT_NE(view.prompts.front().npos, view.prompts.front().find(L"7 entries skipped"));
+    EXPECT_NE(view.prompts.front().npos, view.prompts.front().find(L"new text"));
+    EXPECT_TRUE(view.writes.empty());
+    view.confirm = [&] { ::SetWindowTextW(view.replace, L"different"); return true; };
+    view.ClickAll();
+    EXPECT_TRUE(view.writes.empty());
+    view.confirm = {};
+    view.ClickAll();
+    ASSERT_EQ(1u, view.writes.size());
+    EXPECT_TRUE(view.batch);
+    EXPECT_FALSE(view.matchIndex);
+    EXPECT_TRUE(view.submitted.preserveCase);
+    EXPECT_EQ(L"different", view.submitted.replaceText);
+    ASSERT_EQ(1u, view.source.paths.size());
+    EXPECT_EQ(L"src/a", view.source.paths.front());
+    EXPECT_EQ(1u, view.source.versions.size());
+    EXPECT_EQ(1u, view.source.results.matchCount);
+    ASSERT_EQ(1u, view.source.results.files.size());
+    ASSERT_EQ(1u, view.source.results.files.front().matches.size());
+    EXPECT_EQ(extra, view.source.results.files.front().matches.front());
+    remote::RemoteReplaceResult done;
+    done.epoch = 8;
+    done.scope = {remote::RemoteKind::Wsl, L"Example", L"/home/dev"};
+    done.path = L"src/a";
+    done.RecordConfirmed({}, 1);
+    view.writes.front()(done);
+    EXPECT_NE(std::wstring::npos, view.Status().find(L"Replaced 1 matches in 1 files"));
+    EXPECT_EQ(2u, view.reads.replies.size());
+}
+
+TEST_F(SearchRequestSafetyTest, RemoteReplaceAllReportsProgressAndStopsAtConfirmedPrefix)
+{
+    RemoteReplaceView view;
+    ASSERT_NO_FATAL_FAILURE(view.Open());
+    view.reads.replies.front()(RemoteSearchRequests::Results(8));
+    view.ClickAll();
+    ASSERT_EQ(1u, view.writes.size());
+    EXPECT_NE(std::wstring::npos, view.Status().find(L"0 of 2"));
+    view.progress(1);
+    EXPECT_NE(std::wstring::npos, view.Status().find(L"1 of 2"));
+    MSG escape{view.replace, WM_KEYDOWN, VK_ESCAPE};
+    ASSERT_TRUE(view.tool.PreTranslateMessage(escape));
+    view.ClickAll();
+    EXPECT_EQ(1u, view.stoppedId);
+    view.progress(1);
+    EXPECT_NE(std::wstring::npos, view.Status().find(L"Stopping"));
+    remote::RemoteReplaceResult stopped;
+    stopped.epoch = 8;
+    stopped.scope = {remote::RemoteKind::Wsl, L"Example", L"/home/dev"};
+    stopped.path = L"src/A";
+    stopped.RecordConfirmed({}, 1);
+    stopped.path = L"src/a";
+    stopped.errorCode = L"cancelled";
+    view.writes.front()(stopped);
+    EXPECT_NE(std::wstring::npos, view.Status().find(L"Stopped at src/a"));
+    EXPECT_NE(std::wstring::npos, view.Status().find(L"1 of 2 files completed"));
+    EXPECT_NE(std::wstring::npos, view.Status().find(L"src/A"));
+    EXPECT_EQ(1u, view.reads.replies.size());
+}
+
+TEST_F(SearchRequestSafetyTest, RemoteReplaceAllRejectsReorderedReceiptsAndAcceptsVerifiedNoOp)
+{
+    RemoteReplaceView view;
+    ASSERT_NO_FATAL_FAILURE(view.Open());
+    ASSERT_TRUE(::SetWindowTextW(view.replace, L"needle"));
+    view.reads.replies.front()(RemoteSearchRequests::Results(8));
+    view.ClickAll();
+    ASSERT_EQ(1u, view.writes.size());
+    remote::RemoteReplaceResult done;
+    done.epoch = 8;
+    done.scope = {remote::RemoteKind::Wsl, L"Example", L"/home/dev"};
+    done.path = L"src/a";
+    auto reordered = done;
+    reordered.RecordConfirmed({}, 0);
+    reordered.path = L"src/A";
+    reordered.RecordConfirmed({}, 0);
+    reordered.path = done.path;
+    view.writes.front()(reordered);
+    EXPECT_NE(std::wstring::npos, view.Status().find(L"unconfirmed"));
+    EXPECT_EQ(1u, view.reads.replies.size());
+    view.tool.Refresh();
+    view.reads.replies.back()(RemoteSearchRequests::Results(8));
+    view.ClickAll();
+    ASSERT_EQ(2u, view.writes.size());
+    done.path = L"src/A";
+    done.RecordConfirmed({}, 0);
+    done.path = L"src/a";
+    done.RecordConfirmed({}, 0);
+    view.writes.back()(done);
+    EXPECT_NE(std::wstring::npos, view.Status().find(L"No content changed"));
+    EXPECT_EQ(3u, view.reads.replies.size());
+}
+
+TEST_F(SearchRequestSafetyTest, RemoteReplaceBlocksStaleConfirmationAndIncompleteResults)
+{
+    RemoteReplaceView view;
+    ASSERT_NO_FATAL_FAILURE(view.Open());
+    auto result = RemoteSearchRequests::Results(8);
+    result.results.completion = workbench::search::ESearchCompletion::LimitHit;
+    view.reads.replies.front()(result);
+    view.ClickReplace(0);
+    view.ClickReplace(1);
+    view.ClickAll();
+    EXPECT_TRUE(view.prompts.empty());
+    view.tool.Refresh();
+    ASSERT_EQ(2u, view.reads.replies.size());
+    view.reads.replies.back()(RemoteSearchRequests::Results(8));
+    ASSERT_TRUE(::SetWindowTextW(view.replace, std::wstring(4097, L'a').c_str()));
+    view.ClickReplace(1);
+    EXPECT_TRUE(view.prompts.empty());
+    ASSERT_TRUE(::SetWindowTextW(view.replace, L""));
+    view.confirm = [&] { view.tool.SetQueryText(L"new query"); return true; };
+    view.ClickReplace(1);
+    EXPECT_EQ(1u, view.prompts.size());
+    EXPECT_TRUE(view.writes.empty());
+    ASSERT_EQ(3u, view.reads.replies.size());
+    view.reads.replies.back()(RemoteSearchRequests::Results(8));
+    view.confirm = [&] { view.tool.SetRemoteRoot(0, {}, {}); return true; };
+    view.ClickReplace(0);
+    EXPECT_EQ(2u, view.prompts.size());
+    EXPECT_TRUE(view.writes.empty());
+}
+
+TEST_F(SearchRequestSafetyTest, RemoteFileReplaceRetainsUnknownOutcomeUntilExplicitReadAndIgnoresOldEpoch)
+{
+    RemoteReplaceView view;
+    ASSERT_NO_FATAL_FAILURE(view.Open());
+    view.reads.replies.front()(RemoteSearchRequests::Results(8));
+    ASSERT_TRUE(::SetWindowTextW(view.replace, L""));
+    view.ClickReplace(0);
+    ASSERT_EQ(1u, view.writes.size());
+    EXPECT_EQ(0u, view.fileIndex);
+    EXPECT_FALSE(view.matchIndex);
+    EXPECT_TRUE(view.submitted.replaceText.empty());
+    ASSERT_TRUE(::SetWindowTextW(::GetDlgItem(view.tool.GetHwnd(), 1), L"different"));
+    remote::RemoteReplaceResult unknown;
+    unknown.epoch = 8;
+    unknown.errorCode = L"outcome_unknown";
+    unknown.path = L"src/A";
+    view.writes.front()(unknown);
+    ::SendMessageW(view.tool.GetHwnd(), WM_TIMER, 0x5e2, 0);
+    EXPECT_EQ(1u, view.reads.replies.size());
+    EXPECT_EQ(0, ::SendMessageW(view.list, LB_GETCOUNT, 0, 0));
+    const auto warning = view.Status();
+    EXPECT_NE(std::wstring::npos, warning.find(L"unconfirmed"));
+    view.tool.SetQueryText(L"needle");
+    ASSERT_EQ(2u, view.reads.replies.size());
+    view.reads.replies.back()(RemoteSearchRequests::Results(8));
+    EXPECT_EQ(warning, view.Status());
+    view.reject = L"active_file";
+    view.ClickReplace(0);
+    EXPECT_NE(std::wstring::npos, view.Status().find(L"Close src/A"));
+    view.reject.clear();
+    view.tool.Refresh();
+    ASSERT_EQ(3u, view.reads.replies.size());
+    view.reads.replies.back()(RemoteSearchRequests::Results(8));
+    view.ClickReplace(1);
+    ASSERT_EQ(3u, view.writes.size());
+    view.tool.SetRemoteRoot(9, view.reads.Operations(), {});
+    view.writes.back()(unknown);
+    EXPECT_TRUE(view.Status().empty());
+    EXPECT_EQ(3u, view.reads.replies.size());
+}
+
+TEST_F(SearchRequestSafetyTest, RemoteReplaceNeverRefreshesOnAnAcknowledgementForAnotherTarget)
+{
+    RemoteReplaceView view;
+    ASSERT_NO_FATAL_FAILURE(view.Open());
+    for (int mismatch = 0; mismatch < 4; ++mismatch) {
+        if (mismatch) view.tool.Refresh();
+        const auto reads = view.reads.replies.size();
+        view.reads.replies.back()(RemoteSearchRequests::Results(8));
+        view.ClickReplace(1);
+        ASSERT_EQ(static_cast<std::size_t>(mismatch + 1), view.writes.size());
+        remote::RemoteReplaceResult reply;
+        reply.epoch = mismatch == 0 ? 9 : 8;
+        reply.scope = {remote::RemoteKind::Wsl, mismatch == 1 ? L"Another" : L"Example", L"/home/dev"};
+        reply.path = mismatch == 2 ? L"src/a" : L"src/A";
+        reply.RecordConfirmed({}, mismatch == 3 ? 2 : 1);
+        view.writes.back()(std::move(reply));
+        EXPECT_EQ(reads, view.reads.replies.size());
+        EXPECT_EQ(0, ::SendMessageW(view.list, LB_GETCOUNT, 0, 0));
+        EXPECT_NE(std::wstring::npos, view.Status().find(L"unconfirmed"));
+    }
+}
+
+TEST_F(SearchRequestSafetyTest, RemoteActivationKeepsExactFileAfterDismissalAndCannotReplaceLocally)
+{
+    const cxx::ResourceHolder<&::DestroyWindow> parent{::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+        0, 0, 400, 300, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr)};
+    ASSERT_NE(nullptr, parent.get());
+    RemoteSearchRequests requests;
+    std::vector<std::wstring> opened;
+    workbench::search::CSearchWorkbenchTool tool;
+    ASSERT_TRUE(tool.Create(parent.get()));
+    tool.Layout(RECT{0, 0, 400, 300}, 96);
+    tool.Activate();
+    tool.SetRoot(root.wstring());
+    tool.SetQueryText(L"local only");
+    tool.FocusReplace();
+    tool.SetMatchActivationCallback([](std::wstring_view, std::int64_t, int, int) {
+        ADD_FAILURE() << "a Linux result reached the local activation route";
+    });
+    tool.SetFilesChangedCallback([](const auto&) { ADD_FAILURE() << "unexpected local replace"; });
+    const HWND query = ::GetDlgItem(tool.GetHwnd(), 1);
+    const HWND replace = ::GetDlgItem(tool.GetHwnd(), 2);
+    const HWND list = ::GetDlgItem(tool.GetHwnd(), 3);
+    ASSERT_NE(nullptr, query);
+    ASSERT_NE(nullptr, replace);
+    ASSERT_NE(nullptr, list);
+    ASSERT_TRUE(::SetWindowTextW(replace, L"private replacement"));
+    tool.SetRemoteRoot(8, requests.Operations(),
+        [&](std::wstring_view path, const remote::RemoteVersion&, std::int64_t line, int column, int length) {
+            opened.emplace_back(path);
+            EXPECT_EQ(5, line);
+            EXPECT_EQ(3, column);
+            EXPECT_EQ(6, length);
+        });
+    EXPECT_TRUE(tool.IsRemote());
+    EXPECT_TRUE(requests.queries.empty());
+    EXPECT_EQ(0, ::GetWindowTextLengthW(query));
+    EXPECT_EQ(0, ::GetWindowTextLengthW(replace));
+    tool.SetQueryText(L"needle");
+    ASSERT_EQ(1u, requests.queries.size());
+    EXPECT_EQ(L"needle", requests.queries.front().text);
+    EXPECT_TRUE(requests.queries.front().replaceText.empty());
+    requests.replies.front()(RemoteSearchRequests::Results(8));
+    ASSERT_EQ(4, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+    tool.FocusReplace();
+    EXPECT_EQ(0, ::GetWindowLongPtrW(replace, GWL_STYLE) & WS_VISIBLE);
+    ASSERT_EQ(0, ::SendMessageW(list, LB_SETCURSEL, 0, 0));
+    MSG dismiss{ list, WM_KEYDOWN, VK_DELETE };
+    ASSERT_TRUE(tool.PreTranslateMessage(dismiss));
+    ASSERT_EQ(2, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+    ASSERT_EQ(1, ::SendMessageW(list, LB_SETCURSEL, 1, 0));
+    MSG enter{ list, WM_KEYDOWN, VK_RETURN };
+    ASSERT_TRUE(tool.PreTranslateMessage(enter));
+    EXPECT_EQ((std::vector<std::wstring>{ L"src/a" }), opened);
+    // The remote row keeps Match Case and Whole Word, without the regex action.
+    (void)::SendMessageW(tool.GetHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(336, 19));
+    ASSERT_EQ(2u, requests.queries.size());
+    EXPECT_TRUE(requests.queries.back().matchCase);
+    EXPECT_FALSE(requests.queries.back().wholeWord);
+    EXPECT_FALSE(requests.queries.back().useRegex);
+    (void)::SendMessageW(tool.GetHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(356, 19));
+    ASSERT_EQ(3u, requests.queries.size());
+    EXPECT_TRUE(requests.queries.back().matchCase);
+    EXPECT_TRUE(requests.queries.back().wholeWord);
+    EXPECT_FALSE(requests.queries.back().useRegex);
+    tool.SetQueryText(std::wstring(129, L'a'));
+    EXPECT_EQ(3u, requests.queries.size());
+    EXPECT_EQ((std::vector<std::uint64_t>{2, 3}), requests.cancelled);
+    EXPECT_EQ(0, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+    tool.ClearRemoteRoot();
+    EXPECT_FALSE(tool.IsRemote());
+    EXPECT_EQ(0, ::GetWindowTextLengthW(query));
+    tool.FocusReplace();
+    EXPECT_NE(0, ::GetWindowLongPtrW(replace, GWL_STYLE) & WS_VISIBLE);
+}
+
+TEST_F(SearchRequestSafetyTest, RemoteQueriesRejectStaleMalformedDisconnectedAndLateCompletions)
+{
+    const cxx::ResourceHolder<&::DestroyWindow> parent{::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+        0, 0, 400, 300, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr)};
+    ASSERT_NE(nullptr, parent.get());
+    RemoteSearchRequests requests;
+    workbench::search::CSearchWorkbenchTool tool;
+    ASSERT_TRUE(tool.Create(parent.get()));
+    tool.SetRoot(root.wstring());
+    const HWND list = ::GetDlgItem(tool.GetHwnd(), 3);
+    ASSERT_NE(nullptr, list);
+    tool.SetRemoteRoot(8, requests.Operations(), {});
+    tool.SetQueryText(L"old");
+    tool.SetQueryText(L"needle");
+    ASSERT_EQ(2u, requests.replies.size());
+    EXPECT_EQ((std::vector<std::uint64_t>{1}), requests.cancelled);
+    requests.replies[0](RemoteSearchRequests::Results(8));
+    EXPECT_EQ(0, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+    auto malformed = RemoteSearchRequests::Results(8);
+    malformed.versions.clear();
+    requests.replies[1](std::move(malformed));
+    EXPECT_EQ(0, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+    tool.Refresh();
+    ASSERT_EQ(3u, requests.replies.size());
+    requests.replies[2](RemoteSearchRequests::Results(7));
+    EXPECT_EQ(0, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+    tool.Refresh();
+    ASSERT_EQ(4u, requests.replies.size());
+    tool.SetRemoteRoot(0, {}, {});
+    tool.SetQueryText(L"needle");
+    tool.Refresh();
+    requests.replies[3](RemoteSearchRequests::Results(8));
+    EXPECT_TRUE(tool.IsRemote());
+    EXPECT_EQ(0, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+    int rejected = 0;
+    tool.SetRemoteRoot(9, {
+        .search = [&](workbench::search::SearchQuery, RemoteSearchRequests::Reply reply) -> std::uint64_t {
+            ++rejected;
+            remote::RemoteSearchResults failure;
+            failure.epoch = 9;
+            failure.errorCode = L"unsupported";
+            reply(std::move(failure));
+            return 0;
+        },
+        .cancel = [](std::uint64_t) { ADD_FAILURE() << "inline rejection has no pending operation"; },
+    }, {});
+    tool.SetQueryText(L"needle");
+    EXPECT_EQ(1, rejected);
+    EXPECT_EQ(0, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+    tool.SetRemoteRoot(9, requests.Operations(), {});
+    tool.SetQueryText(L"needle");
+    ASSERT_EQ(5u, requests.replies.size());
+    tool.Close();
+    EXPECT_EQ((std::vector<std::uint64_t>{1, 4, 5}), requests.cancelled);
+    requests.replies[4](RemoteSearchRequests::Results(9));
+}
 
 TEST_F(SearchRequestSafetyTest, LongLinePreviewContainsTheActualMatch)
 {

@@ -33,6 +33,20 @@ std::size_t ClampScrollback( std::size_t lines ) noexcept
 	return std::min(lines, TerminalModel::kMaxScrollbackLines);
 }
 
+template<class T>
+void AssignHistoryPrefix( std::vector<T>& slot, const std::vector<T>& source, std::size_t count )
+{
+	// Keep buffers across alternating short and long lines. After two small
+	// occupants in a row, give back large allocations left by an old burst.
+	const auto end = source.begin() + static_cast<std::ptrdiff_t>(count);
+	if( slot.capacity() >= 1024 / sizeof(T)
+		&& std::max(slot.size(), count) <= slot.capacity() / 4 ) {
+		std::vector<T>(source.begin(), end).swap(slot);
+	} else {
+		slot.assign(source.begin(), end);
+	}
+}
+
 } // namespace
 
 std::size_t TerminalScrollbackChange::Appended() const noexcept
@@ -68,7 +82,21 @@ std::shared_ptr<const TerminalReflowLayout> TerminalScrollbackChange::Reflow() c
 const TerminalAttributes& TerminalRow::AttributesAt( std::size_t column ) const noexcept
 {
 	if( column < cellAttributes.size() ) return cellAttributes[column];
-	return g_defaultAttributes;
+	if( column >= Columns() || attributeRuns.empty() ) return g_defaultAttributes;
+	if( attributeRuns.size() == 1 ) return attributeRuns.front().attributes;
+	const auto run = std::lower_bound(attributeRuns.begin(), attributeRuns.end(), column,
+		[]( const TerminalAttributeRun& item, std::size_t index ) { return item.start + item.length <= index; });
+	return run != attributeRuns.end() ? run->attributes : g_defaultAttributes;
+}
+
+void TerminalRow::AssignHistory( const TerminalRow& source )
+{
+	// Keep written spaces and wide-cell continuations. A colored but unwritten
+	// tail needs only its attribute runs; its cells read back as blanks.
+	const auto end = std::min(TerminalRowWrittenEnd(source), source.cells.size());
+	AssignHistoryPrefix(cells, source.cells, end);
+	AssignHistoryPrefix(attributeRuns, source.attributeRuns, source.attributeRuns.size());
+	wrapped = source.wrapped;
 }
 
 TerminalModel::TerminalModel( std::size_t columns, std::size_t rows, std::size_t scrollbackLines )
@@ -91,9 +119,7 @@ TerminalRow TerminalModel::MakeBlankRow( const TerminalAttributes& attributes ) 
 
 void TerminalModel::ResetRow( TerminalRow& row, const TerminalAttributes& attributes ) const
 {
-	// A scrolled-off row already owns column-sized buffers.  Keep those buffers
-	// and merely reset their contents; steady-state scrolling at the scrollback
-	// cap therefore avoids a cell/attribute allocation for every new line.
+	// The mutable screen retains its column-sized buffers across scrolls.
 	if( row.cells.size() != m_columns ) row.cells.resize(m_columns);
 	if( row.cellAttributes.size() != m_columns ) row.cellAttributes.resize(m_columns);
 	std::fill(row.cells.begin(), row.cells.end(), TerminalCell{});
@@ -105,41 +131,25 @@ void TerminalModel::ResetRow( TerminalRow& row, const TerminalAttributes& attrib
 
 void TerminalModel::RecycleForBlankRow( TerminalRow& outgoing, const TerminalAttributes& attributes )
 {
-	if( !m_alternateScreen && m_scrollbackLimit != 0 ) {
-		if( m_scrollback.size() == m_scrollbackLimit ) {
-			std::swap(outgoing, m_scrollback[m_scrollbackHead]);
-			m_scrollbackHead = (m_scrollbackHead + 1) % m_scrollback.size();
-			m_pendingScrollbackChange.RecordAppended();
-			m_pendingScrollbackChange.RecordEvicted();
-			++m_historyAppendedTotal;
-			++m_historyEvictedTotal;
-			ResetRow(outgoing, attributes);
-			return;
-		}
-		m_scrollback.push_back(std::move(outgoing));
-		m_pendingScrollbackChange.RecordAppended();
-		++m_historyAppendedTotal;
-		outgoing = MakeBlankRow(attributes);
-		return;
-	}
+	if( !m_alternateScreen ) AppendScrollbackRow(outgoing);
 	ResetRow(outgoing, attributes);
 }
 
-void TerminalModel::AppendScrollbackRow( TerminalRow&& row )
+void TerminalModel::AppendScrollbackRow( const TerminalRow& row )
 {
 	if( m_scrollbackLimit == 0 ) return;
 	if( m_scrollback.size() < m_scrollbackLimit ) {
-		m_scrollback.push_back(std::move(row));
-		m_pendingScrollbackChange.RecordAppended();
-		++m_historyAppendedTotal;
-		return;
+		TerminalRow saved;
+		saved.AssignHistory(row);
+		m_scrollback.push_back(std::move(saved));
+	} else {
+		m_scrollback[m_scrollbackHead].AssignHistory(row);
+		m_scrollbackHead = (m_scrollbackHead + 1) % m_scrollback.size();
+		m_pendingScrollbackChange.RecordEvicted();
+		++m_historyEvictedTotal;
 	}
-	m_scrollback[m_scrollbackHead] = std::move(row);
-	m_scrollbackHead = (m_scrollbackHead + 1) % m_scrollback.size();
 	m_pendingScrollbackChange.RecordAppended();
-	m_pendingScrollbackChange.RecordEvicted();
 	++m_historyAppendedTotal;
-	++m_historyEvictedTotal;
 }
 
 TerminalRow& TerminalModel::RowAt( std::size_t row ) noexcept
@@ -172,6 +182,7 @@ void TerminalModel::NormalizeScrollbackOrder()
 
 void TerminalModel::Reset()
 {
+	++m_selectionGeneration;
 	const auto discardedHistory = m_scrollback.size();
 	m_rows.clear();
 	m_rowsHead = 0;
@@ -200,25 +211,30 @@ void TerminalModel::Reset()
 
 void TerminalModel::Resize( std::size_t columns, std::size_t rows )
 {
-	NormalizeRowsOrder();
-	NormalizeScrollbackOrder();
 	columns = std::max<std::size_t>(1, columns);
 	rows = std::max<std::size_t>(1, rows);
 	const bool reflowColumns = columns != m_columns;
+	// A repeated measurement must not cancel a pending wrap or reset margins.
+	if( !reflowColumns && rows == m_rowsCount ) return;
+	if( m_alternateScreen ) ++m_selectionGeneration;
+	NormalizeRowsOrder();
+	NormalizeScrollbackOrder();
 	std::shared_ptr<TerminalReflowLayout> layout;
 	if( reflowColumns ) {
 		++m_layoutGeneration;
 		layout = std::make_shared<TerminalReflowLayout>();
-		layout->oldHistoryRowCount = m_scrollback.size();
+		layout->columns = columns;
 
 		// R1: history and the screen reflow apart.  History rows never move
 		// back to the screen, also not on widening.  When the newest history
 		// line continues on screen row 0, the last output row stays wrapped.
 		const bool historyOpenEnd = !m_scrollback.empty() && m_scrollback.back().wrapped;
 		layout->history = ReflowTerminalRows(std::move(m_scrollback), columns,
-			TerminalAttributes{}, historyOpenEnd);
+			TerminalAttributes{}, historyOpenEnd, m_scrollbackLimit);
 		m_scrollback = std::move(layout->history.newRows);
 		m_scrollbackHead = 0;
+		layout->screenStart = layout->history.outputRowCount;
+		layout->globalShift = layout->screenStart - m_scrollback.size();
 
 		// The screen region is the main screen; while the alternate screen
 		// is shown it is the saved main screen (the alternate screen itself
@@ -229,7 +245,7 @@ void TerminalModel::Resize( std::size_t columns, std::size_t rows )
 		auto& savedRow = m_alternateScreen ? m_savedMainSavedCursorRow : m_savedCursorRow;
 		auto& savedColumn = m_alternateScreen ? m_savedMainSavedCursorColumn : m_savedCursorColumn;
 		layout->screen = ReflowTerminalRows(std::move(screen), columns,
-			TerminalAttributes{}, false);
+			TerminalAttributes{}, false, std::nullopt);
 		screen = std::move(layout->screen.newRows);
 		m_columns = columns;
 
@@ -249,79 +265,63 @@ void TerminalModel::Resize( std::size_t columns, std::size_t rows )
 			}
 		}
 	}
-	if( reflowColumns || rows != m_rowsCount ) {
+	{
 		// xterm.js Buffer.resize: a shrink drops rows below the cursor first and
 		// only then moves rows off the top, so the cursor and the saved cursor
 		// stay on their lines.  Main-screen rows leaving the top become history;
 		// the alternate screen keeps none.  Growth appends blank rows, as xterm.js
 		// does for a Windows PTY because ConPTY reprints the screen (#374).
-		std::deque<std::size_t> reflowRowOrder;
-		if( layout ) {
-			reflowRowOrder.resize((m_alternateScreen ? m_savedMainRows : m_rows).size());
-			for( std::size_t index = 0; index < reflowRowOrder.size(); ++index ) reflowRowOrder[index] = index;
-			layout->screenNewRowGlobal.assign(reflowRowOrder.size(), TerminalReflowLayout::npos);
-		}
-		const auto shrinkScreen = [this, rows, &layout, &reflowRowOrder](
+		const auto shrinkScreen = [this, rows, &layout](
 			std::deque<TerminalRow>& screen, std::size_t& cursorRow,
-			std::size_t& savedCursorRow, bool keepsHistory, bool tracksReflow ) {
+			std::size_t& savedCursorRow, bool keepsHistory ) {
+			std::size_t droppedTop = 0;
+			bool droppedBottom = false;
 			while( screen.size() > rows ) {
 				if( cursorRow + 1 < screen.size() ) {
 					// A resize that drops rows clears the dropped row's
 					// predecessor flag (R2(d)): the dropped row was its
 					// continuation.
 					screen.pop_back();
-					if( tracksReflow ) {
-						layout->screenNewRowGlobal[reflowRowOrder.back()] = TerminalReflowLayout::npos;
-						reflowRowOrder.pop_back();
-					}
+					droppedBottom = true;
 					if( !screen.empty() ) screen.back().wrapped = false;
 					continue;
 				}
 				TerminalRow outgoing = std::move(screen.front());
 				screen.pop_front();
 				if( keepsHistory ) {
-					if( tracksReflow ) {
-						// During a reflow the scrollback stays linear
-						// (head 0): pushes may overshoot the limit and the
-						// single trim below evicts the logical front once.
-						if( m_scrollbackLimit != 0 ) {
-							m_scrollback.push_back(std::move(outgoing));
-							layout->screenNewRowGlobal[reflowRowOrder.front()] = m_scrollback.size() - 1;
+					if( m_scrollbackLimit == 0 ) {
+						++droppedTop;
+					} else if( layout ) {
+						// Screen spill evicts the oldest retained history.
+						if( m_scrollback.size() == m_scrollbackLimit ) {
+							m_scrollback.pop_front();
+							++droppedTop;
 						}
+						m_scrollback.emplace_back().AssignHistory(outgoing);
 					} else {
-						AppendScrollbackRow(std::move(outgoing));
+						AppendScrollbackRow(outgoing);
 					}
 				}
-				if( tracksReflow ) reflowRowOrder.pop_front();
 				if( cursorRow > 0 ) --cursorRow;
 				if( savedCursorRow > 0 ) --savedCursorRow;
 			}
+			if( !keepsHistory ) return;
+			const auto retained = m_scrollback.size() + screen.size();
+			if( layout ) {
+				layout->globalShift += droppedTop;
+				layout->retainedRows = retained;
+			} else if( !m_alternateScreen && (droppedBottom || droppedTop) ) {
+				m_pendingScrollbackChange.RecordScreenTrim(droppedTop, retained, m_columns);
+			}
 		};
-		const bool trackMain = layout != nullptr && !m_alternateScreen;
-		const bool trackSaved = layout != nullptr && m_alternateScreen;
-		shrinkScreen(m_rows, m_cursorRow, m_savedCursorRow, !m_alternateScreen, trackMain);
+		shrinkScreen(m_rows, m_cursorRow, m_savedCursorRow, !m_alternateScreen);
 		while( m_rows.size() < rows ) m_rows.push_back(MakeBlankRow(m_attributes));
 		if( m_alternateScreen ) {
-			shrinkScreen(m_savedMainRows, m_savedMainCursorRow, m_savedMainSavedCursorRow, true, trackSaved);
+			shrinkScreen(m_savedMainRows, m_savedMainCursorRow, m_savedMainSavedCursorRow, true);
 			while( m_savedMainRows.size() < rows ) m_savedMainRows.push_back(MakeBlankRow(m_savedMainAttributes));
 		}
 		m_rowsCount = rows;
 		if( layout ) {
-			// New globals for the rows that stayed on the screen.
-			const auto base = m_scrollback.size();
-			for( std::size_t index = 0; index < reflowRowOrder.size(); ++index ) {
-				const auto source = reflowRowOrder[index];
-				if( layout->screenNewRowGlobal[source] == TerminalReflowLayout::npos ) {
-					layout->screenNewRowGlobal[source] = base + index;
-				}
-			}
-			// Scrollback-limit enforcement counts as evictions of the reflow.
-			std::size_t reflowEvicted = 0;
-			while( m_scrollback.size() > m_scrollbackLimit ) {
-				m_scrollback.pop_front();
-				++reflowEvicted;
-			}
-			layout->globalShift = reflowEvicted;
 			m_pendingScrollbackChange.SetReflow(layout);
 			// The reflow retires every old history ordinal, keeping both
 			// totals monotonic: retained row i is ordinal
@@ -395,6 +395,13 @@ int TerminalModel::CodepointWidth( char32_t cp ) noexcept
 	return std::clamp(measured.width, 0, 2);
 }
 
+// An overwrite can displace the lead of a wide glyph at either the first
+// or the second written column. The cell beyond the write keeps its style.
+static void ClearDisplacedContinuation( TerminalRow& row, std::size_t end ) noexcept
+{
+	if( end < row.cells.size() && row.cells[end].continuation ) row.cells[end] = {};
+}
+
 void TerminalModel::Print( char32_t codepoint )
 {
 	// Ask the pinned Windows Terminal UAX #29 implementation whether the new
@@ -427,6 +434,7 @@ void TerminalModel::Print( char32_t codepoint )
 						continuation.width = 0;
 					}
 					m_cursorColumn += static_cast<std::size_t>(growth);
+					ClearDisplacedContinuation(row, m_cursorColumn);
 				} else if( growth < 0 ) {
 					ClearCellRange(row, previous + static_cast<std::size_t>(newWidth),
 						previous + static_cast<std::size_t>(oldWidth));
@@ -466,10 +474,8 @@ void TerminalModel::Print( char32_t codepoint )
 			auto& lead = row.cells[m_cursorColumn - 1];
 			if( !lead.continuation && lead.width == 2 ) lead = {};
 		}
-	} else if( row.cells[m_cursorColumn].width == 2 && m_cursorColumn + 1 < m_columns ) {
-		auto& continuation = row.cells[m_cursorColumn + 1];
-		if( continuation.continuation ) continuation = {};
 	}
+	ClearDisplacedContinuation(row, m_cursorColumn + width);
 	auto& cell = row.cells[m_cursorColumn];
 	cell = {};
 	cell.width = static_cast<std::uint8_t>(width);
@@ -745,6 +751,7 @@ void TerminalModel::SetScrollRegion( std::size_t top, std::size_t bottom )
 void TerminalModel::SetAlternateScreen( bool enabled )
 {
 	if( enabled == m_alternateScreen ) return;
+	++m_selectionGeneration;
 	if( enabled ) {
 		NormalizeRowsOrder();
 		m_savedMainRows = std::move(m_rows);

@@ -14,6 +14,8 @@
 #define SAKURA_CDOCTYPE_7009DED0_A784_49F3_B8C0_9A2559A9DAFA_H_
 #pragma once
 
+#include <optional>
+#include <string>
 #include "types/CType.h" // CTypeConfig
 #include "env/CDocTypeManager.h"
 
@@ -30,6 +32,13 @@ public:
 	// 文書種別の設定と取得		// Nov. 23, 2000 genta
 	void SetDocumentType(CTypeConfig type, bool force, bool bTypeOnly = false);	//!< 文書種別の設定
 	void SetDocumentTypeIdx( int id = -1, bool force = false);
+	//! Resolve a Linux filename from the decoded URI without assigning a Win32 path.
+	[[nodiscard]] CTypeConfig InferDocumentType() const;
+	//! For syntax and built-in parsers only. Remote resources expose just
+	//! the decoded leaf. Never pass this name to a file or process API.
+	[[nodiscard]] std::wstring LanguageFileName() const;
+	//! An empty result refuses an outline that needs a local file or plugin.
+	[[nodiscard]] std::optional<EOutlineType> ResolveOutlineType(EOutlineType requested) const;
 	CTypeConfig GetDocumentType() const					//!< 文書種別の取得
 	{
 		return m_nSettingType;

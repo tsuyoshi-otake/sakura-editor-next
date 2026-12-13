@@ -396,7 +396,8 @@ bool WorkbenchContextKeyService::IsReservedCoreKey(std::string_view key) noexcep
 	return key == "workbenchReady" || key.starts_with("workbench.")
 		|| key == "workbenchState" || key == "workspaceFolderCount"
 		|| key == "editorHasActiveEditor" || key == "editorIsDirty"
-		|| key == "isInDiffEditor"
+		|| key == "isInDiffEditor" || key == "activeEditorCanRevert"
+		|| key == "debugState" || key == "inDebugMode" || key == "remoteName"
 		|| key == "gitOpenRepositoryCount"
 		|| key == "updateState";
 }
@@ -453,6 +454,11 @@ WorkbenchContextMutationResult WorkbenchContextKeyService::SetCoreProjection(
 	values.emplace("editorHasActiveEditor", editor.hasActiveEditor);
 	values.emplace("editorIsDirty", editor.activeEditorDirty);
 	values.emplace("isInDiffEditor", editor.inDiffEditor);
+	values.emplace("activeEditorCanRevert", editor.hasActiveEditor && !editor.inDiffEditor && editor.activeEditorCanRevert);
+	values.emplace("debugState", std::string(editor.debugState));
+	values.emplace("remoteName", std::string(editor.remoteName));
+	values.emplace("inDebugMode", editor.debugState == "initializing" || editor.debugState == "running"
+		|| editor.debugState == "stopped");
 	values.emplace("workbench.recentlyOpenedAvailable", recentlyOpenedAvailable);
 	values.emplace("gitOpenRepositoryCount", scm.gitOpenRepositoryCount);
 	// An absent value becomes upstream's `RawContextKey` default rather than an

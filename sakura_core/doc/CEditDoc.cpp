@@ -245,6 +245,8 @@ void CEditDoc::Clear()
 
 	// テキストデータのクリア
 	m_cDocLineMgr.DeleteAllLine();
+	m_remoteResourceUri.clear();
+	m_remoteWritePending = false;
 
 	// ファイルパスとアイコンのクリア
 	SetFilePathAndIcon( L"" );
@@ -564,6 +566,7 @@ bool CEditDoc::IsModificationForbidden( EFunctionCode nCommand ) const
 */
 bool CEditDoc::IsAcceptLoad() const
 {
+	if (IsRemoteDocument()) return false;
 	if(m_cDocEditor.IsModified())return false;
 	if(m_cDocFile.GetFilePathClass().IsValidPath())return false;
 	if(CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode)return false;
@@ -671,7 +674,7 @@ void CEditDoc::OnChangeSetting(
 	}
 
 	/* ファイルの排他モード変更 */
-	if( m_cDocFile.GetShareMode() != GetDllShareData().m_Common.m_sFile.m_nFileShareMode ){
+	if( !IsRemoteDocument() && m_cDocFile.GetShareMode() != GetDllShareData().m_Common.m_sFile.m_nFileShareMode ){
 		m_cDocFile.SetShareMode( GetDllShareData().m_Common.m_sFile.m_nFileShareMode );
 
 		/* ファイルの排他ロック解除 */
@@ -720,7 +723,7 @@ void CEditDoc::OnChangeSetting(
 
 	if (!bFromSetFontSize) {
 		// 文書種別
-		m_cDocType.SetDocumentType( CDocTypeManager().GetDocumentTypeOfPath( m_cDocFile.GetFilePath() ), false );
+		m_cDocType.SetDocumentType( m_cDocType.InferDocumentType(), false );
 	}
 
 	const STypeConfig& ref = m_cDocType.GetDocumentAttribute();
@@ -854,6 +857,8 @@ void CEditDoc::OnChangeSetting(
 */
 BOOL CEditDoc::OnFileClose(bool bGrepNoConfirm)
 {
+	// The remote write can still commit. Its completion owns the saved version.
+	if (m_remoteWritePending) return FALSE;
 	int			nRet;
 	int			nBool;
 
@@ -883,6 +888,7 @@ BOOL CEditDoc::OnFileClose(bool bGrepNoConfirm)
 	// -- -- 保存確認 -- -- //
 	WCHAR szGrepTitle[90];
 	LPCWSTR pszTitle = m_cDocFile.GetFilePathClass().IsValidPath() ? m_cDocFile.GetFilePath() : nullptr;
+	if (IsRemoteDocument()) return GetEditWnd().ConfirmRemoteClose() ? TRUE : FALSE;
 	if( CEditApp::getInstance()->GetGrepAgent()->m_bGrepMode ){
 		LPCWSTR		pszGrepKey = CAppMode::getInstance()->m_szGrepKey;
 		int			nLen = (int)wcslen( pszGrepKey );

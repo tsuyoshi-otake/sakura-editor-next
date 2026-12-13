@@ -93,10 +93,26 @@ SenpReadonlyWorkbench::~SenpReadonlyWorkbench()
 SenpReadonlyOpenResult SenpReadonlyWorkbench::Open(SenpReadonlyScope scope,
 	std::wstring resourceId, std::wstring title)
 {
+	if (!ValidScope(scope) || !ValidText(resourceId, 512) || !ValidText(title, 256)) return { SenpReadonlyStatus::Invalid };
+	auto identity = Identity(scope, resourceId);
+	return Register({ {}, std::move(scope), std::move(resourceId), std::move(title) }, std::move(identity));
+}
+
+SenpReadonlyOpenResult SenpReadonlyWorkbench::OpenGit(std::wstring resourceUri, std::wstring title)
+{
+	const auto uri = platform::uri::Uri::Parse(resourceUri);
+	if (!uri || uri.value->Scheme() != L"git" || !uri.value->Query() || uri.value->Query()->empty()
+		|| uri.value->Path().empty() || !ValidText(title, 512)) return { SenpReadonlyStatus::Invalid };
+	return Register({ {}, {}, std::move(resourceUri), std::move(title), ReadonlyInputSource::Git },
+		{ .resource = *uri.value });
+}
+
+SenpReadonlyOpenResult SenpReadonlyWorkbench::Register(SenpReadonlyInput input, EditorDocumentIdentity identity)
+{
 	auto& state = *m_impl;
 	if (state.closed) return { SenpReadonlyStatus::Closed };
 	if (state.busy) return { SenpReadonlyStatus::Conflict };
-	if (!ValidScope(scope) || !ValidText(resourceId, 512) || !ValidText(title, 256)) return { SenpReadonlyStatus::Invalid };
+	if (!identity.IsValid()) return { SenpReadonlyStatus::Invalid };
 	BusyGuard guard(state.busy);
 	const auto snapshot = state.core.Snapshot();
 	for (auto it = state.inputs.begin(); it != state.inputs.end();) {
@@ -105,15 +121,13 @@ SenpReadonlyOpenResult SenpReadonlyWorkbench::Open(SenpReadonlyScope scope,
 		});
 		if (!exists) it = state.inputs.erase(it);
 		else {
-			if (it->second.scope == scope && it->second.resourceId == resourceId) {
+			if (it->second.source == input.source && it->second.scope == input.scope && it->second.resourceId == input.resourceId) {
 				return { SenpReadonlyStatus::Reused, it->first };
 			}
 			++it;
 		}
 	}
 	if (state.inputs.size() >= kMaximumInputs) return { SenpReadonlyStatus::LimitReached };
-	const auto identity = Identity(scope, resourceId);
-	if (!identity.IsValid()) return { SenpReadonlyStatus::Invalid };
 	std::string id;
 	do {
 		id = state.Next("input");
@@ -123,7 +137,8 @@ SenpReadonlyOpenResult SenpReadonlyWorkbench::Open(SenpReadonlyScope scope,
 	if (operationId.empty()) return { SenpReadonlyStatus::LimitReached };
 	// Prepare our ownership before publishing the core input. Callbacks may inspect it
 	// but cannot reenter a mutation while the core emits its post-commit notification.
-	state.inputs.emplace(id, SenpReadonlyInput{ id, std::move(scope), std::move(resourceId), std::move(title) });
+	input.inputId = id;
+	state.inputs.emplace(id, std::move(input));
 	const OpenResolvedInputRequest request{
 		.operation = { operationId, snapshot.revision },
 		.input = { id, identity },
@@ -182,7 +197,7 @@ SenpReadonlyStatus SenpReadonlyWorkbench::Revoke(const SenpReadonlyScope& scope)
 {
 	if (m_impl->busy) return SenpReadonlyStatus::Conflict;
 	std::vector<std::string> retiring;
-	for (const auto& [id, input] : m_impl->inputs) if (input.scope == scope) retiring.push_back(id);
+	for (const auto& [id, input] : m_impl->inputs) if (!input.IsGit() && input.scope == scope) retiring.push_back(id);
 	auto status = SenpReadonlyStatus::Succeeded;
 	for (const auto& id : retiring) {
 		const auto result = Close(id);
@@ -215,11 +230,23 @@ std::vector<SenpReadonlyInput> SenpReadonlyWorkbench::Inputs() const
 	return result;
 }
 EditorCoreSnapshot SenpReadonlyWorkbench::Snapshot() const { return m_impl->core.Snapshot(); }
+bool SenpReadonlyWorkbench::IsGitActive() const
+{
+	// Native edit dispatch checks this on every keystroke. Avoid copying the
+	// group when it has no Git registrations, including the ordinary file case.
+	if (std::ranges::none_of(m_impl->inputs, [](const auto& entry) { return entry.second.IsGit(); })) return false;
+	const auto snapshot = Snapshot();
+	const auto* input = snapshot.group.activeInputId ? Find(*snapshot.group.activeInputId) : nullptr;
+	return input && input->IsGit();
+}
 SenpEditorCommandRoute SenpReadonlyWorkbench::Route(std::string_view commandId) const
 {
-	// Save All addresses working copies, not the active readonly document. Global
-	// navigation/lifecycle commands likewise stay at the workbench composition port.
-	if (commandId == command_ids::SaveAll || commandId == command_ids::NewUntitledFile
+	if (commandId == command_ids::SaveAll) {
+		// The Git snapshot command surface must not dispatch writes to a hidden
+		// working tree. SENP keeps its existing retained-working-copy contract.
+		return IsGitActive() ? SenpEditorCommandRoute::NotApplicable : SenpEditorCommandRoute::Workbench;
+	}
+	if (commandId == command_ids::NewUntitledFile
 		|| commandId == command_ids::OpenFile || commandId == command_ids::OpenFolder
 		|| commandId == command_ids::OpenWorkspace || commandId == command_ids::CloseWindow
 		|| commandId == command_ids::Quit || commandId == command_ids::ShowCommands)

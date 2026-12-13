@@ -14,11 +14,6 @@ namespace {
 
 const TerminalAttributes g_reflowDefaultAttributes{};
 
-const TerminalAttributes& ReflowAttributesAt( const TerminalRow& row, std::size_t column ) noexcept
-{
-	return column < row.cellAttributes.size() ? row.cellAttributes[column] : g_reflowDefaultAttributes;
-}
-
 void RebuildReflowRuns( TerminalRow& row, std::size_t columns )
 {
 	row.attributeRuns.clear();
@@ -55,27 +50,35 @@ std::size_t TerminalRowWrittenEnd( const TerminalRow& row ) noexcept
 
 std::size_t TerminalRowContentEnd( const TerminalRow& row ) noexcept
 {
-	for( std::size_t index = row.cells.size(); index > 0; --index ) {
-		const auto column = index - 1;
-		const auto& cell = row.cells[column];
-		if( cell.length != 0 ) {
-			return column + std::max<std::size_t>(1, cell.width);
-		}
-		if( !cell.continuation && !(ReflowAttributesAt(row, column) == g_reflowDefaultAttributes) ) {
-			return index;
-		}
+	const auto written = TerminalRowWrittenEnd(row);
+	for( auto run = row.attributeRuns.rbegin(); run != row.attributeRuns.rend(); ++run ) {
+		const auto end = run->start + run->length;
+		if( end <= written ) break;
+		if( !(run->attributes == g_reflowDefaultAttributes) ) return end;
 	}
-	return 0;
+	return written;
 }
 
 TerminalReflowRegionMap ReflowTerminalRows(
 	std::deque<TerminalRow> rows,
 	std::size_t newColumns,
 	const TerminalAttributes& padAttributes,
-	bool openEnd )
+	bool openEnd,
+	std::optional<std::size_t> historyLimit )
 {
 	newColumns = std::max<std::size_t>(1, newColumns);
 	TerminalReflowRegionMap map;
+	// Retain only the suffix that can survive narrowing. The position map
+	// still uses pre-eviction coordinates for clipping a selection.
+	const auto emit = [&]( TerminalRow&& row ) {
+		++map.outputRowCount;
+		if( !historyLimit ) {
+			map.newRows.push_back(std::move(row));
+		} else if( *historyLimit != 0 ) {
+			if( map.newRows.size() == *historyLimit ) map.newRows.pop_front();
+			map.newRows.emplace_back().AssignHistory(row);
+		}
+	};
 	map.oldRowCount = rows.size();
 	map.oldRowLine.assign(rows.size(), 0);
 	map.oldRowStreamBegin.assign(rows.size(), 0);
@@ -93,6 +96,9 @@ TerminalReflowRegionMap ReflowTerminalRows(
 		streamCells.clear();
 		streamAttributes.clear();
 		for( auto row = first; row <= last; ++row ) {
+			// The maps retain offsets only. Release this row's storage as
+			// soon as its contribution to the logical line has been copied.
+			const auto source = std::move(rows[row]);
 			map.oldRowLine[row] = map.lines.size();
 			map.oldRowStreamBegin[row] = streamCells.size();
 			// R5: only a line's last row contributes its colored tail
@@ -101,26 +107,31 @@ TerminalReflowRegionMap ReflowTerminalRows(
 			// is wrapped, and the boundary line's last history row is
 			// wrapped onto screen row 0: its unwritten tail cells are a
 			// gap that must not re-enter the stream as blanks.
-			const auto end = row == last && !boundary
-				? TerminalRowContentEnd(rows[row])
-				: TerminalRowWrittenEnd(rows[row]);
-			for( std::size_t column = 0; column < end && column < rows[row].cells.size(); ++column ) {
-				streamCells.push_back(rows[row].cells[column]);
-				streamAttributes.push_back(ReflowAttributesAt(rows[row], column));
+			const auto end = std::min(source.Columns(), row == last && !boundary
+				? TerminalRowContentEnd(source)
+				: TerminalRowWrittenEnd(source));
+			for( std::size_t column = 0; column < end; ++column ) {
+				streamCells.push_back(source.CellAt(column));
+			}
+			// Runs cover every logical column, including the implicit tail.
+			// Walk them once even on a line that changes color every cell.
+			for( const auto& run : source.attributeRuns ) {
+				if( run.start >= end ) break;
+				streamAttributes.insert(streamAttributes.end(), std::min(run.length, end - run.start), run.attributes);
 			}
 			map.oldRowStreamLen[row] = streamCells.size() - map.oldRowStreamBegin[row];
 		}
 
 		TerminalReflowLineMap line;
 		line.streamLen = streamCells.size();
-		line.firstNewRow = map.newRows.size();
+		line.firstNewRow = map.outputRowCount;
 
 		if( streamCells.empty() ) {
 			auto row = MakeReflowRow(newColumns, padAttributes);
 			row.wrapped = boundary;
 			line.newRowStreamBegin.push_back(0);
 			line.newRowCount = 1;
-			map.newRows.push_back(std::move(row));
+			emit(std::move(row));
 		} else {
 			auto out = MakeReflowRow(newColumns, padAttributes);
 			line.newRowStreamBegin.push_back(0);
@@ -142,7 +153,7 @@ TerminalReflowRegionMap ReflowTerminalRows(
 				if( cursor + groupWidth > newColumns ) {
 					out.wrapped = true;
 					RebuildReflowRuns(out, newColumns);
-					map.newRows.push_back(std::move(out));
+					emit(std::move(out));
 					out = MakeReflowRow(newColumns, padAttributes);
 					line.newRowStreamBegin.push_back(slot);
 					cursor = 0;
@@ -162,8 +173,8 @@ TerminalReflowRegionMap ReflowTerminalRows(
 			}
 			out.wrapped = boundary;
 			RebuildReflowRuns(out, newColumns);
-			map.newRows.push_back(std::move(out));
-			line.newRowCount = map.newRows.size() - line.firstNewRow;
+			emit(std::move(out));
+			line.newRowCount = map.outputRowCount - line.firstNewRow;
 		}
 
 		map.lines.push_back(std::move(line));
@@ -219,29 +230,25 @@ bool MapReflowedPosition(
 bool TerminalReflowLayout::MapPoint(
 	std::size_t oldGlobalRow,
 	std::size_t column,
-	std::size_t newColumns,
 	std::size_t& newGlobalRow,
 	std::size_t& newColumn,
 	bool boundary ) const noexcept
 {
-	std::size_t global = npos;
-	if( oldGlobalRow < oldHistoryRowCount ) {
-		std::size_t row = 0, mappedColumn = 0;
-		if( !MapReflowedPosition(history, oldGlobalRow, column, newColumns, boundary, row, mappedColumn) ) return false;
-		global = row;
-		newColumn = mappedColumn;
-	} else {
-		const auto local = oldGlobalRow - oldHistoryRowCount;
-		std::size_t row = 0, mappedColumn = 0;
-		if( !MapReflowedPosition(screen, local, column, newColumns, boundary, row, mappedColumn) ) return false;
-		if( row >= screenNewRowGlobal.size() ) return false;
-		global = screenNewRowGlobal[row];
-		if( global == npos ) return false;
-		newColumn = mappedColumn;
+	const bool inHistory = oldGlobalRow < history.oldRowCount;
+	const auto local = inHistory ? oldGlobalRow : oldGlobalRow - history.oldRowCount;
+	std::size_t row = 0;
+	if( MapReflowedPosition(inHistory ? history : screen, local, column, columns, boundary, row, newColumn) ) {
+		const auto global = inHistory ? row : screenStart + row;
+		if( global < globalShift ) {
+			newGlobalRow = newColumn = 0;
+			return false;
+		}
+		newGlobalRow = global - globalShift;
+		if( newGlobalRow < retainedRows ) return true;
 	}
-	if( global == npos || global < globalShift ) return false;
-	newGlobalRow = global - globalShift;
-	return true;
+	newGlobalRow = retainedRows == 0 ? 0 : retainedRows - 1;
+	newColumn = boundary || columns == 0 ? columns : columns - 1;
+	return false;
 }
 
 } // namespace terminal

@@ -88,10 +88,16 @@ public:
 	void DeleteAllLine();						//!< 全ての行を削除する
 	void DeleteLine( CDocLine* );				//!< 行の削除
 	void AppendAsMove( CDocLineMgr& other );	//!< 他のCDocLineMgrの内容を末尾に追加する
+	//! Prepare the detached lines for one full edit of this document. Both managers
+	//! must share the same line allocator from before the detached load.
+	bool PrepareRevertLines( CDocLineMgr& staged ) const;
+	//! Swap immediately after preparation. A second swap rolls back before publication.
+	void SwapRevertLines( CDocLineMgr& staged ) noexcept;
 
 	//テキスト変更リビジョン/編集ログ（論理行単位）
 	//! 単調増加リビジョン。記録された変更ごとに1ずつ進む。
 	std::uint64_t GetTextRevision() const noexcept { return m_textRevision; }
+	bool IsMutating() const noexcept { return m_inDocMutation; }
 	//! `sinceRevision` より新しい記録を全て `out` に追加する。ログの上限 (64件)
 	//! を超えて古い記録が押し出されている場合は false (利用側は全無効化する)。
 	bool CollectTextEdits( std::uint64_t sinceRevision, std::vector<DocTextEdit>& out ) const;

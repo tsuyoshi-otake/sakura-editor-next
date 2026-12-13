@@ -714,6 +714,9 @@ struct CTerminalSession::Impl : std::enable_shared_from_this<CTerminalSession::I
 	{
 		std::array<std::uint8_t, kBackendReadBytes> buffer{};
 		try {
+			// Callbacks are installed before Start and released only after this
+			// reader exits. Avoid a lock and function copy on each backend read.
+			const auto& outputRead = state->callbacks.outputRead;
 			while( !state->stopRequested.load(std::memory_order_acquire) ) {
 				std::size_t capacity = 0;
 				{
@@ -782,6 +785,8 @@ struct CTerminalSession::Impl : std::enable_shared_from_this<CTerminalSession::I
 				}
 				state->diagnostics.RecordRead(
 					std::span<const std::uint8_t>(buffer.data(), result.bytesTransferred), queueBefore, queueAfter);
+				if( outputRead ) InvokeCallback(state, outputRead,
+					std::span<const std::uint8_t>(buffer.data(), result.bytesTransferred));
 				if( notify ) NotifyOutputState(state);
 			}
 		} catch( const std::bad_alloc& ) {
@@ -1291,7 +1296,7 @@ bool CTerminalSession::RequestResize( TerminalSize size )
 	return true;
 }
 
-std::vector<std::uint8_t> CTerminalSession::DrainOutput()
+std::vector<std::uint8_t> CTerminalSession::DrainOutput( DrainMode mode )
 {
 	const auto impl = m_impl;
 	if( !impl ) return {};
@@ -1306,9 +1311,11 @@ std::vector<std::uint8_t> CTerminalSession::DrainOutput()
 		const std::lock_guard lock(impl->shared->outputMutex);
 		queueBefore = impl->shared->outputBytes;
 		impl->shared->outputNotificationPending = false;
-		while( !impl->shared->output.empty() && result.size() < kMaximumDrainBytes && std::chrono::steady_clock::now() < deadline ) {
+		const auto limit = mode == DrainMode::Frame ? kMaximumDrainBytes : queueBefore;
+		while( !impl->shared->output.empty() && result.size() < limit
+			&& (mode == DrainMode::DetachedTask || std::chrono::steady_clock::now() < deadline) ) {
 			auto& front = impl->shared->output.front();
-			const auto count = std::min( kMaximumDrainBytes - result.size(), front.bytes.size() - front.offset );
+			const auto count = std::min( limit - result.size(), front.bytes.size() - front.offset );
 			result.insert( result.end(), front.bytes.begin() + front.offset, front.bytes.begin() + front.offset + count );
 			front.offset += count;
 			impl->shared->outputBytes -= count;

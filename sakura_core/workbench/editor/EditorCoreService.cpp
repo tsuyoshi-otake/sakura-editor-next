@@ -191,7 +191,10 @@ bool EditorDocumentIdentity::TryComparisonKey(std::wstring& key) const noexcept
 		if (!IsValid()) return false;
 		if (resource) {
 			constexpr std::size_t kResourcePrefixLength = 9;
-			auto resourceKey = platform::uri::UriIdentityService::MakeComparisonKey(*resource);
+			// Remote targets and POSIX paths are exact, including a leading
+			// "/A:" component. The generic key would fold it as a drive letter.
+			auto resourceKey = resource->Scheme() == L"vscode-remote" ? resource->ToString()
+				: platform::uri::UriIdentityService::MakeComparisonKey(*resource);
 			if (resourceKey.size() > kMaxEditorResourceComparisonKeyLength - kResourcePrefixLength) return false;
 			key.reserve(kResourcePrefixLength + resourceKey.size());
 			key.assign(L"resource:");

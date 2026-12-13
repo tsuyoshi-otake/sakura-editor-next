@@ -10,6 +10,8 @@
 #include "util/CpuDispatch.h"
 #include "util/Utf16BenchmarkTelemetry.h"
 
+#include <sakura/uri/UriIdentity.h>
+
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -1209,6 +1211,56 @@ struct HtmlFrame {
 	return true;
 }
 
+// Resolve names only. The session-bound file service still authorizes the
+// result and rejects symlinks on Linux. Never feed these paths to Win32.
+void ResolveWorkspaceResource(ResourceReference& result, std::wstring_view document,
+	std::wstring_view target)
+{
+	if (document.empty() || document.starts_with(L'/') || target.empty()) return;
+	// Use the URI codec for strict UTF-8 and one round of percent decoding.
+	// End the empty authority before appending the target. Otherwise the
+	// first segment of /../file would be parsed as the authority.
+	std::wstring encoded = L"vscode-remote:///";
+	for (const auto ch : target) {
+		if (ch == L' ') encoded += L"%20";
+		else encoded += ch;
+	}
+	const auto uri = platform::uri::Uri::Parse(encoded);
+	if (!uri) return;
+	auto path = std::wstring_view(uri.value->Path()).substr(1);
+	if (path.empty() || path.starts_with(L"//") || path.ends_with(L'/')
+		|| path.find_first_of(L"\\:") != path.npos
+		|| std::ranges::any_of(path, [](wchar_t ch) { return ch < 32 || ch == 127; })) return;
+	std::wstring relative;
+	if (path.front() != L'/') {
+		const auto slash = document.rfind(L'/');
+		if (slash != document.npos) relative.assign(document.substr(0, slash));
+	}
+	for (;;) {
+		const auto slash = path.find(L'/');
+		const auto name = path.substr(0, slash);
+		if (name == L"..") {
+			if (relative.empty()) {
+				result.disposition = ResourceDisposition::OutsideAllowedRoots;
+				return;
+			}
+			const auto last = relative.rfind(L'/');
+			relative.resize(last == relative.npos ? 0 : last);
+		} else if (!name.empty() && name != L".") {
+			if (!relative.empty()) relative += L'/';
+			relative += name;
+		}
+		if (slash == path.npos) {
+			if (name == L"." || name == L"..") return;
+			break;
+		}
+		path.remove_prefix(slash + 1);
+	}
+	if (relative.empty()) return;
+	result.disposition = ResourceDisposition::ResolvedWorkspace;
+	result.resolvedPath = std::move(relative);
+}
+
 [[nodiscard]] ResourceReference ResolveResource(std::wstring_view rawTarget, ResourceUse use,
 	ParseContext& context)
 {
@@ -1262,10 +1314,14 @@ struct HtmlFrame {
 		}
 		return result;
 	}
-	if (options.documentPath.empty()) return result;
 	auto pathText = target;
 	const auto suffix = pathText.find_first_of(L"?#");
 	if (suffix != std::wstring_view::npos) pathText = pathText.substr(0, suffix);
+	if (options.remoteDocumentPath) {
+		ResolveWorkspaceResource(result, *options.remoteDocumentPath, pathText);
+		return result;
+	}
+	if (options.documentPath.empty()) return result;
 	const auto decoded = DecodePercentPath(pathText);
 	if (decoded.empty()) return result;
 	const auto document = NormalizePath(std::filesystem::path(options.documentPath));
@@ -2222,15 +2278,22 @@ void ParseTaskListMarker(ListMatch* match) noexcept
 	line = Trim(line);
 	if (!line.starts_with(L"![")) return false;
 	InlineWorkBudget budget{ MakeInlineWorkBudget(line.size()) };
-	const auto labelEnd = FindClosingBracket(line, 2, budget);
-	if (labelEnd == std::wstring_view::npos || labelEnd + 1 >= line.size()) return false;
-	std::size_t destinationEnd = 0;
-	std::wstring_view destination;
-	if (!ParseDestination(line, labelEnd + 1, &destinationEnd, &destination, budget)
-		|| !Trim(line.substr(destinationEnd + 1)).empty()) return false;
+	// A paragraph can contain several images on one line. Charge its image
+	// budget only once the whole line qualifies. Mixed text is parsed inline.
+	auto trial = context;
+	do {
+		if (!line.starts_with(L"![")) return false;
+		const auto labelEnd = FindClosingBracket(line, 2, budget);
+		if (labelEnd == std::wstring_view::npos || labelEnd + 1 >= line.size()) return false;
+		std::size_t destinationEnd = 0;
+		std::wstring_view destination;
+		if (!ParseDestination(line, labelEnd + 1, &destinationEnd, &destination, budget)) return false;
+		block->images.push_back(ImageNode{ DecodeEntities(line.substr(2, labelEnd - 2)),
+			ResolveResource(destination, ResourceUse::Image, trial) });
+		line = TrimLeft(line.substr(destinationEnd + 1));
+	} while (!line.empty());
+	context.imageReferences = trial.imageReferences;
 	block->kind = BlockKind::Image;
-	block->images.push_back(ImageNode{ DecodeEntities(line.substr(2, labelEnd - 2)),
-		ResolveResource(destination, ResourceUse::Image, context) });
 	if (budget.exceeded) block->fallbackKind = NativeFallbackKind::LimitExceeded;
 	block->sourceLine = sourceLine;
 	return true;
@@ -2384,6 +2447,8 @@ struct FrontMatterMatch {
 Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 {
 	Document document;
+	if (options.remoteDocumentPath && !options.remoteDocumentPath->empty())
+		document.capabilities.linkActivation = CapabilityStatus::Partial;
 	if (source.size() > options.limits.maximumInputCharacters) {
 		auto cappedLength = options.limits.maximumInputCharacters;
 #if WCHAR_MAX < 0x10ffff
@@ -2480,13 +2545,15 @@ Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 			const auto sourceLine = sourceLineOffset + index;
 			const auto trimmed = Trim(line);
 			std::wstring expression;
+			bool closed = true;
 			if (trimmed == L"$$") {
 				++index;
 				while (index < lines.size() && Trim(lines[index]) != L"$$") {
 					if (!expression.empty()) expression.push_back(L'\n');
 					expression.append(lines[index++]);
 				}
-				if (index < lines.size()) ++index;
+				closed = index < lines.size();
+				if (closed) ++index;
 			} else {
 				expression.assign(trimmed.substr(2, trimmed.size() - 4));
 				++index;
@@ -2495,7 +2562,7 @@ Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 			block.kind = BlockKind::Math;
 			block.language = L"math";
 			block.text = std::move(expression);
-			block.fallbackKind = NativeFallbackKind::LiteralSource;
+			block.fallbackKind = closed ? NativeFallbackKind::LiteralSource : NativeFallbackKind::UnsupportedSyntax;
 			block.sourceLine = sourceLine;
 			document.blocks.push_back(std::move(block));
 			continue;
@@ -2550,9 +2617,7 @@ Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 				Block following;
 				if (!TryMakeStandaloneImage(lines[index], context,
 					sourceLineOffset + index, &following)) break;
-				if (!following.images.empty()) {
-					image.images.push_back(std::move(following.images.front()));
-				}
+				for (auto& node : following.images) image.images.push_back(std::move(node));
 				++index;
 			}
 			document.blocks.push_back(std::move(image));
@@ -2605,7 +2670,8 @@ Document ParseMarkdown(std::wstring_view source, const ParseOptions& options)
 		}
 		const auto sourceLine = sourceLineOffset + index;
 		std::wstring paragraph;
-		while (index < lines.size() && !Trim(lines[index]).empty() && !IsBlockStart(lines[index])) {
+		while (index < lines.size() && !Trim(lines[index]).empty()
+			&& (!IsBlockStart(lines[index]) || (paragraph.empty() && TrimLeft(lines[index]).starts_with(L"![")))) {
 			if (index + 1 < lines.size()) {
 				std::vector<TableAlignment> ignored;
 				if (ParseSetextLevel(lines[index + 1]) != 0 || ParseTableDelimiter(lines[index + 1], &ignored)) break;

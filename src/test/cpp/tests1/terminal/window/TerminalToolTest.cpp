@@ -3,6 +3,9 @@
 #include "terminal/window/TerminalHeaderLayout.h"
 #include "terminal/window/TerminalTabPresentation.h"
 #include "terminal/window/CTerminalTool.h"
+#include "remote/terminal/RemoteTerminalBackend.h"
+#include "remote/identity/RemoteIdentity.h"
+#include "../../remote/RemoteTransferFixture.h"
 #include "terminal/window/CTerminalWnd.h"
 #include "terminal/tmux/TmuxCli.h"
 #include "terminal/tmux/TmuxRuntimeAdapter.h"
@@ -11,16 +14,23 @@
 #include "terminal/window/TerminalRenderMapping.h"
 #include "terminal/window/TerminalViewportGeometry.h"
 #include "workbench/panel/CBottomPanelTool.h"
+#include "workbench/ports/CPortsTool.h"
+#include "debug/runtime/LocalDebugService.h"
+#include "debug/window/DebugWorkbenchTool.h"
 #include "terminal/model/TerminalModel.h"
 #include "terminal/input/SakuraTerminalInputAdapter.h"
 #include "theme/CThemeService.h"
 
 #include <RichEdit.h>
+#include <commctrl.h>
+#include <shlobj.h>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <thread>
 
@@ -36,6 +46,8 @@ struct BackendState {
 	std::atomic<int> forceTerminateCalls{};
 	std::atomic<int> closeCalls{};
 	std::atomic<bool> closed{};
+	std::atomic<bool> reachedEof{};
+	std::atomic_uint exitCode{};
 	std::atomic<bool> blockWrites{};
 	std::atomic<bool> failWrites{};
 	std::atomic<bool> writeEntered{};
@@ -44,6 +56,7 @@ struct BackendState {
 	// Fixed at creation; the reader worker reads it without a lock.
 	const std::string scriptedOutput;
 	std::wstring workingDirectory;
+	terminal::TerminalLaunchOptions launch;
 	terminal::TerminalSize initialSize{};
 	bool failStart{};
 	// Job notifications (#402): the listener the session installed and the job
@@ -83,6 +96,7 @@ public:
 	terminal::TerminalStartResult Start( const terminal::TerminalLaunchOptions& options ) override
 	{
 		++m_state->startCalls;
+		m_state->launch = options;
 		m_state->workingDirectory = options.workingDirectory;
 		m_state->initialSize = options.initialSize;
 		if( m_state->failStart ) return terminal::TerminalStartResult::Failure(ERROR_ACCESS_DENIED, L"denied");
@@ -99,7 +113,7 @@ public:
 			return { terminal::TerminalBackendReadStatus::Data, count, 0 };
 		}
 		std::this_thread::sleep_for(std::min(timeout, 2ms));
-		return m_state->closed ? terminal::TerminalBackendReadResult{ terminal::TerminalBackendReadStatus::EndOfFile, 0, 0 }
+		return m_state->closed || m_state->reachedEof ? terminal::TerminalBackendReadResult{ terminal::TerminalBackendReadStatus::EndOfFile, 0, 0 }
 			: terminal::TerminalBackendReadResult{};
 	}
 
@@ -125,7 +139,7 @@ public:
 		return terminal::TerminalBackendJobProcesses{ m_state->jobProcesses, false };
 	}
 	void RequestGracefulClose() noexcept override { ++m_state->gracefulCloseCalls; }
-	terminal::TerminalBackendExitResult WaitForExit( std::chrono::milliseconds ) noexcept override { return { terminal::TerminalBackendExitStatus::Exited, 0, 0 }; }
+	terminal::TerminalBackendExitResult WaitForExit( std::chrono::milliseconds ) noexcept override { return { terminal::TerminalBackendExitStatus::Exited, m_state->exitCode.load(), 0 }; }
 	void ForceTerminate() noexcept override { ++m_state->forceTerminateCalls; }
 	void Close() noexcept override
 	{
@@ -225,6 +239,584 @@ bool WaitUntil( Predicate&& predicate, std::chrono::milliseconds timeout = 500ms
 	}
 	return predicate();
 }
+remote::RemoteSessionSnapshot BoundTerminalWorkspace()
+{
+	remote::RemoteSessionSnapshot snapshot;
+	snapshot.state = remote::RemoteSessionState::Ready;
+	snapshot.epoch = 4;
+	snapshot.options = { remote::RemoteKind::Wsl, L"Distro", L"/home/user/My App" };
+	snapshot.canonicalPath = snapshot.options.workspace;
+	snapshot.sessionId = std::wstring(64, L'e');
+	snapshot.hello = {
+		{ L"user", std::wstring(L"user") },
+		{ L"uid", std::int64_t{ 1000 } },
+		{ L"machineId", std::wstring(64, L'a') },
+		{ L"sessionId", snapshot.sessionId },
+	};
+	snapshot.folder = {
+		{ L"path", snapshot.canonicalPath },
+		{ L"device", std::int64_t{ 32 } },
+		{ L"inode", std::int64_t{ 100 } },
+		{ L"version", std::wstring(64, L'b') },
+	};
+	return snapshot;
+}
+
+// Real native viewport, async drop capture, session writer and PTY transport
+// codec. Only the Linux endpoint and the modal answer are scripted.
+class TerminalRemoteTransferTest : public ::testing::Test {
+protected:
+	using Phase = remote::RemoteTransferPhase;
+	static constexpr int pasteButton = 11;
+	static constexpr int cancelButton = 12;
+	ToolHarness local;
+	terminal::CTerminalTool tool{ local.Dependencies() };
+	HWND parent{};
+	std::filesystem::path directory;
+	std::filesystem::path file;
+	std::shared_ptr<remote::test::TransferScript> script = std::make_shared<remote::test::TransferScript>();
+	std::shared_ptr<remote::RemoteTerminalStatus> source;
+	std::uint64_t original{};
+	int prompts{};
+	std::function<bool()> answer = [] { return false; };
+
+	void SetUp() override
+	{
+		const auto path = std::filesystem::temp_directory_path() / (L"sakura-transfer-" +
+			std::to_wstring(::GetCurrentProcessId()) + L"-" + std::to_wstring(std::chrono::steady_clock::now().time_since_epoch().count()));
+		ASSERT_TRUE(std::filesystem::create_directory(path));
+		directory = path;
+		file = directory / L"test '\u65e5\u672c.png";
+		std::ofstream(file, std::ios::binary) << "abc";
+		parent = CreateHiddenParentWindow();
+		ASSERT_NE(nullptr, parent);
+		ASSERT_TRUE(tool.Create(parent));
+		tool.Layout({ 0, 0, 850, 250 }, 96);
+		terminal::TerminalPanelActions actions;
+		actions.confirmRemotePaste = [this](std::wstring_view text) {
+			++prompts;
+			EXPECT_NE(text.npos, text.find(L"Ubuntu"));
+			EXPECT_NE(text.npos, text.find(L"/tmp/sakura-terminal-1000/"));
+			EXPECT_NE(text.npos, text.find(file.filename().wstring()));
+			EXPECT_EQ(text.npos, text.find(directory.wstring()));
+			return answer();
+		};
+		tool.SetPanelActions(std::move(actions));
+		ASSERT_TRUE(tool.BindRemoteWorkspace(remote::test::BoundTransferProject(), [this](const auto& binding, auto status) {
+			if( !source ) source = status;
+			return remote::CreateRemoteTerminalBackend(binding, status, [wire = script] {
+				return std::make_unique<remote::test::TransferChannel>(wire);
+			});
+		}));
+		tool.Activate();
+		ASSERT_TRUE(source);
+		ASSERT_TRUE(Until([&] { return source->phase == remote::RemoteTerminalPhase::Running &&
+			source->transfer.Capture().Available(); }));
+		ASSERT_TRUE(tool.ActiveTerminalId());
+		original = *tool.ActiveTerminalId();
+		ASSERT_NE(nullptr, tool.RendererForTab(original));
+	}
+
+	void TearDown() override
+	{
+		script->pauseChunk = false;
+		script->pauseIo = false;
+		tool.Close();
+		if( parent ) ::DestroyWindow(parent);
+		EXPECT_TRUE(local.backends.empty());
+		if( !directory.empty() ) {
+			std::error_code error;
+			std::filesystem::remove(file, error);
+			EXPECT_FALSE(error);
+			std::filesystem::remove(directory, error);
+			EXPECT_FALSE(error);
+		}
+	}
+
+	template<class Predicate>
+	bool Until(Predicate predicate)
+	{
+		return WaitUntil([&] {
+			PumpToolMessages(tool.GetHwnd());
+			MSG event{};
+			while( ::PeekMessageW(&event, tool.GetHwnd(), WM_TIMER, WM_TIMER, PM_REMOVE) ) ::DispatchMessageW(&event);
+			return predicate();
+		}, 4s);
+	}
+
+	void Drop()
+	{
+		const auto renderer = tool.RendererForTab(original);
+		ASSERT_NE(nullptr, renderer);
+		const auto& name = file.native();
+		const auto memory = ::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + (name.size() + 2) * sizeof(wchar_t));
+		ASSERT_NE(nullptr, memory);
+		auto* drop = static_cast<DROPFILES*>(::GlobalLock(memory));
+		if( !drop ) {
+			::GlobalFree(memory);
+			FAIL() << "Cannot lock drop data.";
+		}
+		drop->pFiles = sizeof(DROPFILES);
+		drop->fWide = TRUE;
+		std::memcpy(drop + 1, name.data(), name.size() * sizeof(wchar_t));
+		::GlobalUnlock(memory);
+		// WM_DROPFILES passes ownership to the viewport's DragFinish.
+		::SendMessageW(renderer->GetHwnd(), WM_DROPFILES, reinterpret_cast<WPARAM>(memory), 0);
+	}
+
+	bool Shown(int button)
+	{
+		const auto child = ::GetDlgItem(tool.GetHwnd(), button);
+		return child && (::GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE);
+	}
+
+	void Click(int button)
+	{
+		ASSERT_TRUE(Shown(button));
+		::SendMessageW(::GetDlgItem(tool.GetHwnd(), button), BM_CLICK, 0, 0);
+	}
+};
+
+TEST_F(TerminalRemoteTransferTest, DropWaitsForExplicitOriginalPaneConsentAndNeverReplays)
+{
+	ASSERT_NO_FATAL_FAILURE(Drop());
+	ASSERT_TRUE(Until([&] { return Shown(pasteButton); }));
+	EXPECT_TRUE(script->abcData);
+	EXPECT_TRUE(script->abcDigest);
+	EXPECT_EQ(0u, script->pasteCalls.load());
+	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
+	EXPECT_EQ(1, prompts);
+	EXPECT_EQ(0u, script->pasteCalls.load());
+	EXPECT_EQ(Phase::PastePending, source->transfer.Snapshot().phase);
+	answer = [] { return true; };
+	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
+	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::InputAccepted && !Shown(pasteButton); }));
+	EXPECT_EQ(2, prompts);
+	EXPECT_EQ(1u, script->pasteCalls.load());
+	EXPECT_EQ(0u, script->keyCalls.load());
+}
+
+TEST_F(TerminalRemoteTransferTest, IMEAndPaneChangesDuringConsentFenceInputAndPreserveCancellation)
+{
+	ASSERT_NO_FATAL_FAILURE(Drop());
+	ASSERT_TRUE(Until([&] { return Shown(pasteButton); }));
+	answer = [&] {
+		const auto pane = tool.RendererForTab(original)->GetHwnd();
+		::SendMessageW(pane, WM_IME_STARTCOMPOSITION, 0, 0);
+		::SendMessageW(pane, WM_IME_ENDCOMPOSITION, 0, 0);
+		return true;
+	};
+	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
+	EXPECT_EQ(Phase::PastePending, source->transfer.Snapshot().phase);
+	answer = [&] {
+		EXPECT_TRUE(tool.SplitTerminalRight());
+		return true;
+	};
+	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
+	EXPECT_EQ(2, prompts);
+	EXPECT_NE(tool.ActiveTerminalId(), original);
+	EXPECT_EQ(0u, script->pasteCalls.load());
+	ASSERT_TRUE(tool.SelectTerminal(original));
+	ASSERT_NO_FATAL_FAILURE(Click(cancelButton));
+	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::Cancelled && !Shown(cancelButton); }));
+	EXPECT_EQ(1u, script->abortCalls.load());
+	EXPECT_EQ(0u, script->pasteCalls.load());
+}
+
+TEST_F(TerminalRemoteTransferTest, CancelDuringTransferAndRejectDuplicateWhileTheWorkerIsBusy)
+{
+	script->pauseChunk = true;
+	ASSERT_NO_FATAL_FAILURE(Drop());
+	ASSERT_TRUE(Until([&] { return script->chunkCalls && Shown(cancelButton); }));
+	ASSERT_NO_FATAL_FAILURE(Drop());
+	ASSERT_NO_FATAL_FAILURE(Click(cancelButton));
+	script->pauseChunk = false;
+	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::Cancelled && !Shown(cancelButton); }));
+	EXPECT_EQ(1u, script->beginCalls.load());
+	EXPECT_EQ(1u, script->abortCalls.load());
+	EXPECT_EQ(0u, script->pasteCalls.load());
+	EXPECT_EQ(0u, script->keyCalls.load());
+}
+
+TEST_F(TerminalRemoteTransferTest, LostPasteAcknowledgementRetiresControlsWithoutRetry)
+{
+	script->loseInputAck = true;
+	answer = [] { return true; };
+	ASSERT_NO_FATAL_FAILURE(Drop());
+	ASSERT_TRUE(Until([&] { return Shown(pasteButton); }));
+	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
+	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::InputOutcomeUnknown
+		&& !Shown(cancelButton) && !Shown(pasteButton); }));
+	tool.DisconnectRemoteWorkspace();
+	EXPECT_EQ(1u, script->pasteCalls.load());
+	EXPECT_EQ(0u, script->keyCalls.load());
+}
+
+TEST_F(TerminalRemoteTransferTest, PendingKeyboardInputPreventsCaptureAndPreservesTheKey)
+{
+	script->pauseIo = true;
+	ASSERT_TRUE(Until([&] { return script->ioBlocked.load(); }));
+	::SendMessageW(tool.RendererForTab(original)->GetHwnd(), WM_CHAR, L'a', 1);
+	ASSERT_NO_FATAL_FAILURE(Drop());
+	EXPECT_FALSE(Shown(cancelButton));
+	EXPECT_FALSE(Shown(pasteButton));
+	script->pauseIo = false;
+	ASSERT_TRUE(Until([&] { return script->keyCalls.load() == 1; }));
+	EXPECT_EQ(Phase::Idle, source->transfer.Snapshot().phase);
+	EXPECT_EQ(0u, script->beginCalls.load());
+	EXPECT_EQ(0u, script->pasteCalls.load());
+}
+
+TEST_F(TerminalRemoteTransferTest, ReceiverRefusalStaysPendingAndExpiredLeaseCannotPaste)
+{
+	script->refusePaste = true;
+	answer = [] { return true; };
+	ASSERT_NO_FATAL_FAILURE(Drop());
+	ASSERT_TRUE(Until([&] { return Shown(pasteButton); }));
+	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
+	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().errorCode == L"receiver_changed" && Shown(pasteButton); }));
+	EXPECT_EQ(1u, script->pasteCalls.load());
+	EXPECT_EQ(1, prompts);
+	script->refusePaste = false;
+	script->expirePaste = true;
+	ASSERT_NO_FATAL_FAILURE(Click(pasteButton));
+	ASSERT_TRUE(Until([&] { return source->transfer.Snapshot().phase == Phase::Expired &&
+		!Shown(pasteButton) && !Shown(cancelButton); }));
+	EXPECT_EQ(2, prompts);
+	EXPECT_EQ(2u, script->pasteCalls.load());
+	EXPECT_EQ(0u, script->keyCalls.load());
+}
+
+namespace {
+std::wstring PaneTopText( const terminal::CTerminalWnd& pane );
+}
+
+terminal::TerminalCreateRequest RemoteTaskRequest(std::uint8_t operation)
+{
+	terminal::TerminalCreateRequest request;
+	request.operationId.value[0] = operation;
+	request.origin = terminal::TerminalInstanceOrigin::Task;
+	request.environmentPolicy = terminal::TerminalChildEnvironmentPolicy::TaskWithoutHarnessShim;
+	request.launch.executablePath = L"/usr/bin/make";
+	request.launch.arguments = { L"test case" };
+	request.launch.workingDirectory = L"/home/user/My App";
+	request.launch.initialSize = { 80, 24 };
+	request.taskRunId = "test-" + std::to_string(operation);
+	return request;
+}
+
+struct RemoteTaskPanel {
+	ToolHarness local;
+	HWND parent = CreateHiddenParentWindow();
+	terminal::CTerminalTool tool{ local.Dependencies() };
+	remote::RemoteSessionSnapshot project = BoundTerminalWorkspace();
+	std::vector<std::shared_ptr<BackendState>> tasks;
+	std::vector<std::shared_ptr<remote::RemoteTerminalStatus>> statuses;
+	std::vector<std::shared_ptr<BackendState>> shells;
+
+	bool Bind()
+	{
+		return tool.BindRemoteWorkspace(project, [this](const auto&, auto status) {
+			status->phase = remote::RemoteTerminalPhase::Running;
+			shells.push_back(std::make_shared<BackendState>("interactive"));
+			return std::make_unique<ToolFakeBackend>(shells.back());
+		}, [this](const auto& connected, auto status) {
+			EXPECT_EQ(project.epoch, connected.epoch);
+			status->phase = remote::RemoteTerminalPhase::Running;
+			statuses.push_back(std::move(status));
+			tasks.push_back(std::make_shared<BackendState>("task-" + std::to_string(tasks.size() + 1)));
+			return std::make_unique<ToolFakeBackend>(tasks.back());
+		});
+	}
+
+	~RemoteTaskPanel()
+	{
+		tool.Close();
+		if( parent ) ::DestroyWindow(parent);
+	}
+};
+
+TEST(TerminalTool, RemoteTaskProjectionTracksTheExactPtyWithNoInteractiveOrLocalFallback)
+{
+	RemoteTaskPanel panel;
+	auto& tool = panel.tool;
+	const auto epoch = panel.project.epoch;
+	ASSERT_TRUE(tool.Create(panel.parent));
+	tool.Layout({ 0, 0, 720, 260 }, 96);
+	EXPECT_FALSE(tool.RemoteTaskRuntime(epoch));
+	ASSERT_TRUE(panel.Bind());
+	const auto runtime = tool.RemoteTaskRuntime(epoch);
+	ASSERT_TRUE(runtime);
+	EXPECT_FALSE(tool.RemoteTaskRuntime(epoch + 1));
+	auto unsafe = RemoteTaskRequest(1);
+	unsafe.environmentPolicy = terminal::TerminalChildEnvironmentPolicy::InteractiveWithHarnessShim;
+	EXPECT_FALSE(runtime->CreateInstance(unsafe).Succeeded());
+	EXPECT_TRUE(panel.tasks.empty());
+	const auto first = runtime->CreateInstance(RemoteTaskRequest(2));
+	const auto second = runtime->CreateInstance(RemoteTaskRequest(3));
+	ASSERT_TRUE(first.Succeeded());
+	ASSERT_TRUE(second.Succeeded());
+	ASSERT_EQ(2u, panel.tasks.size());
+	EXPECT_EQ(L"/usr/bin/make", panel.tasks[1]->launch.executablePath);
+	EXPECT_EQ((std::vector<std::wstring>{ L"test case" }), panel.tasks[1]->launch.arguments);
+	EXPECT_TRUE(panel.tasks[1]->launch.prependPathDirectories.empty());
+	EXPECT_FALSE(tool.AttachTaskTerminal(first.instanceId, L"local", true));
+	EXPECT_FALSE(tool.AttachRemoteTaskTerminal(epoch + 1, first.instanceId, L"obsolete", true));
+	// Project in the opposite order to launch. A single "last launch"
+	// status would incorrectly gate keyboard input on the wrong process.
+	panel.statuses.front()->phase = remote::RemoteTerminalPhase::Starting;
+	const auto shown = tool.AttachRemoteTaskTerminal(epoch, second.instanceId, L"second", true);
+	ASSERT_TRUE(shown);
+	tool.Activate();
+	const auto silent = tool.AttachRemoteTaskTerminal(epoch, first.instanceId, L"first", false);
+	ASSERT_TRUE(silent);
+	EXPECT_EQ(shown, tool.ActiveTerminalId());
+	EXPECT_EQ(L"second", tool.ActiveTerminalTitle());
+	const auto* renderer = tool.RendererForTab(*shown);
+	ASSERT_NE(nullptr, renderer);
+	EXPECT_EQ(runtime->Model(second.instanceId), renderer->Model());
+	ASSERT_TRUE(WaitUntil([&] {
+		PumpToolMessages(tool.GetHwnd());
+		return PaneTopText(*renderer).starts_with(L"task-2");
+	}, 3s));
+	::SendMessageW(renderer->GetHwnd(), WM_CHAR, L'a', 1);
+	ASSERT_TRUE(WaitUntil([&] { return panel.tasks[1]->writtenBytes == 1; }));
+	EXPECT_EQ(0u, panel.tasks.front()->writtenBytes.load());
+	EXPECT_EQ(silent, tool.AttachRemoteTaskTerminal(epoch, first.instanceId, L"first", true));
+	ASSERT_TRUE(tool.RendererForTab(*silent));
+	const HWND target = tool.RendererForTab(*silent)->GetHwnd();
+	::SendMessageW(target, WM_CHAR, L'b', 1);
+	panel.statuses.front()->phase = remote::RemoteTerminalPhase::Running;
+	::SendMessageW(target, WM_CHAR, L'c', 1);
+	ASSERT_TRUE(WaitUntil([&] { return panel.tasks.front()->writtenBytes == 1; }));
+	EXPECT_FALSE(tool.RestartTerminal(*silent));
+	EXPECT_EQ(2u, tool.TabCount());
+	EXPECT_TRUE(panel.shells.empty());
+	EXPECT_TRUE(panel.local.backends.empty());
+	ASSERT_TRUE(tool.DeleteTerminal(*silent));
+	EXPECT_FALSE(tool.AttachRemoteTaskTerminal(epoch, first.instanceId, L"closed", true));
+	tool.DisconnectRemoteWorkspace();
+	EXPECT_FALSE(tool.RemoteTaskRuntime(epoch));
+	EXPECT_FALSE(tool.AttachRemoteTaskTerminal(epoch, second.instanceId, L"stale", true));
+	EXPECT_FALSE(runtime->CreateInstance(RemoteTaskRequest(4)).Succeeded());
+	EXPECT_TRUE(WaitUntil([&] { return panel.tasks.front()->closed && panel.tasks.back()->closed; }, 3s));
+}
+
+TEST(TerminalTool, RemoteTaskFailureRevealsOnceAndCloseOnExitLeavesTheOriginalShell)
+{
+	RemoteTaskPanel panel;
+	auto& tool = panel.tool;
+	ASSERT_TRUE(tool.Create(panel.parent));
+	tool.Layout({ 0, 0, 720, 260 }, 96);
+	ASSERT_TRUE(panel.Bind());
+	tool.Activate();
+	const auto epoch = panel.project.epoch;
+	const auto runtime = tool.RemoteTaskRuntime(epoch);
+	ASSERT_TRUE(runtime);
+	const auto shell = tool.ActiveTerminalId();
+	ASSERT_TRUE(shell);
+	ASSERT_EQ(1u, panel.shells.size());
+	const auto interactive = runtime->CollectionSnapshot();
+	ASSERT_TRUE(interactive);
+	ASSERT_FALSE(interactive->sessions.empty());
+	const auto& windows = interactive->sessions.front().windows;
+	ASSERT_FALSE(windows.empty());
+	ASSERT_FALSE(windows.front().panes.empty());
+	EXPECT_FALSE(tool.AttachRemoteTaskTerminal(epoch, windows.front().panes.front().instanceId, L"wrong origin", true));
+	int reveals = 0;
+	tool.SetTaskFailureRevealSink([&] { ++reveals; });
+	const auto task = runtime->CreateInstance(RemoteTaskRequest(1));
+	ASSERT_TRUE(task.Succeeded());
+	const auto hidden = tool.AttachRemoteTaskTerminal(epoch, task.instanceId, L"silent", false, false, true);
+	ASSERT_TRUE(hidden);
+	EXPECT_EQ(shell, tool.ActiveTerminalId());
+	panel.tasks.front()->exitCode = 7;
+	panel.tasks.front()->reachedEof = true;
+	ASSERT_TRUE(WaitUntil([&] {
+		PumpToolMessages(tool.GetHwnd());
+		return reveals && tool.ActiveTerminalId() == hidden;
+	}, 3s));
+	EXPECT_EQ(1, reveals);
+	panel.statuses.front()->phase = remote::RemoteTerminalPhase::Exited;
+	EXPECT_TRUE(tool.EnsureSessionStarted());
+	ASSERT_TRUE(tool.SelectTerminal(*shell));
+	const auto once = runtime->CreateInstance(RemoteTaskRequest(2));
+	ASSERT_TRUE(once.Succeeded());
+	ASSERT_TRUE(tool.AttachRemoteTaskTerminal(epoch, once.instanceId, L"temporary", false, true));
+	panel.tasks.back()->reachedEof = true;
+	ASSERT_TRUE(WaitUntil([&] {
+		PumpToolMessages(tool.GetHwnd());
+		return tool.TabCount() == 2;
+	}, 3s));
+	EXPECT_EQ(shell, tool.ActiveTerminalId());
+	EXPECT_EQ(1, reveals);
+	EXPECT_EQ(1u, panel.shells.size());
+	EXPECT_FALSE(panel.shells.front()->closed);
+	++panel.project.epoch;
+	ASSERT_TRUE(panel.Bind());
+	EXPECT_NE(runtime, tool.RemoteTaskRuntime(panel.project.epoch));
+	EXPECT_FALSE(tool.AttachRemoteTaskTerminal(epoch, task.instanceId, L"previous", true));
+	EXPECT_FALSE(runtime->CreateInstance(RemoteTaskRequest(3)).Succeeded());
+	tool.ReturnToLocalWorkspace();
+	EXPECT_FALSE(tool.RemoteTaskRuntime(panel.project.epoch));
+	EXPECT_FALSE(tool.AttachRemoteTaskTerminal(panel.project.epoch, once.instanceId, L"wrong workspace", true));
+	EXPECT_TRUE(panel.local.backends.empty());
+}
+
+TEST(TerminalTool, RemotePanelIsolatesLinuxSplitsRestartsAndDisconnectFromLocalShells)
+{
+	ToolHarness local;
+	std::vector<std::shared_ptr<BackendState>> shells;
+	auto connected = BoundTerminalWorkspace();
+	auto factory = [&](const remote::RemoteSessionSnapshot& binding,
+		std::shared_ptr<remote::RemoteTerminalStatus> status) {
+		EXPECT_EQ(connected.options.workspace, binding.canonicalPath);
+		EXPECT_EQ(connected.options.target, binding.options.target);
+		EXPECT_EQ(connected.epoch, binding.epoch);
+		status->phase = remote::RemoteTerminalPhase::Running;
+		shells.push_back(std::make_shared<BackendState>(""));
+		return std::make_unique<ToolFakeBackend>(shells.back());
+	};
+	terminal::CTerminalTool tool(local.Dependencies());
+	tool.SetWorkingDirectory(L"C:\\local");
+	tool.Activate();
+	ASSERT_TRUE(tool.SplitTerminalRight());
+	const auto localId = tool.ActiveTerminalId();
+	ASSERT_TRUE(localId);
+	ASSERT_EQ(2u, local.backends.size());
+	ASSERT_TRUE(tool.BindRemoteWorkspace(connected, factory));
+	ASSERT_EQ(1u, shells.size());
+	EXPECT_FALSE(tool.SelectTerminal(*localId));
+	EXPECT_TRUE(tool.EnsureSessionStarted());
+	EXPECT_TRUE(tool.BindRemoteWorkspace(connected, factory));
+	EXPECT_EQ(1u, shells.size());
+	tool.SetWorkingDirectory(L"C:\\other");
+	ASSERT_TRUE(tool.SplitTerminalDown());
+	ASSERT_TRUE(tool.HasTerminalSplit());
+	const auto split = tool.ActiveTerminalId();
+	ASSERT_TRUE(split);
+	EXPECT_TRUE(tool.RestartTerminal(*split));
+	ASSERT_EQ(3u, shells.size());
+	for( const auto& shell : shells ) {
+		EXPECT_EQ(L"/bin/bash", shell->launch.executablePath);
+		EXPECT_TRUE(shell->launch.workingDirectory.empty());
+		EXPECT_TRUE(shell->launch.arguments.empty());
+		EXPECT_TRUE(shell->launch.environmentOverrides.empty());
+		EXPECT_TRUE(shell->launch.prependPathDirectories.empty());
+	}
+	EXPECT_FALSE(tool.AddTerminalWithInput(L"C:\\work", "local command"));
+	EXPECT_FALSE(tool.RunInFirstPromptTerminalOrAdd(L"", "local command"));
+	EXPECT_FALSE(tool.SwitchWorkspace({ L"before", L"after", L"C:\\local", true }).Succeeded());
+	EXPECT_TRUE(tool.GroupLayoutSnapshot().groups.empty());
+	EXPECT_TRUE(tool.TerminalProjectionSnapshot().empty());
+	EXPECT_EQ(2u, local.backends.size());
+	EXPECT_EQ(0, local.backends.front()->closeCalls.load());
+
+	++connected.epoch;
+	ASSERT_TRUE(tool.BindRemoteWorkspace(connected, factory));
+	ASSERT_EQ(4u, shells.size());
+	EXPECT_FALSE(tool.SelectTerminal(*split));
+	EXPECT_FALSE(tool.HasTerminalSplit());
+	tool.DisconnectRemoteWorkspace();
+	EXPECT_EQ(0u, tool.TabCount());
+	EXPECT_FALSE(tool.EnsureSessionStarted());
+	EXPECT_FALSE(tool.AddTerminal());
+	EXPECT_FALSE(tool.SplitTerminalRight());
+	tool.Activate();
+	EXPECT_EQ(2u, local.backends.size());
+	EXPECT_EQ(4u, shells.size());
+	for( const auto& shell : shells ) {
+		EXPECT_TRUE(WaitUntil([&] { return shell->closeCalls.load() == 1; }));
+	}
+	tool.ReturnToLocalWorkspace();
+	EXPECT_TRUE(tool.HasTerminalSplit());
+	EXPECT_EQ(localId, tool.ActiveTerminalId());
+	ASSERT_TRUE(tool.AddTerminal());
+	ASSERT_EQ(3u, local.backends.size());
+	EXPECT_EQ(L"C:\\local", local.backends.back()->workingDirectory);
+	tool.Close();
+}
+
+TEST(TerminalTool, UnverifiedRemoteBindingCannotFallBackToLocalOrReplayInput)
+{
+	ToolHarness local;
+	auto connected = BoundTerminalWorkspace();
+	connected.browsing = true;
+	terminal::CTerminalTool tool(local.Dependencies());
+	EXPECT_FALSE(tool.BindRemoteWorkspace(connected));
+	tool.Activate();
+	EXPECT_FALSE(tool.EnsureSessionStarted());
+	EXPECT_FALSE(tool.AddTerminal());
+	EXPECT_TRUE(local.backends.empty());
+	EXPECT_EQ(0u, tool.TabCount());
+
+	connected.browsing = false;
+	connected.options.kind = remote::RemoteKind::Ssh;
+	connected.options.target = L"linux-alias";
+	auto shell = std::make_shared<BackendState>("");
+	std::shared_ptr<remote::RemoteTerminalStatus> phase;
+	ASSERT_TRUE(tool.BindRemoteWorkspace(connected,
+		[&](const auto& binding, auto status) {
+			EXPECT_EQ(remote::RemoteKind::Ssh, binding.options.kind);
+			phase = std::move(status);
+			return std::make_unique<ToolFakeBackend>(shell);
+		}));
+	ASSERT_TRUE(phase);
+	EXPECT_FALSE(tool.EnsureSessionStarted());
+	EXPECT_FALSE(tool.AddTerminalWithInput(L"", "command"));
+	phase->phase = remote::RemoteTerminalPhase::Running;
+	EXPECT_TRUE(tool.EnsureSessionStarted());
+	phase->phase = remote::RemoteTerminalPhase::Failed;
+	EXPECT_FALSE(tool.EnsureSessionStarted());
+	EXPECT_EQ(0u, shell->writtenBytes.load());
+	EXPECT_TRUE(local.backends.empty());
+	tool.Close();
+	EXPECT_TRUE(WaitUntil([&] { return shell->closeCalls.load() == 1; }));
+}
+
+TEST(TerminalTool, RemoteRendererRejectsEarlyOrFailedInputAndDropsAnOldWakeAfterDisconnect)
+{
+	ToolHarness local;
+	const HWND parent = CreateHiddenParentWindow();
+	ASSERT_NE(nullptr, parent);
+	terminal::CTerminalTool tool(local.Dependencies());
+	ASSERT_TRUE(tool.Create(parent));
+	tool.Layout({ 0, 0, 500, 240 }, 96);
+	auto shell = std::make_shared<BackendState>("");
+	std::shared_ptr<remote::RemoteTerminalStatus> phase;
+	ASSERT_TRUE(tool.BindRemoteWorkspace(BoundTerminalWorkspace(), [&](const auto&, auto status) {
+		phase = std::move(status);
+		return std::make_unique<ToolFakeBackend>(shell);
+	}));
+	EXPECT_EQ(0u, tool.TabCount());
+	tool.Activate();
+	ASSERT_TRUE(phase);
+	ASSERT_TRUE(tool.ActiveTerminalId());
+	const auto id = *tool.ActiveTerminalId();
+	auto* renderer = tool.RendererForTab(id);
+	ASSERT_NE(nullptr, renderer);
+	::SendMessageW(renderer->GetHwnd(), WM_CHAR, L'a', 1);
+	ASSERT_EQ(1u, tool.TabCount());
+	EXPECT_FALSE(tool.Tabs().front().interactiveInputAccepted);
+	phase->phase = remote::RemoteTerminalPhase::Running;
+	ASSERT_TRUE(phase->onReady);
+	phase->onReady();
+	::SendMessageW(renderer->GetHwnd(), WM_CHAR, L'b', 1);
+	EXPECT_TRUE(WaitUntil([&] { return shell->writtenBytes.load() == 1; }));
+	phase->phase = remote::RemoteTerminalPhase::Failed;
+	::SendMessageW(renderer->GetHwnd(), WM_CHAR, L'c', 1);
+	tool.DisconnectRemoteWorkspace();
+	MSG message{};
+	while( ::PeekMessageW(&message, tool.GetHwnd(), WM_APP, 0xbfff, PM_REMOVE) ) ::DispatchMessageW(&message);
+	EXPECT_EQ(0u, tool.TabCount());
+	EXPECT_FALSE(tool.RendererForTab(id));
+	EXPECT_TRUE(local.backends.empty());
+	EXPECT_TRUE(WaitUntil([&] { return shell->closeCalls.load() == 1; }));
+	EXPECT_EQ(1u, shell->writtenBytes.load());
+	tool.Close();
+	::DestroyWindow(parent);
+}
+
 TEST(TerminalTool, DefersFirstSessionUntilActivationAndKeepsItWhileDeactivated)
 {
 	ToolHarness harness;
@@ -615,6 +1207,138 @@ TEST(BottomPanelComposite, UsesCanonicalContainerIdsAndKeepsUserRequestsSeparate
 	EXPECT_EQ(0u, panel.Terminal()->TabCount());
 
 	panel.Close();
+}
+
+TEST(BottomPanelComposite, DebugAndConnectedPortsFollowCommittedSelectionAndDetachWithoutClosing)
+{
+	using namespace workbench::panel;
+	ToolHarness harness;
+	const HWND parent = CreateHiddenParentWindow();
+	ASSERT_NE(nullptr, parent);
+	debug::runtime::LocalDebugService service;
+	debug::window::DebugWorkbenchTool console(service, debug::window::DebugSurface::Console);
+	workbench::ports::CPortsTool ports;
+	CBottomPanelTool panel(harness.Dependencies());
+	panel.SetAuxiliaryTools(&console, &ports);
+	ASSERT_TRUE(panel.Create(parent));
+	panel.Layout({ 0, 0, 900, 320 }, 96);
+	const HWND bar = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
+	ASSERT_NE(nullptr, bar);
+	const auto visible = [](HWND window) {
+		return window && (::GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) != 0;
+	};
+	const HWND consoleTab = ::GetDlgItem(bar, 103);
+	const HWND portsTab = ::GetDlgItem(bar, 104);
+	ASSERT_NE(nullptr, portsTab);
+	ASSERT_TRUE(visible(consoleTab));
+	EXPECT_FALSE(visible(portsTab));
+	panel.SetPortsAvailable(true);
+	EXPECT_FALSE(panel.SupportsContainer(containerIds::Ports));
+	EXPECT_FALSE(panel.RequestTabSelection(BottomPanelTab::Ports));
+	EXPECT_EQ(nullptr, console.GetHwnd());
+	EXPECT_EQ(nullptr, ports.GetHwnd());
+
+	std::optional<BottomPanelTab> request;
+	panel.SetTabSelectionCallback([&](BottomPanelTab tab) {
+		request = tab;
+		return true;
+	});
+	::SendMessageW(consoleTab, BM_CLICK, 0, 0);
+	EXPECT_EQ(BottomPanelTab::DebugConsole, request);
+	EXPECT_EQ(BottomPanelTab::Terminal, panel.ActiveTab());
+	ASSERT_TRUE(panel.ApplyActiveContainer(containerIds::DebugConsole));
+	ASSERT_EQ(EBottomPanelPageAttachStatus::Attached, panel.AttachActivePage());
+	const HWND consolePage = console.GetHwnd();
+	ASSERT_TRUE(visible(consolePage));
+	EXPECT_EQ(bar, ::GetParent(consolePage));
+	EXPECT_EQ(BottomPanelTab::DebugConsole, panel.ActiveTab());
+	EXPECT_FALSE(visible(panel.Terminal()->GetHwnd()));
+
+	const auto portBinding = BoundTerminalWorkspace();
+	ASSERT_TRUE(ports.SetConnection({ .transport = workbench::ports::PortConnection::Transport::Wsl,
+		.target = portBinding.options.target, .epoch = portBinding.epoch,
+		.identity = remote::BuildRemoteProjectIdentity(portBinding) }));
+	panel.SetPortsAvailable(true);
+	ASSERT_TRUE(visible(portsTab));
+	LONG previous = 0;
+	for (int id : { 101, 102, 103, 100, 104 }) {
+		RECT bounds{};
+		ASSERT_TRUE(::GetWindowRect(::GetDlgItem(bar, id), &bounds));
+		::MapWindowPoints(nullptr, bar, reinterpret_cast<POINT*>(&bounds), 2);
+		EXPECT_EQ(previous, bounds.left);
+		EXPECT_GT(bounds.right, bounds.left);
+		previous = bounds.right;
+	}
+	::SendMessageW(portsTab, BM_CLICK, 0, 0);
+	EXPECT_EQ(BottomPanelTab::Ports, request);
+	EXPECT_EQ(BottomPanelTab::DebugConsole, panel.ActiveTab());
+	ASSERT_TRUE(panel.ApplyActiveContainer(containerIds::Ports));
+	ASSERT_EQ(EBottomPanelPageAttachStatus::Attached, panel.AttachActivePage());
+	EXPECT_FALSE(visible(consolePage));
+	const HWND portsPage = ports.GetHwnd();
+	ASSERT_TRUE(visible(portsPage));
+	ASSERT_EQ(EBottomPanelPageDetachStatus::Detached, panel.DetachActivePage());
+	EXPECT_TRUE(ports.IsConnected());
+	EXPECT_FALSE(visible(portsPage));
+	ASSERT_EQ(EBottomPanelPageAttachStatus::Attached, panel.AttachActivePage());
+	EXPECT_EQ(portsPage, ports.GetHwnd());
+	ports.Disconnect();
+	panel.SetPortsAvailable(false);
+	EXPECT_FALSE(visible(portsPage));
+	EXPECT_FALSE(visible(portsTab));
+	EXPECT_FALSE(panel.AttachedContainerId());
+	EXPECT_EQ(EBottomPanelPageAttachStatus::Failed, panel.AttachActivePage());
+	EXPECT_EQ(BottomPanelTab::Ports, panel.ActiveTab());
+	ASSERT_TRUE(panel.ApplyActiveContainer(containerIds::DebugConsole));
+	ASSERT_EQ(EBottomPanelPageAttachStatus::Attached, panel.AttachActivePage());
+	panel.RefreshStrings();
+	panel.Layout({ 0, 0, 420, 200 }, 144);
+	EXPECT_EQ(consolePage, console.GetHwnd());
+	EXPECT_TRUE(visible(consolePage));
+	EXPECT_TRUE(harness.backends.empty());
+	panel.Close();
+	EXPECT_FALSE(::IsWindow(portsPage));
+	EXPECT_FALSE(::IsWindow(consolePage));
+	::DestroyWindow(parent);
+}
+
+TEST(BottomPanelComposite, DoubleClickOnPaintedProblemTextOpensTheExactResourceAndPosition)
+{
+	using namespace workbench::panel;
+	const HWND parent = CreateHiddenParentWindow();
+	ASSERT_NE(nullptr, parent);
+	CBottomPanelTool panel;
+	ASSERT_TRUE(panel.Create(parent));
+	panel.Layout({ 0, 0, 640, 320 }, 96);
+	const workbench::win32::ProblemsPanelEntry expected{
+		L"vscode-remote://wsl+Test/home/app/source/Case.c", { 1, 2, 1, 8 },
+		workbench::win32::EProblemsPanelSeverity::Error, L"senext-build-failure", L"gcc" };
+	std::vector<workbench::win32::ProblemsPanelEntry> opened;
+	panel.SetProblemActivationCallback([&](const auto& entry) { opened.push_back(entry); });
+	panel.SetProblemsSnapshot({ .revision = 1, .entries = { expected } });
+	ASSERT_TRUE(panel.ApplyActiveContainer(containerIds::Problems));
+	const HWND bar = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
+	ASSERT_NE(nullptr, bar);
+	const HWND tree = ::FindWindowExW(bar, nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	const auto group = TreeView_GetRoot(tree);
+	ASSERT_NE(nullptr, group);
+	const auto marker = TreeView_GetChild(tree, group);
+	ASSERT_NE(nullptr, marker);
+	RECT row{};
+	ASSERT_TRUE(TreeView_GetItemRect(tree, marker, &row, FALSE));
+	ASSERT_TRUE(TreeView_SelectItem(tree, group));
+	const auto point = MAKELPARAM(99, (row.top + row.bottom) / 2);
+	::PostMessageW(tree, WM_LBUTTONDOWN, MK_LBUTTON, point);
+	::PostMessageW(tree, WM_LBUTTONUP, 0, point);
+	::PostMessageW(tree, WM_LBUTTONDBLCLK, MK_LBUTTON, point);
+	::PostMessageW(tree, WM_LBUTTONUP, 0, point);
+	MSG mouse{};
+	while (::PeekMessageW(&mouse, tree, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE)) ::DispatchMessageW(&mouse);
+	EXPECT_EQ(marker, TreeView_GetSelection(tree));
+	EXPECT_EQ(std::vector{ expected }, opened);
+	panel.Close();
+	::DestroyWindow(parent);
 }
 
 TEST(BottomPanelComposite, DetachSwitchAndMessageRoutingPreserveTerminalUntilExplicitClose)
@@ -3169,7 +3893,7 @@ TEST(TerminalTool, LongPressNeedsADropTargetAndReleasesAReportingApplicationsPre
 	const HWND window = tool.GetHwnd();
 
 	// One terminal has nowhere to go: the long press stays an ordinary press.
-	auto panes = VisiblePaneWindows(tool);
+	const auto panes = VisiblePaneWindows(tool);
 	ASSERT_EQ(1u, panes.size());
 	::SendMessageW(panes[0], WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 40));
 	::SendMessageW(panes[0], WM_TIMER, terminal::CTerminalWnd::kPaneLongPressTimerId, 0);
@@ -3179,18 +3903,23 @@ TEST(TerminalTool, LongPressNeedsADropTargetAndReleasesAReportingApplicationsPre
 	ASSERT_TRUE(tool.SplitTerminalRight());
 	ASSERT_GE(harness.backends.size(), 2u);
 	const auto& backend = harness.backends[1];
+	const auto split = tool.ActiveTerminalId();
+	ASSERT_TRUE(split);
+	auto* pane = tool.RendererForTab(*split);
+	ASSERT_NE(nullptr, pane);
+	// ReadOutput can publish its byte offset before the UI receives the
+	// wake that applies both mouse modes to this pane.
 	ASSERT_TRUE(WaitUntil([&] {
 		PumpToolMessages(window);
-		return backend->outputOffset.load() == backend->scriptedOutput.size();
+		const auto* model = pane->Model();
+		return model && model->Modes().mouseButtonTracking && model->Modes().mouseSgrEncoding;
 	}, 2000ms));
-	PumpToolMessages(window);
-	panes = VisiblePaneWindows(tool);
-	ASSERT_EQ(2u, panes.size());
+	ASSERT_EQ(2u, VisiblePaneWindows(tool).size());
 	const auto baseline = backend->writtenBytes.load();
-	::SendMessageW(panes[1], WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 40));
+	::SendMessageW(pane->GetHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(40, 40));
 	ASSERT_TRUE(WaitUntil([&] { return backend->writtenBytes.load() > baseline; }, 2000ms));
 	const auto afterPress = backend->writtenBytes.load();
-	::SendMessageW(panes[1], WM_TIMER, terminal::CTerminalWnd::kPaneLongPressTimerId, 0);
+	::SendMessageW(pane->GetHwnd(), WM_TIMER, terminal::CTerminalWnd::kPaneLongPressTimerId, 0);
 	EXPECT_EQ(window, ::GetCapture());
 	// The release is the press's SGR sequence with a final 'm': the same length.
 	EXPECT_TRUE(WaitUntil([&] { return backend->writtenBytes.load() == afterPress + (afterPress - baseline); }, 2000ms));

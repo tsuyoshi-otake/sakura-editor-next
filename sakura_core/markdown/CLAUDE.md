@@ -3,13 +3,51 @@
 This directory owns Sakura Editor NEXT's lightweight native Markdown preview.
 The production implementation is `CMarkdownPreviewWnd` plus the pure
 `MarkdownParser` model. It must not depend on an embedded browser, a script
-runtime, a remote renderer, or downloaded-at-runtime rendering assets. The one
-remote-content exception is an image URL admitted by VS Code's default Strict
-policy and fetched through the bounded native request boundary below.
+runtime, a remote renderer, or downloaded-at-runtime rendering assets. Remote bytes have two explicit sources. Workspace paths use the active
+Linux session, and external images must pass the bounded Strict HTTPS policy.
 
 Follow [`PARITY.md`](PARITY.md). Visual resemblance alone is not acceptance:
 commands, lock identity, refresh behavior, source mapping, and security outcomes
 must remain explicit and testable.
+
+## Source identity and native assets (#318 F12)
+
+`CEditWnd` owns the active input and revision. Keep the exact Linux URI when
+locking, navigating or reopening a preview, even when the same native document
+is reused. A locked preview may retain its frame but cannot navigate or scroll
+an unrelated input. Current-group replacement hides the source minimap. The
+Sakura sibling pane still has a source view. Publish the retained child payload
+after the child's own GDI flush because an asynchronous layout may finish after
+the last parent paint. A successful submit only admits the frame. A busy swap
+chain can still skip presentation. After a layout commit, check once after
+100 ms for `Backpressured` on the same visible surface, lifetime, device and
+layout. A single invalidation can recover the final frame. Ordinary paints
+cannot schedule another check. Verify with
+`MarkdownPreviewSurfaceAdapter.ChildPaintPublishesNewDocumentWithoutAnotherParentLayout`.
+
+`ParseOptions::remoteDocumentPath` is a decoded workspace-relative POSIX name.
+Resolve a leading slash from the workspace root, normalize dot segments and
+decode URI escapes exactly once. No drive paths, other authorities, root
+escapes or filesystem fallback. `RemoteMarkdownImages` owns the per-render
+bridge. Only the UI polls `RemoteFiles`. One waiting image at a time, 8 MiB
+per resource, with content version and session checks. Retire on replacement
+or disconnect. Link activation is limited to allowed workspace targets from
+the current input. External image requests from remote documents additionally
+require a qualified DNS name with an alphabetic suffix. Literal IPs, localhost
+names and redirects are rejected. This is a name check, not DNS address
+pinning. Windows cannot assume a loopback service belongs to a Linux workspace.
+
+## Mathematical notation (#465)
+
+`MarkdownParser` recognizes inline dollar spans, display dollar blocks and
+math fences. `MarkdownMath` constructs glyph and line positions for a bounded
+subset. Measure ink around a common baseline, not the full line height of a
+math font. The native renderer cannot host KaTeX scripts. Reject unsupported
+commands and show source for malformed, oversized or too-wide expressions.
+Limit each expression to 1,024 UTF-16 units, 256 atoms and depth 12, with a
+65,536-unit layout budget. Selection retains the expression text. No TeX
+process, path lookup, macro expansion or web request is part of formula layout.
+See [TeX](../tex/CLAUDE.md) for explicitly building a saved document.
 
 ## Native rendering and security
 
@@ -191,6 +229,17 @@ hand-written list from memory: the hand-written list in #228 had invented
 omitted `typographer`, `markEditorSelection`, `openMarkdownLinks`, and
 `frontMatter`. The manifest records what upstream declares; it is not a claim
 that Sakura honors those settings, and today it does not.
+
+## Wrapped row completion (#465)
+
+When the row consumes the end of a paragraph, finish that paragraph before
+testing the remaining line or time budget. Resuming the wrapping loop at the
+end produces an extra empty row. It is visible as font-dependent gaps after
+headings and shifts link hit targets. The native test
+`MarkdownPreviewSurfaceAdapter.SliceBoundaryDoesNotInsertAnEmptyRowBeforeALink`
+checks the following paragraph at 96 DPI. A one-row slice reproduces the
+deadline case deterministically. A genuinely empty source row still gets
+one line box.
 
 ## Preview typography comes from markdown.css, not from the editor's font (2026-08-20)
 

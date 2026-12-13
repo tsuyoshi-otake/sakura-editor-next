@@ -443,6 +443,55 @@ void CDlgFuncList::DisarmWorkbenchRefreshTimer() noexcept
 	});
 }
 
+void CDlgFuncList::RememberDockedOutline(const CEditDoc& document)
+{
+	// Neither opening nor refreshing a remote buffer may persist its
+	// parser as the user's local choice of docked outline.
+	if( IsWorkbenchMode() && document.IsRemoteDocument() ) return;
+	if( ProfDockSet() != 0 ){
+		m_type.m_nDockOutline = m_nOutlineType;
+		SetTypeConfig( CTypeConfig(m_nDocType), m_type );
+	}else{
+		CommonSet().m_nDockOutline = m_nOutlineType;
+	}
+}
+
+bool CDlgFuncList::RefreshesWorkbenchEdits() const noexcept
+{
+	if( !IsWorkbenchMode() ) return false;
+	if( IsAsyncWorkbenchOutlineType(m_nOutlineType) ) return true;
+	return m_workbenchDocument && m_workbenchDocument->IsRemoteDocument()
+		&& m_nOutlineType != OUTLINE_DEFAULT && GetHwnd() && ::IsWindowVisible(GetHwnd());
+}
+
+void CDlgFuncList::RefreshWorkbenchEdits()
+{
+	if( !RefreshesWorkbenchEdits() || HasCurrentWorkbenchModel() ) return;
+	if( IsAsyncWorkbenchOutlineType(m_nOutlineType) ) {
+		(void)RequestWorkbenchOutline(m_nOutlineType, true);
+		return;
+	}
+
+	// The remaining built-ins use live layout. Run only after the quiet
+	// period, on the UI thread, while the original view is still visible.
+	// The commander rechecks the remote parser allowlist before dispatch.
+	auto* view = reinterpret_cast<CEditView*>(m_lParam);
+	if( !view || view->GetDocument() != m_workbenchDocument
+		|| !view->GetCommander().Command_FUNCLIST(SHOW_RELOAD, static_cast<EOutlineType>(m_nOutlineType)) ) {
+		m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Failed;
+	}
+}
+
+void CDlgFuncList::ResetWorkbenchInput() noexcept
+{
+	if( !IsWorkbenchMode() ) return;
+	// Retire queued work and old item handles even when the document pointer
+	// is reused. A hidden view must also choose a fresh parser on expansion.
+	ObserveWorkbenchDocument(nullptr);
+	if( GetHwnd() != nullptr ) ::DestroyWindow(GetHwnd());
+	if( m_workbenchCommittedModel ) m_workbenchCommittedModel->Empty();
+}
+
 void CDlgFuncList::ObserveWorkbenchDocument( CEditView* view ) noexcept
 {
 	CEditDoc* const document = view != nullptr ? view->GetDocument() : nullptr;
@@ -1625,13 +1674,7 @@ HWND CDlgFuncList::DoModeless(
 	m_bSortDesc = m_type.m_bOutlineSortDesc;
 	m_nSortType = m_type.m_nOutlineSortType;
 
-	bool bType = (ProfDockSet() != 0);
-	if( bType ){
-		m_type.m_nDockOutline = m_nOutlineType;
-		SetTypeConfig( CTypeConfig(m_nDocType), m_type );
-	}else{
-		CommonSet().m_nDockOutline = m_nOutlineType;
-	}
+	RememberDockedOutline(*pcEditView->GetDocument());
 
 	// 2007.04.18 genta : 「フォーカスを移す」と「自動的に閉じる」がチェックされている場合に
 	// ダブルクリックを行うと，trueのまま残ってしまうので，ウィンドウを開いたときにリセットする．
@@ -2787,11 +2830,9 @@ void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 	int nFuncInfoArrNum = m_pcFuncInfoArr->GetNum();
 	if( workbenchMode ) m_workbenchTreeItems.assign(
 		static_cast<std::size_t>((std::max)(0, nFuncInfoArrNum)), nullptr);
-	int nStackPointer = 0;
-	int nStackDepth = 32; // phParentStack の確保している数
-	HTREEITEM* phParentStack;
-	phParentStack = (HTREEITEM*)malloc( nStackDepth * sizeof( HTREEITEM ) );
-	phParentStack[ nStackPointer ] = TVI_ROOT;
+	// A heading can skip levels. Only an ancestor on the current branch
+	// may be a parent, regardless of the declared level of the first row.
+	std::vector<std::pair<int, HTREEITEM>> ancestors;
 
 	if( !workbenchMode ) {
 		m_cmemClipText.SetString(L"");
@@ -2819,7 +2860,6 @@ void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 		*/
 		HTREEITEM hItem;
 		TV_INSERTSTRUCT cTVInsertStruct;
-		cTVInsertStruct.hParent = phParentStack[ nStackPointer ];
 		cTVInsertStruct.hInsertAfter = hInsertAfter;
 		cTVInsertStruct.item.mask = TVIF_TEXT | TVIF_PARAM;
 		// ApplyWorkbenchAppearance owns the single workbench text pass.  The
@@ -2834,27 +2874,9 @@ void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 			cTVInsertStruct.item.iSelectedImage = imageIndex;
 		}
 
-		/*	親子関係をチェック
-		*/
-		if (nStackPointer != pcFuncInfo->m_nDepth){
-			//	レベルが変わりました!!
-			//	※が、2段階深くなることは考慮していないので注意。
-			//	　もちろん、2段階以上浅くなることは考慮済み。
-
-			// 2002.11.10 Moca 追加 確保したサイズでは足りなくなった。再確保
-			if( nStackDepth <= pcFuncInfo->m_nDepth + 1 ){
-				nStackDepth = pcFuncInfo->m_nDepth + 4; // 多めに確保しておく
-				HTREEITEM* phTi;
-				phTi = (HTREEITEM*)realloc( phParentStack, nStackDepth * sizeof( HTREEITEM ) );
-				if( nullptr != phTi ){
-					phParentStack = phTi;
-				}else{
-					goto end_of_func;
-				}
-			}
-			nStackPointer = pcFuncInfo->m_nDepth;
-			cTVInsertStruct.hParent = phParentStack[ nStackPointer ];
-		}
+		const int depth = pcFuncInfo->m_nDepth;
+		while( !ancestors.empty() && ancestors.back().first >= depth ) ancestors.pop_back();
+		cTVInsertStruct.hParent = ancestors.empty() ? TVI_ROOT : ancestors.back().second;
 		hItem = TreeView_InsertItem( hwndTree, &cTVInsertStruct );
 		if( workbenchMode && static_cast<std::size_t>(i) < m_workbenchTreeItems.size() ) {
 			m_workbenchTreeItems[static_cast<std::size_t>(i)] = hItem;
@@ -2863,7 +2885,7 @@ void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 			pcFuncInfo->m_cmemFuncName.GetStringPtr() != nullptr
 				? pcFuncInfo->m_cmemFuncName.GetStringPtr() : L"",
 			pcFuncInfo->m_nDepth };
-		phParentStack[ nStackPointer+1 ] = hItem;
+		if( hItem != nullptr ) ancestors.emplace_back(depth, hItem);
 
 		/* クリップボードコピー用テキストを作成する */
 		//	2003.06.22 Moca dummy要素はツリーに入れるがTAGJUMPには加えない
@@ -2876,7 +2898,7 @@ void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 				}
 				text.AllocStringBuffer(
 					  pcFuncInfo->m_cmemFuncName.GetStringLength()
-					+ nStackPointer * 2 + 1
+					+ depth * 2 + 1
 					+ wcslen( pszFileName )
 					+ 20
 				);
@@ -2894,7 +2916,7 @@ void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 			}
 
 			if( !nolabel ){
-				for( int cnt = 0; cnt < nStackPointer; cnt++ ){
+				for( int cnt = 0; cnt < depth; cnt++ ){
 					text.AppendString(L"  ");
 				}
 				text.AppendString(L" ");
@@ -2906,11 +2928,7 @@ void CDlgFuncList::SetTree(HTREEITEM hInsertAfter, bool tagjump, bool nolabel)
 		}
 	}
 
-end_of_func:;
-
 	::EnableWindow( GetItemHwnd( IDC_BUTTON_COPY ), TRUE );
-
-	free( phParentStack );
 }
 
 void CDlgFuncList::SetDocLineFuncList()
@@ -4061,13 +4079,7 @@ void CDlgFuncList::Redraw( int nOutLineType, int nListType, CFuncInfoArr* pcFunc
 	m_nCurLine = nCurLine;				/* 現在行 */
 	m_nCurCol = nCurCol;				/* 現在桁 */
 
-	bool bType = (ProfDockSet() != 0);
-	if( bType ){
-		m_type.m_nDockOutline = m_nOutlineType;
-		SetTypeConfig( CTypeConfig(m_nDocType), m_type );
-	}else{
-		CommonSet().m_nDockOutline = m_nOutlineType;
-	}
+	RememberDockedOutline(*pcEditView->GetDocument());
 
 	SetData();
 	CommitWorkbenchModel();
@@ -4302,19 +4314,14 @@ BOOL CDlgFuncList::OnTimer( HWND hwnd, [[maybe_unused]] UINT uMsg, WPARAM wParam
 		const auto currentVersion = GetWorkbenchDocumentVersion();
 		(void)m_workbenchRefreshScheduler.ConsumeTimer(
 			workbenchTimerToken,
-			IsWorkbenchMode() && IsAsyncWorkbenchOutlineType(m_nOutlineType),
+			RefreshesWorkbenchEdits(),
 			GetHwnd() != nullptr,
 			currentVersion,
 			[hwnd](std::uint64_t token) {
 				const UINT_PTR timerId = WorkbenchRefreshTimerId(token);
 				if( timerId != 0 ) ::KillTimer(hwnd, timerId);
 			},
-			[this] {
-				// The timer is the only path that captures a burst of edit notifications.
-				// RequestWorkbenchOutline revalidates the current document and arms the
-				// notification gate before submitting the immutable snapshot.
-				(void)RequestWorkbenchOutline(m_nOutlineType, true);
-			});
+			[this] { RefreshWorkbenchEdits(); });
 		return FALSE;
 	}else if( wParam == 2 ){
 		CEditView* pcView = reinterpret_cast<CEditView*>(m_lParam);
@@ -5512,7 +5519,7 @@ void CDlgFuncList::NotifyDocModification()
 			m_workbenchDocumentVersion = {};
 		}
 	}
-	if( IsWorkbenchMode() && IsAsyncWorkbenchOutlineType(m_nOutlineType) ) {
+	if( RefreshesWorkbenchEdits() ) {
 		if( m_workbenchParser != nullptr ) {
 			(void)m_workbenchParser->CancelObsolete(m_workbenchDocumentVersion);
 		}
@@ -5535,7 +5542,7 @@ void CDlgFuncList::NotifyDocModification()
 			[this] {
 				// Timer allocation failure falls back to one immediate latest-version
 				// request; an edit notification is never silently dropped.
-				(void)RequestWorkbenchOutline(m_nOutlineType, true);
+				RefreshWorkbenchEdits();
 			},
 			[this] {
 				m_workbenchLastTerminal = workbench::outline::OutlineWorkerTerminal::Closed;

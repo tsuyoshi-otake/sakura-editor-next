@@ -28,6 +28,7 @@ std::size_t ScalarBoundary(std::wstring_view text, std::size_t position) noexcep
 
 void CMarkdownPreviewWnd::EndTextSelection() noexcept
 {
+	m_pressedWorkspacePath.clear();
 	m_selecting = false;
 	if (m_hWnd && ::GetCapture() == m_hWnd) ::ReleaseCapture();
 }
@@ -129,7 +130,13 @@ int CMarkdownPreviewWnd::TextPositionX(HDC dc, const RenderLine& line, std::size
 		::SelectObject(dc, oldFont); x += size.cx;
 	};
 	if (line.styleRuns.empty() || !line.codeTokens.empty()) measure(0, position, 0, false);
-	else for (const auto& run : line.styleRuns) measure(run.start, run.length, FontStyle(run), run.Has(InlineStyleFlag::Code));
+	else for (const auto& run : line.styleRuns) {
+		if (run.start >= position) break;
+		if (const auto* equation = line.EquationAt(run.start)) {
+			x += ::MulDiv(equation->width, static_cast<int>(std::min(run.length, position - run.start)),
+				static_cast<int>(run.length));
+		} else measure(run.start, run.length, FontStyle(run), run.Has(InlineStyleFlag::Code));
+	}
 	return x;
 }
 
@@ -160,7 +167,7 @@ void CMarkdownPreviewWnd::DrawSelection(HDC dc, const RenderLine& line, int top)
 	::RestoreDC(dc, saved);
 }
 
-std::size_t CMarkdownPreviewWnd::HitText(POINT point) const
+std::size_t CMarkdownPreviewWnd::HitText(POINT point, std::wstring* workspacePath) const
 {
 	if (m_lines.empty() || !m_selectionAvailable) return 0;
 	point.y += m_scrollY;
@@ -186,6 +193,22 @@ std::size_t CMarkdownPreviewWnd::HitText(POINT point) const
 			const auto middle = low + (high - low) / 2;
 			if (TextPositionX(dc, *closest, middle) < point.x) low = middle + 1; else high = middle;
 		}
+		// Character hit testing is stricter than caret snapping. A click in a
+		// row margin or just past its last glyph must not activate a link.
+		if (workspacePath && !distance && low && closest->blockIndex < m_document.blocks.size()
+			&& point.x < TextPositionX(dc, *closest, closest->text.size())) {
+			const auto offset = closest->blockOffset + ScalarBoundary(closest->text, low - 1);
+			for (const auto& span : m_document.blocks[closest->blockIndex].inlineSpans) {
+				const auto start = span.start + closest->markerLength;
+				if (offset < start || offset - start >= span.length || !span.resource
+					|| span.resource->use != ResourceUse::Link
+					|| span.resource->disposition != ResourceDisposition::ResolvedWorkspace) continue;
+				// A fragment requires heading navigation. Do not silently drop it.
+				if (span.resource->original.find_first_of(L"?#") == std::wstring::npos)
+					*workspacePath = span.resource->resolvedPath;
+				break;
+			}
+		}
 		if (low && point.x - TextPositionX(dc, *closest, low - 1) < TextPositionX(dc, *closest, low) - point.x) --low;
 		result = closest->textOffset + ScalarBoundary(closest->text, low);
 	}
@@ -203,7 +226,9 @@ bool CMarkdownPreviewWnd::HandleSelectionMessage(UINT message, WPARAM wParam, LP
 	if (message == WM_COPY) { copy(); return true; }
 	if (message == WM_LBUTTONDOWN && m_selectionAvailable) {
 		::SetFocus(m_hWnd);
-		const auto position = HitText({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
+		m_pressedWorkspacePath.clear();
+		const auto position = HitText({ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) },
+			m_workspaceLink && !(wParam & MK_SHIFT) ? &m_pressedWorkspacePath : nullptr);
 		if ((wParam & MK_SHIFT) == 0) m_selectionAnchor = position;
 		m_selectionCaret = position; m_selecting = true; ::SetCapture(m_hWnd);
 		::InvalidateRect(m_hWnd, nullptr, FALSE); return true;
@@ -213,9 +238,17 @@ bool CMarkdownPreviewWnd::HandleSelectionMessage(UINT message, WPARAM wParam, LP
 		POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 		if (point.y < 0 || point.y > client.bottom) ScrollBy(point.y < 0 ? -ScaleDip(36) : ScaleDip(36), false);
 		point.y = std::clamp(point.y, 0L, client.bottom);
-		m_selectionCaret = HitText(point);
-		if (message == WM_LBUTTONUP) EndTextSelection();
-		::InvalidateRect(m_hWnd, nullptr, FALSE); return true;
+		std::wstring target;
+		m_selectionCaret = HitText(point, message == WM_LBUTTONUP && !m_pressedWorkspacePath.empty()
+			? &target : nullptr);
+		if (m_selectionAnchor != m_selectionCaret) m_pressedWorkspacePath.clear();
+		::InvalidateRect(m_hWnd, nullptr, FALSE);
+		if (message == WM_LBUTTONUP) {
+			const bool activate = !target.empty() && target == m_pressedWorkspacePath;
+			EndTextSelection();
+			if (activate && m_workspaceLink) m_workspaceLink(std::move(target));
+		}
+		return true;
 	}
 	if (message == WM_KEYDOWN) {
 		const bool control = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;

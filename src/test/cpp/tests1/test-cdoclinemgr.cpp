@@ -119,6 +119,33 @@ TEST(CDocLineMgr, ListManipulations)
 	EXPECT_EQ(m.GetLine(CLogicInt(1)), nullptr);
 	EXPECT_EQ(m.GetDocLineTop(), nullptr);
 	EXPECT_EQ(m.GetDocLineBottom(), nullptr);
+
+	// A reader partition shares the pool. Clearing the main list must
+	// preserve live partition data, even when the pool spans many blocks.
+	CDocLineMgr partition;
+	partition.SetMemoryResource(m.GetMemoryResource());
+	auto* retained = partition.AddNewLine();
+	retained->SetDocLineString(L"retained", 8, false);
+	for (int i = 0; i < 4096; ++i) m.AddNewLine();
+	MEMORY_BASIC_INFORMATION block{};
+	ASSERT_NE(0u, ::VirtualQuery(retained, &block, sizeof(block)));
+	ASSERT_EQ(MEM_COMMIT, block.State);
+	void* const firstBlock = block.AllocationBase;
+	m.DeleteAllLine();
+	EXPECT_STREQ(L"retained", partition.GetDocLineTop()->GetPtr());
+
+	// Recycle a slot while the partition still owns its line, then retire
+	// all blocks without destroying either manager or the shared resource.
+	m.AddNewLine();
+	partition.DeleteAllLine();
+	ASSERT_NE(0u, ::VirtualQuery(firstBlock, &block, sizeof(block)));
+	EXPECT_EQ(MEM_COMMIT, block.State);
+	m.DeleteAllLine();
+	ASSERT_NE(0u, ::VirtualQuery(firstBlock, &block, sizeof(block)));
+	EXPECT_EQ(MEM_FREE, block.State);
+	partition.AddNewLine()->SetDocLineString(L"again", 5, false);
+	m.AppendAsMove(partition);
+	EXPECT_STREQ(L"again", m.GetDocLineTop()->GetPtr());
 }
 
 TEST(CDocLineMgr, RandomAccess)

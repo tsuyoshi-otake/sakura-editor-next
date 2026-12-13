@@ -64,6 +64,7 @@
 #define CMDLINEOPT_FOLDER		503  //!< ワークベンチの作業フォルダー
 #define CMDLINEOPT_WORKSPACE	504  //!< ワークベンチのワークスペース構成ファイル
 #define CMDLINEOPT_EXPLORERPREVIEW 505 //!< Explorerの置換可能なプレビュー入力
+#define CMDLINEOPT_NEWUNTITLED 506 //!< Explicit New Text File in a new editor process
 
 /*!
 	コマンドラインのチェックを行って、オプション番号と
@@ -105,6 +106,7 @@ int CCommandLine::CheckCommandLine(
 		{L"DEBUGMODE",	9,	CMDLINEOPT_DEBUGMODE, false},
 		{L"PROFMGR",		7,	CMDLINEOPT_PROFMGR, false},
 		{L"EXPLORERPREVIEW", 15, CMDLINEOPT_EXPLORERPREVIEW, false},
+		{L"NEWUNTITLED", 11, CMDLINEOPT_NEWUNTITLED, false},
 		{nullptr, 0, 0}
 	};
 
@@ -544,6 +546,9 @@ void CCommandLine::ParseCommandLine( LPCWSTR pszCmdLineSrc, bool bResponse )
 				break;
 			case CMDLINEOPT_EXPLORERPREVIEW:
 				m_bExplorerPreview = true;
+				break;
+			case CMDLINEOPT_NEWUNTITLED:
+				m_bNewUntitled = true;
 				break;
 			default:
 				break;

@@ -7,6 +7,7 @@
 #pragma once
 
 #include "terminal/session/TerminalSession.h"
+#include "terminal/window/TerminalClipboardPaste.h"
 #include "terminal/window/TerminalNativeFrameBridge.h"
 #include "terminal/window/TerminalSurfaceAdapter.h"
 #include "theme/CThemeService.h"
@@ -82,6 +83,13 @@ public:
 	void SetResizeSink( ResizeSink sink );
 	void SetFocusSink( FocusSink sink );
 	void SetLinkOpener( LinkOpener opener );
+	//! An empty sink selects local paste. A remote sink returns false to
+	//! decline Capturing. An admitted capture receives one terminal event.
+	void SetRemoteFilePasteSink( std::function<bool(TerminalRemotePaste)> sink );
+	void SetRemoteInputFence( std::function<void()> sink );
+	void CancelRemoteFilePaste() noexcept;
+	[[nodiscard]] bool CanPasteRemoteFiles() const noexcept;
+	[[nodiscard]] std::uint64_t RemoteInputRevision() const noexcept;
 	//! An empty handler disables the long-press grab and disarms a pending one.
 	void SetPaneGrabHandler( PaneGrabHandler handler );
 	//! Timer id of the long press, for tests that elapse it without waiting.

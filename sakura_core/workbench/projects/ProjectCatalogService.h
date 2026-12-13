@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include "remote/identity/RemoteIdentity.h"
 #include <sakura/uri/UriIdentity.h>
 
 #include <cstddef>
@@ -19,7 +20,7 @@
 namespace workbench::projects {
 
 inline constexpr std::size_t kMaximumProjects = 64;
-inline constexpr std::uint32_t kProjectCatalogSchemaVersion = 1;
+inline constexpr std::uint32_t kProjectCatalogSchemaVersion = 2;
 
 enum class EProjectKind : std::uint8_t {
 	Folder,
@@ -32,7 +33,14 @@ struct ProjectEntry final {
 	EProjectKind kind{ EProjectKind::Folder };
 	platform::uri::Uri uri;
 	std::optional<std::wstring> label;
+	//! Required for vscode-remote only. Carries the previously accepted
+	//! account and root, not session state or credentials.
+	std::optional<remote::RemoteProjectIdentity> remoteIdentity;
 };
+
+//! Use for page selection and branch caches. An authority may be shared
+//! between users, and its spelling and POSIX path are case-sensitive.
+[[nodiscard]] std::wstring ProjectComparisonKey(const ProjectEntry& project);
 
 enum class EProjectCatalogOutcome : std::uint8_t {
 	Succeeded,
@@ -103,6 +111,8 @@ struct ProjectMoveResult final {
 //! `Unchanged`. A pure function over the entries; it never touches a store.
 [[nodiscard]] ProjectMoveResult MoveProjectEntry(const std::vector<ProjectEntry>& entries,
 	const platform::uri::Uri& project, const std::optional<platform::uri::Uri>& before);
+[[nodiscard]] ProjectMoveResult MoveProjectEntry(const std::vector<ProjectEntry>& entries,
+	const ProjectEntry& project, const std::optional<ProjectEntry>& before);
 
 class IProjectCatalogService {
 public:
@@ -113,12 +123,17 @@ public:
 	//! Promote only a Folder or Workspace which has crossed the workbench ready
 	//! boundary. Reopening an existing Project updates it without reordering it.
 	virtual ProjectCatalogResult RecordSuccessfulOpen(ProjectEntry entry) = 0;
-	virtual ProjectCatalogResult Remove(const platform::uri::Uri& uri) = 0;
+	//! Remote operations must address a bound entry. A bare URI cannot
+	//! distinguish accounts or a replacement folder at the same path.
+	virtual ProjectCatalogResult Remove(const ProjectEntry& project) = 0;
+	ProjectCatalogResult Remove(const platform::uri::Uri& uri);
 	//! #416: reorder by identity (see MoveProjectEntry). An unchanged order writes
 	//! nothing. A Conflict reloads and applies once; when the reloaded catalog no
 	//! longer holds `project` or `before`, the move fails and writes nothing.
-	virtual ProjectCatalogResult Move(const platform::uri::Uri& project,
-		const std::optional<platform::uri::Uri>& before) = 0;
+	virtual ProjectCatalogResult Move(const ProjectEntry& project,
+		const std::optional<ProjectEntry>& before) = 0;
+	ProjectCatalogResult Move(const platform::uri::Uri& project,
+		const std::optional<platform::uri::Uri>& before);
 };
 
 class CProjectCatalogService final : public IProjectCatalogService {
@@ -129,9 +144,11 @@ public:
 	[[nodiscard]] EProjectCatalogState State() const noexcept override { return m_state; }
 	[[nodiscard]] std::vector<ProjectEntry> Snapshot() const override;
 	ProjectCatalogResult RecordSuccessfulOpen(ProjectEntry entry) override;
-	ProjectCatalogResult Remove(const platform::uri::Uri& uri) override;
-	ProjectCatalogResult Move(const platform::uri::Uri& project,
-		const std::optional<platform::uri::Uri>& before) override;
+	using IProjectCatalogService::Remove;
+	using IProjectCatalogService::Move;
+	ProjectCatalogResult Remove(const ProjectEntry& project) override;
+	ProjectCatalogResult Move(const ProjectEntry& project,
+		const std::optional<ProjectEntry>& before) override;
 
 	[[nodiscard]] static std::optional<ProjectEntry> Normalize(ProjectEntry entry);
 
@@ -140,8 +157,6 @@ private:
 		std::string_view payload, std::string& diagnostic);
 	[[nodiscard]] static std::optional<std::string> Encode(
 		const std::vector<ProjectEntry>& entries);
-	[[nodiscard]] static bool SameIdentity(
-		const platform::uri::Uri& left, const platform::uri::Uri& right) noexcept;
 	[[nodiscard]] ProjectCatalogStoreSaveResult SaveEntries(
 		const std::vector<ProjectEntry>& entries);
 

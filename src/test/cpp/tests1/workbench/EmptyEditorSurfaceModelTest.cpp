@@ -161,6 +161,41 @@ TEST(WorkbenchKeybindingState, FocusCancellationAndExactDirectBindingsAreModeled
 		state.HandleKeyDown('W', { .alt = true }, 205, 12, {}, available).decision);
 }
 
+TEST(WorkbenchKeybindingState, DebugShortcutsRespectSessionEditorAndTerminalFocus)
+{
+	WorkbenchKeybindingState state;
+	const auto available = [](std::string_view) { return true; };
+	const auto check = [&](std::uint32_t key, WorkbenchKeyModifiers modifiers, WorkbenchKeyFocusContext focus,
+		std::string_view expected) {
+		const auto result = state.HandleKeyDown(key, modifiers, 100, 11, focus, available);
+		EXPECT_EQ(expected.empty() ? EWorkbenchKeyInputDecision::PassThrough
+			: EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, result.decision);
+		EXPECT_EQ(expected, result.commandId);
+	};
+	const WorkbenchKeyModifiers controlShift{ .control = true, .shift = true };
+	const WorkbenchKeyFocusContext terminal{ .terminalFocus = true };
+	check('D', controlShift, {}, "workbench.view.debug");
+	check('Y', controlShift, {}, "workbench.debug.action.toggleRepl");
+	check('D', controlShift, terminal, {});
+	check('Y', controlShift, terminal, {});
+	constexpr std::uint32_t f5 = 0x74;
+	constexpr std::uint32_t f9 = 0x78;
+	check(f5, {}, {}, "workbench.action.debug.start");
+	check(f5, {}, terminal, "workbench.action.debug.start");
+	check(f5, {}, { .debugState = "initializing" }, {});
+	check(f5, {}, { .debugState = "running" }, {});
+	check(f5, {}, { .debugState = "stopped" }, "workbench.action.debug.continue");
+	check(f5, { .shift = true }, {}, {});
+	check(f5, { .shift = true }, { .terminalFocus = true, .debugState = "running" }, "workbench.action.debug.stop");
+	check(f5, controlShift, { .debugState = "stopped" }, "workbench.action.debug.restart");
+	check(f5, { .alt = true, .shift = true }, { .debugState = "running" }, {});
+	check(f9, {}, {}, {});
+	check(f9, {}, { .editorTextFocus = true }, "editor.debug.action.toggleBreakpoint");
+	check(f9, { .control = true }, { .editorTextFocus = true }, {});
+	EXPECT_EQ(EWorkbenchKeyInputDecision::PassThrough,
+		state.HandleKeyDown(f5, {}, 101, 11, {}, [](std::string_view) { return false; }).decision);
+}
+
 TEST(WorkbenchKeybindingState, FocusedTerminalReceivesDirectBindingsNotInCommandsToSkipShell)
 {
 	const auto available = [](std::string_view) { return true; };

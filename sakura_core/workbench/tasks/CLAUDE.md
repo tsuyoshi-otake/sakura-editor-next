@@ -19,6 +19,15 @@ terminal, process, problem matcher, or native panel.
   the task remains non-runnable rather than silently dropping the matcher.
 - Multi-root resolution is folder-scoped. Do not silently select the first
   folder or put every folder into one global catalog.
+- Keep the accepted artifact's `folderUri` alongside the source URI. Preserve
+  templates in the catalog. Apply each task's `windows.command`, `windows.args`
+  and `windows.options` overrides before execution. Arguments replace the
+  entire base array and environment entries merge by name.
+- Build and Test select runnable tasks in the requested group, collapsing
+  repeated workspace-file fallbacks by source URI. Only a single explicit
+  default bypasses the picker. The accept handler must check the source,
+  generation, revision, group selection and label again before launch.
+  Cancellation starts nothing. See `FolderTaskCatalogRegistry.*`.
 
 ## Execution Boundary
 
@@ -27,6 +36,22 @@ factory. It must use explicit run IDs, bounded concurrency, replay/deduplication
 and one terminal result for spawn failure, exit, cancellation, forced close,
 host loss, and shutdown. Shell policy belongs behind an injectable boundary;
 never create a command line by concatenating untrusted arguments.
+
+`TaskExecutionService` resolves `${workspaceFolder}` once, before reserving a
+run, in process commands, argument tokens, `options.cwd` and `options.env`
+values. An omitted directory uses the owning folder and a relative directory
+is resolved against that same folder. Workspace-file tasks have no implicit
+folder identity. Explicit folder references with no such identity, unhandled
+variables and oversized expansions return `UnsupportedTask` without starting
+a session. The operation's replay identity includes folder and environment.
+Pass environment overrides to the child only, including shell launches.
+
+PowerShell receives a folder-based executable command such as
+`${workspaceFolder}\\build.ps1` as a quoted path after its call operator.
+General script interpolation is unsupported because a filesystem path can
+contain shell syntax. Use separate argument tokens for folder references in
+script invocations. The real ConPTY regression uses a runtime default outside
+the workspace and checks the child process's directory, argv and environment.
 
 `ITaskExecutionSession` deliberately splits nonblocking, idempotent
 `BeginClose` from `WaitForClose(absoluteDeadline)`. Every wait result, including
@@ -83,10 +108,10 @@ default or a silently dropped line.
 
 `TaskExecutionService` accepts an optional `TaskRunObserverFactory`. For every
 accepted run it asks the factory for an `ITaskRunObserver` and delivers that
-run's drained output bytes plus its exactly-once terminal state. Both terminal
-session factories forward the raw stream, and the runtime-backed adapter
-flushes the final drained bytes before publishing completion, so the observer
-sees the same byte stream the terminal VT parser consumed.
+run's output bytes plus its exactly-once terminal state. Both terminal session
+factories forward the raw stream. The runtime adapter installs the observer
+before the first read, independent of the panel's drain and frame timing.
+Completion follows reader quiescence, including the last observer callback.
 
 `MakeTaskRunObserverFactory(markers, output, book)` is the production
 composition: it declines tasks without a `BuiltinProblemMatchers`-resolvable
@@ -153,7 +178,7 @@ real ConPTY integration, runtime catalog/lifecycle integration, and Terminal
 session lifecycle. Keep its exact current count in the goal-loop journal rather
 than copying a stale number here.
 
-Variable/environment resolution, dependency/background scheduling, provider/
+Other VS Code variables, dependency/background scheduling, provider/
 custom executions, presentation policies, and extension Task RPC remain
 incomplete. The Tasks → Problems producer above is composed in production:
 `CWorkbenchRuntime` injects the collector factory into `TaskExecutionService`
@@ -162,16 +187,58 @@ service, and no run can start before Ready publication). A running task's
 output reaches `MarkerService` through `TaskProblemCollector`, so the Problems
 view now has a real producer for `$msCompile`/`$gcc`/`$tsc` matchers.
 
-Task terminals run as real `Task`-origin `TerminalInstance`s in the shared
-`CTerminalRuntimeService`: drained bytes feed the instance's live VT model and
-are also copied into `TerminalInstanceDrainResult::drainedOutput` for the
-observer, so output lands in the runtime-owned terminal authority rather than
-a discarded drain or a view-local buffer. Recorded divergence: the native
-panel's `TerminalTabManager` only projects `Interactive`-origin topology
-sessions, so a Task terminal is not yet visible as a panel tab the way
-VS Code reveals its task terminal. Surfacing Task instances as panel tabs is
-a future projection; it must keep the same runtime-owned instance authority
-rather than duplicating a HWND-local buffer.
+## Task terminals in the panel (#453)
+
+The process runtime creates one `Task`-origin instance per run.
+`CreateRuntimeTaskTerminalSessionFactory` returns its identity through
+`TaskExecutionService::Start`, including a replay of the same operation.
+`CEditWnd::StartWorkbenchTask` binds that identity to `CTerminalTool` before
+revealing the Terminal view, so activation can use the existing task tab.
+The manager retains completed tabs with their label and exit status. Closing
+a live tab requests cancellation. A subsequent run has a distinct instance.
+See `../../terminal/CLAUDE.md` for drain ownership during projection changes.
+
+VS Code's default reveal is `always`, with `focus` and `close` off.
+`never` leaves the existing selection and panel alone unless focus was
+explicitly requested. `silent` reveals failed exits. The native collector
+does not yet expose marker severity to terminal presentation, so an error
+marker with exit code zero cannot trigger that reveal. Terminal reuse by
+`panel`, grouping and clearing are also deferred. The current runtime binds
+one immutable task identity and outcome per instance, so reruns get a fresh
+tab. `TaskTerminalSessionFactoryTest.cpp` covers late attachment, rerun,
+cancellation, a multi-frame tail and a real folder task through ConPTY.
+
+## Linux tasks in a connected folder (#318 F10)
+
+The four Tasks commands opt into a remote executor in a Linux window.
+`remote/tasks/RemoteTaskWorkspace` owns the catalog, execution service and
+Problems/Output for one connection. `CEditWnd_Remote.cpp` binds the panel,
+selection and consent to that instance. A picker from a replaced binding
+cannot launch a task, even at the same URI. Only explicit commands read
+the folder's single-link regular `.vscode/tasks.json` (up to 1 MiB).
+The selected definition, connection epoch, catalog revision and file version
+are rechecked after confirmation. This does not freeze invoked scripts or
+prevent external writes after validation.
+
+`ETaskExecutionPlatform::Linux` chooses Linux overrides. The remote runtime
+factory validates the folder and epoch, expands `${workspaceFolder}`, and
+builds argv or a Bash script. A standalone shell command is trusted source.
+With arguments each word is quoted separately. Child overrides are case
+sensitive, cwd must be inside the root, and no Windows profile, decorator
+or automatic start is used. See [PTY contract](../../remote/terminal/CLAUDE.md).
+The panel attaches the exact task instance and never creates a shell to
+display its output.
+
+`TaskProblemCollector` drains PTY bytes into the Tasks channel even for
+runs without matchers. It strips terminal escapes and reports the exit.
+A run snapshot can show exit before markers have been delivered. The shared
+generation book keeps the old binding's sinks alive through the final
+delivery without keeping a window or connection alive. Malformed UTF-8 or
+more than 4 MiB of raw input prevents replacing the previous diagnostics.
+`MarkerService::ResourceKey` preserves remote case. Matcher paths resolve
+against the selected folder, exclude parent traversal and use UTF-16 columns.
+`RemoteTaskLiveTest` covers both transports. The native Problems row
+activation test lives in `TerminalToolTest.cpp`.
 
 ## Native task operation IDs must pass the service validator (2026-11-07)
 
@@ -191,6 +258,5 @@ output.v1/...` is valid for Output, not for Tasks).
 Verified 2026-11-07 on x64 Debug with a throwaway profile and a folder whose
 `tasks.json` runs `ping -n 20`: before, no `ping.exe` and three
 `workbench command failed.`; after, Run Task, Run Build Task, and
-`F_RUN_BUILD_TASK` each started one `ping.exe`. Task output is still not shown
-in the Terminal panel; that presentation seam is the open gap documented in
-`../../terminal/CLAUDE.md`.
+`F_RUN_BUILD_TASK` each started one `ping.exe`. The subsequent presentation
+work is covered by #453 above.

@@ -64,15 +64,25 @@ struct TerminalAttributeRun {
 };
 
 struct TerminalRow {
+	// Mutable screen rows have dense cells and attributes. History stores
+	// only the written prefix and the runs covering the full logical width.
+	// Readers of either kind of row use Columns(), CellAt() and AttributesAt().
 	std::vector<TerminalCell> cells;
-	// This parallel, contiguous cell store makes renderer-side attribute lookup
-	// constant time. attributeRuns remains the compact representation exposed to
-	// consumers that paint or inspect ranges.
 	std::vector<TerminalAttributes> cellAttributes;
 	std::vector<TerminalAttributeRun> attributeRuns;
 	bool wrapped{};
 
+	std::size_t Columns() const noexcept {
+		if( !cellAttributes.empty() || attributeRuns.empty() ) return cells.size();
+		return attributeRuns.back().start + attributeRuns.back().length;
+	}
+	const TerminalCell& CellAt( std::size_t column ) const noexcept {
+		static constexpr TerminalCell blank{};
+		return column < cells.size() ? cells[column] : blank;
+	}
 	const TerminalAttributes& AttributesAt( std::size_t column ) const noexcept;
+	// Destination is a new or recycled history slot, never a live screen row.
+	void AssignHistory( const TerminalRow& source );
 };
 
 struct TerminalReflowLayout;
@@ -97,11 +107,24 @@ public:
 		std::shared_ptr<const TerminalReflowLayout> reflow;
 
 		[[nodiscard]] bool IsReflow() const noexcept { return reflow != nullptr; }
+		// A height-only shrink can discard screen rows without any history
+		// mutation. Clip selections after this step's history deltas, before
+		// later output can reuse the same coordinates.
+		std::size_t droppedFromScreenTop{};
+		std::size_t retainedRows{};
+		std::size_t columns{};
 	};
 
 	//! The ordered steps; a consumer applies every one in order.
 	[[nodiscard]] const std::vector<Step>& Steps() const noexcept { return m_steps; }
-	[[nodiscard]] bool Changed() const noexcept { return !m_steps.empty(); }
+	//! Screen-only clipping does not change scrollback or capture ordinals.
+	[[nodiscard]] bool Changed() const noexcept
+	{
+		for( const auto& step : m_steps ) {
+			if( step.appended || step.evicted || step.cleared || step.IsReflow() ) return true;
+		}
+		return false;
+	}
 	//! Aggregates across every counts step (a reflow step's renumbering
 	//! lives in its layout, not in these totals).
 	[[nodiscard]] std::size_t Appended() const noexcept;
@@ -120,13 +143,20 @@ private:
 		Counts().evicted += count;
 	}
 	void MarkCleared() noexcept { Counts().cleared = true; }
+	void RecordScreenTrim( std::size_t droppedTop, std::size_t retained, std::size_t columns )
+	{
+		auto& step = Counts();
+		step.droppedFromScreenTop = droppedTop;
+		step.retainedRows = retained;
+		step.columns = columns;
+	}
 	void SetReflow( std::shared_ptr<const TerminalReflowLayout> layout ) noexcept
 	{
 		m_steps.push_back({ .reflow = std::move(layout) });
 	}
 	Step& Counts() noexcept
 	{
-		if( m_steps.empty() || m_steps.back().IsReflow() ) m_steps.push_back({});
+		if( m_steps.empty() || m_steps.back().IsReflow() || m_steps.back().retainedRows ) m_steps.push_back({});
 		return m_steps.back();
 	}
 
@@ -249,6 +279,9 @@ public:
 	//! Advances on every column reflow: retained history/screen rows were
 	//! renumbered, so every older capture coordinate is stale.
 	std::uint64_t LayoutGeneration() const noexcept { return m_layoutGeneration; }
+	//! A selection cannot cross a buffer switch, reset or resize without a
+	//! selection map. This is independent of history and capture ordinals.
+	std::uint64_t SelectionGeneration() const noexcept { return m_selectionGeneration; }
 	//! Monotonic history ordinals owned by the model, independent of who
 	//! consumed TerminalScrollbackChange.  Retained scrollback row i is
 	//! ordinal HistoryEvictedTotal() + i + 1.  A column reflow retires
@@ -270,7 +303,7 @@ private:
 	TerminalRow MakeBlankRow( const TerminalAttributes& attributes = {} ) const;
 	void ResetRow( TerminalRow& row, const TerminalAttributes& attributes ) const;
 	void RecycleForBlankRow( TerminalRow& outgoing, const TerminalAttributes& attributes );
-	void AppendScrollbackRow( TerminalRow&& row );
+	void AppendScrollbackRow( const TerminalRow& row );
 	TerminalRow& RowAt( std::size_t row ) noexcept;
 	const TerminalRow& RowAt( std::size_t row ) const noexcept;
 	void NormalizeRowsOrder();
@@ -325,6 +358,7 @@ private:
 	TerminalModes m_modes;
 	std::uint64_t m_synchronizedOutputCommitGeneration{};
 	std::uint64_t m_layoutGeneration{};
+	std::uint64_t m_selectionGeneration{};
 	std::uint64_t m_historyAppendedTotal{};
 	std::uint64_t m_historyEvictedTotal{};
 	std::wstring m_title;

@@ -32,18 +32,18 @@ using terminal::TerminalParser;
 // must share (issue #445 step 2).
 std::size_t WrittenEnd( const terminal::TerminalRow& row )
 {
-	for( std::size_t column = row.cells.size(); column > 0; --column ) {
-		if( row.cells[column - 1].length != 0 ) return column;
+	for( std::size_t column = row.Columns(); column > 0; --column ) {
+		if( row.CellAt(column - 1).length != 0 ) return column;
 	}
 	return 0;
 }
 
 std::wstring RowWrittenText( const terminal::TerminalRow& row, bool wholeRow )
 {
-	const auto end = wholeRow ? row.cells.size() : WrittenEnd(row);
+	const auto end = wholeRow ? row.Columns() : WrittenEnd(row);
 	std::wstring text;
 	for( std::size_t column = 0; column < end; ++column ) {
-		const auto& cell = row.cells[column];
+		const auto& cell = row.CellAt(column);
 		if( cell.continuation ) continue;
 		if( cell.length == 0 ) text.push_back(L' ');
 		else text.append(cell.Text());
@@ -279,6 +279,25 @@ TEST(TerminalReflow, OneRowLineThatStillFitsKeepsCellsAndAttributesExactly)
 	model.Resize(30, 2);
 	EXPECT_EQ(3, model.Rows()[0].AttributesAt(7).foreground.value);
 	EXPECT_EQ(terminal::TerminalAttributes{}, model.Rows()[0].AttributesAt(29));
+
+	// A colored erase extends past the stored text. It must survive a
+	// trip through scrollback and reflow, without coloring new padding.
+	model.SetCursorPosition(8, 0);
+	model.SetBackground(terminal::TerminalColor::Indexed(6));
+	model.EraseLine(0);
+	model.ResetAttributes();
+	Print(model, U"\r\n\r\n");
+	ASSERT_EQ(1u, model.ScrollbackSize());
+	model.Resize(40, 2);
+	ASSERT_EQ(1u, model.ScrollbackSize());
+	const auto& history = model.Scrollback()[0];
+	EXPECT_EQ(40u, history.Columns());
+	EXPECT_EQ(8u, history.cells.size());
+	EXPECT_EQ(L" ", history.CellAt(7).Text());
+	EXPECT_EQ(3u, history.AttributesAt(7).foreground.value);
+	EXPECT_TRUE(history.CellAt(29).Text().empty());
+	EXPECT_EQ(6u, history.AttributesAt(29).background.value);
+	EXPECT_EQ(terminal::TerminalAttributes{}, history.AttributesAt(30));
 }
 
 TEST(TerminalReflow, ExplicitLineFeedBreaksTheLogicalLine)
@@ -527,9 +546,9 @@ TEST(TerminalReflow, OneColumnTerminatesAWideCell)
 	// shrink pushes the line's leading rows into history, so scan both.
 	bool found = false;
 	const auto checkRow = [&found]( const terminal::TerminalRow& row ) {
-		EXPECT_FALSE(row.cells[0].continuation);
-		if( row.cells[0].Text() == L"\u65e5" ) {
-			EXPECT_EQ(1u, row.cells[0].width);
+		EXPECT_FALSE(row.CellAt(0).continuation);
+		if( row.CellAt(0).Text() == L"\u65e5" ) {
+			EXPECT_EQ(1u, row.CellAt(0).width);
 			found = true;
 		}
 	};
@@ -547,6 +566,32 @@ TEST(TerminalReflow, ScrollbackLimitIsEnforcedAfterTheReflow)
 	model.Resize(10, 4);
 	EXPECT_LE(model.ScrollbackSize(), 10u);
 	EXPECT_TRUE(model.ConsumeScrollbackChange().Changed());
+}
+
+TEST(TerminalReflow, CappedHistoryAndScreenSpillUseTheSamePreEvictionCoordinates)
+{
+	TerminalModel model(8, 1, 3);
+	Print(model, U"ABCDEFGH\r\nijklmnop\r\n1234");
+	ASSERT_EQ(2u, model.ScrollbackSize());
+	model.Resize(2, 1);
+	const auto layout = model.ConsumeScrollbackChange().Reflow();
+	ASSERT_TRUE(layout);
+	ASSERT_EQ(3u, model.ScrollbackSize());
+	EXPECT_EQ(8u, layout->screenStart);
+	EXPECT_EQ(6u, layout->globalShift);
+	EXPECT_EQ(L"mn", RowWrittenText(model.Scrollback()[0], false));
+	EXPECT_EQ(L"op", RowWrittenText(model.Scrollback()[1], false));
+	EXPECT_EQ(L"12", RowWrittenText(model.Scrollback()[2], false));
+	EXPECT_EQ(L"34", RowWrittenText(model.Rows()[0], false));
+	std::size_t row{}, column{};
+	EXPECT_FALSE(layout->MapPoint(1, 3, row, column));
+	EXPECT_EQ(0u, row);
+	EXPECT_TRUE(layout->MapPoint(1, 4, row, column));
+	EXPECT_EQ(0u, row);
+	EXPECT_EQ(0u, column);
+	EXPECT_TRUE(layout->MapPoint(2, 3, row, column));
+	EXPECT_EQ(3u, row);
+	EXPECT_EQ(1u, column);
 }
 
 TEST(TerminalReflow, LimitZeroStillReflowsTheScreenAndDropsRows)
@@ -706,7 +751,7 @@ TEST(TerminalReflow, ColumnReflowNearTheLimitKeepsContentsAndOrder)
 	// A retained screen row maps onto its own text: old screen row 0
 	// (global 3, L5) begins the line that now starts the scrollback.
 	std::size_t newRow = 0, newColumn = 0;
-	ASSERT_TRUE(change.Reflow()->MapPoint(3, 0, model.Columns(), newRow, newColumn));
+	ASSERT_TRUE(change.Reflow()->MapPoint(3, 0, newRow, newColumn));
 	EXPECT_EQ(0u, newColumn);
 	EXPECT_EQ(L"L5abc", RowWrittenText(model.Scrollback()[newRow], false));
 }
@@ -758,8 +803,8 @@ TEST(TerminalReflow, WrappedRowTailPositionCountsAsTheJoinedLength)
 	ASSERT_TRUE(change.Reflow());
 	const auto screenBase = model.ScrollbackSize();
 	std::size_t tailRow = 0, tailColumn = 0, edgeRow = 0, edgeColumn = 0;
-	ASSERT_TRUE(change.Reflow()->MapPoint(screenBase, 7, model.Columns(), tailRow, tailColumn));
-	ASSERT_TRUE(change.Reflow()->MapPoint(screenBase, 2, model.Columns(), edgeRow, edgeColumn));
+	ASSERT_TRUE(change.Reflow()->MapPoint(screenBase, 7, tailRow, tailColumn));
+	ASSERT_TRUE(change.Reflow()->MapPoint(screenBase, 2, edgeRow, edgeColumn));
 	EXPECT_EQ(edgeRow, tailRow);
 	EXPECT_EQ(edgeColumn, tailColumn);
 }
@@ -782,11 +827,11 @@ TEST(TerminalReflow, RightEdgeBoundaryMapsToABoundaryAfterTheSameCell)
 	// The boundary after the last cell of the first line (itself a
 	// boundary, not a cell) must land after the same cell at the new
 	// width: the second split row's right-edge boundary, not cell 4.
-	ASSERT_TRUE(change.Reflow()->MapPoint(screenBase, 10, model.Columns(), newRow, newColumn, true));
+	ASSERT_TRUE(change.Reflow()->MapPoint(screenBase, 10, newRow, newColumn, true));
 	EXPECT_EQ(1u, newRow);
 	EXPECT_EQ(model.Columns(), newColumn);
 	// The same position as a cell keeps the clamped last-column answer.
-	ASSERT_TRUE(change.Reflow()->MapPoint(screenBase, 10, model.Columns(), newRow, newColumn, false));
+	ASSERT_TRUE(change.Reflow()->MapPoint(screenBase, 10, newRow, newColumn, false));
 	EXPECT_EQ(1u, newRow);
 	EXPECT_EQ(model.Columns() - 1, newColumn);
 }

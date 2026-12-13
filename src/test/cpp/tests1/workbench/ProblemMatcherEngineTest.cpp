@@ -95,6 +95,78 @@ TEST(ProblemMatcherEngine, GroupsMultipleMarkersByResourceAndOrdersResourcesDete
 	ASSERT_EQ(2U, outcome.replacements[1].markers.size());
 }
 
+TEST(ProblemMatcherEngine, RemoteGccMapsRelativeAndAbsoluteLinuxNamesExactlyOnce)
+{
+	const auto matcher = BuiltinProblemMatchers::Resolve(L"$gcc", true);
+	ASSERT_TRUE(matcher.Succeeded());
+	auto context = AbsoluteContext();
+	context.workspaceRoot = platform::uri::Uri::Parse(L"vscode-remote://ssh-remote+Builder/Repo%20%23").value;
+	ASSERT_TRUE(context.workspaceRoot);
+	const auto outcome = ProblemMatcherEngine::ProcessOutputLines(*matcher.definition, {
+		"./Src/./\xe6\x97\xa5 #?%2f\\x.cpp:2:3: fatal error: missing header",
+		"/Repo #/Src/\xe6\x97\xa5 #?%2f\\x.cpp:9:8: warning: unused",
+		"/./Repo #/src/\xe6\x97\xa5 #?%2f\\x.cpp:1:1: error: separate file",
+	}, context);
+	ASSERT_TRUE(outcome.Succeeded());
+	ASSERT_EQ(2U, outcome.replacements.size());
+	const auto& first = outcome.replacements.front();
+	EXPECT_EQ(L"vscode-remote://ssh-remote+Builder/Repo%20%23/Src/%E6%97%A5%20%23%3F%252f%5Cx.cpp",
+		first.resource.ToString());
+	ASSERT_EQ(2U, first.markers.size());
+	EXPECT_EQ(1U, first.markers.front().range.startLine);
+	EXPECT_EQ(2U, first.markers.front().range.startColumn);
+	EXPECT_EQ(problems::EMarkerSeverity::Warning, first.markers.back().severity);
+	EXPECT_EQ(L"/Repo #/src/\u65e5 #?%2f\\x.cpp", outcome.replacements.back().resource.Path());
+}
+
+TEST(ProblemMatcherEngine, RemotePatternsAcceptTscPrettyAndCompilerWithoutColumnAtFilesystemRoot)
+{
+	auto context = AbsoluteContext();
+	context.workspaceRoot = platform::uri::Uri::Parse(L"vscode-remote://wsl+Linux/").value;
+	ASSERT_TRUE(context.workspaceRoot);
+	const auto tsc = BuiltinProblemMatchers::Resolve(L"$tsc", true);
+	ASSERT_TRUE(tsc.Succeeded());
+	const auto typescript = ProblemMatcherEngine::ProcessOutputLines(*tsc.definition, {
+		"/Src/index.ts:9:5 - error TS2345: bad value",
+		"Src/index.ts(2,8): error TS2000: bad key" }, context);
+	ASSERT_TRUE(typescript.Succeeded());
+	ASSERT_EQ(1U, typescript.replacements.size());
+	ASSERT_EQ(2U, typescript.replacements.front().markers.size());
+	EXPECT_EQ("TS2345", typescript.replacements.front().markers.front().code);
+	const auto ms = BuiltinProblemMatchers::Resolve(L"$msCompile", true);
+	ASSERT_TRUE(ms.Succeeded());
+	const auto compiler = ProblemMatcherEngine::ProcessOutputLines(*ms.definition,
+		{ "2>./Src/Main.cs(42): error CS1002: expected ';'" }, context);
+	ASSERT_TRUE(compiler.Succeeded());
+	ASSERT_EQ(1U, compiler.replacements.size());
+	EXPECT_EQ(L"vscode-remote://wsl+Linux/Src/Main.cs", compiler.replacements.front().resource.ToString());
+	ASSERT_EQ(1U, compiler.replacements.front().markers.size());
+	EXPECT_EQ(41U, compiler.replacements.front().markers.front().range.startLine);
+	EXPECT_EQ(0U, compiler.replacements.front().markers.front().range.startColumn);
+}
+
+TEST(ProblemMatcherEngine, RemoteCapturesNeverEscapeOrFallBackToWindowsForAbsoluteMatchers)
+{
+	auto context = AbsoluteContext();
+	context.workspaceRoot = platform::uri::Uri::Parse(L"vscode-remote://wsl+Linux/Repo").value;
+	ASSERT_TRUE(context.workspaceRoot);
+	const auto ms = BuiltinProblemMatchers::Resolve(L"$msCompile", true);
+	ASSERT_TRUE(ms.Succeeded());
+	for (const auto* invalid : { "/repo/x", "/Repo2/x", "/Repo", "/Repo/./", "../x",
+		"sub/../x", "/Repo/sub/../../x", "//server/x", "file:///C:/x", "C:\\ws\\x", "\\\\server\\x" }) {
+		const auto result = ProblemMatcherEngine::ProcessOutputLines(*ms.definition,
+			{ "/Repo/ok(1,1): error E1: ok", std::string(invalid) + "(2,2): error E2: wrong" }, context);
+		EXPECT_EQ(EProblemMatchStatus::InvalidFileLocation, result.status) << invalid;
+		EXPECT_TRUE(result.replacements.empty());
+	}
+	for (const auto* invalid : { L"vscode-remote://other/Repo", L"vscode-remote://wsl+Linux/Repo?x",
+		L"vscode-remote://wsl+Linux/Repo#x", L"vscode-remote://ssh-remote+bad+target/Repo" }) {
+		const auto root = platform::uri::Uri::Parse(invalid);
+		ASSERT_TRUE(root);
+		EXPECT_FALSE(ResolveRemoteTaskFile(*root.value, L"main.c"));
+	}
+}
+
 TEST(ProblemMatcherEngine, ResolvesBuiltinMsCompileMatcherByName)
 {
 	const auto lookup = BuiltinProblemMatchers::Resolve(L"$msCompile");

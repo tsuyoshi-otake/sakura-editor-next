@@ -14,10 +14,8 @@
 //!
 //! @brief Registry coverage for `git.init` and `git.clone`.
 //!
-//! Every other entry `RegisterGitCommands` registers requires an open
-//! repository (`gitOpenRepositoryCount != 0`); `git.init` and `git.clone` are
-//! the two commands whose entire purpose is to create that repository state,
-//! so they are the one pair in the batch gated on `workbenchReady` alone
+//! The local Git provider can create a repository in an empty window.
+//! These commands still require a local workspace authority
 //! (`MakeGitAlwaysAvailableDescriptor` in `WorkbenchCommandRegistry.cpp`).
 //! This file is a distinct suite from `WorkbenchCommandRegistryTest.cpp`
 //! (out of this pass's edit scope) so the pair's own contract has a home that
@@ -36,9 +34,7 @@ using workbench::commands::WorkbenchGitCommandExecutors;
 
 namespace {
 
-//! `workbenchReady` alone, exactly the clause `git.init`/`git.clone` carry -
-//! deliberately without `gitOpenRepositoryCount`, so a context that would
-//! leave every other Git command `NotApplicable` still lets these two run.
+//! A local context without a repository still lets these two commands run.
 WorkbenchContextKeySnapshot WorkbenchReadyWithNoRepositoryContext()
 {
 	WorkbenchContextKeySnapshot context;
@@ -69,16 +65,13 @@ TEST(GitInitCloneCommandRegistry, GitInitAndGitCloneCarryUpstreamIdsTitlesAndThe
 	const auto init = registry.Find("git.init");
 	ASSERT_TRUE(init.has_value());
 	EXPECT_EQ("Git: Initialize Repository", init->title);
-	// Unlike `MakeGitDescriptor`'s `gitOpenRepositoryCount != 0`, both clauses
-	// here are `workbenchReady` alone - the pair is available precisely when
-	// no repository is open yet.
-	EXPECT_EQ("workbenchReady", init->whenClause);
+	EXPECT_EQ("workbenchReady && !remoteName", init->whenClause);
 	EXPECT_EQ("workbenchReady", init->enablementClause);
 
 	const auto clone = registry.Find("git.clone");
 	ASSERT_TRUE(clone.has_value());
 	EXPECT_EQ("Git: Clone", clone->title);
-	EXPECT_EQ("workbenchReady", clone->whenClause);
+	EXPECT_EQ("workbenchReady && !remoteName", clone->whenClause);
 	EXPECT_EQ("workbenchReady", clone->enablementClause);
 
 	// Unlike the API commands (`vscode.diff`/`vscode.open`), these are real

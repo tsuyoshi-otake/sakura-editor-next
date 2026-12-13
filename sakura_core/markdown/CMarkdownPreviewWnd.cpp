@@ -7,6 +7,8 @@
 #include "StdAfx.h"
 
 #include "CMarkdownPreviewWnd.h"
+#include "CSelectLang.h"
+#include "sakura_rc.h"
 #include "MarkdownRemoteImageFetcher.h"
 #include "MarkdownPreviewWorkerRetirement.h"
 
@@ -986,7 +988,7 @@ void CMarkdownPreviewWnd::Close() noexcept
 {
 	ResetTextSelection();
 	m_selectionText.clear();
-	m_findCallback = {}; m_copyCommand = {}; m_copySink = {};
+	m_findCallback = {}; m_copyCommand = {}; m_copySink = {}; m_workspaceLink = {};
 	m_preparationCallback = {};
 	m_sourceLineCallback = {};
 	(void)m_nativeSurface.Close();
@@ -1057,7 +1059,8 @@ void CMarkdownPreviewWnd::SetDocument(Document document)
 }
 
 bool CMarkdownPreviewWnd::QueueDocument(std::wstring source, ParseOptions options,
-	bool truncated, PreviewRenderKey key)
+	bool truncated, PreviewRenderKey key,
+	std::shared_ptr<IMarkdownRemoteImageFetcher> workspaceImages)
 {
 	const auto state = m_workerState;
 	if (state == nullptr) return false;
@@ -1067,7 +1070,7 @@ bool CMarkdownPreviewWnd::QueueDocument(std::wstring source, ParseOptions option
 			|| state->asyncState.Queue(key) == PreviewQueueAction::RejectedClosed) return false;
 		// Replacing this optional is the bounded latest-pending-one contract.
 		state->pendingWork = PreviewWorkItem{
-			key, std::move(source), std::move(options), truncated };
+			key, std::move(source), std::move(options), truncated, {}, std::move(workspaceImages) };
 	}
 	m_deferredCompletion.reset();
 	ResetTextSelection();
@@ -1143,13 +1146,12 @@ void CMarkdownPreviewWnd::WorkerMain(
 				const auto& resource = imageNode.source;
 				const bool local = resource.disposition == ResourceDisposition::ResolvedLocal;
 				const bool remote = resource.disposition == ResourceDisposition::ResolvedHttps;
-				if (!local && !remote) continue;
-				const auto& identity = local ? resource.resolvedPath : resource.original;
+				const bool workspace = resource.disposition == ResourceDisposition::ResolvedWorkspace;
+				if (!local && !remote && !workspace) continue;
+				const auto& identity = remote ? resource.original : resource.resolvedPath;
+				const auto& fetcher = workspace ? work.workspaceImages : state->remoteImageFetcher;
 				const auto duplicate = std::ranges::find_if(completion.decodedImages,
-					[&identity, &resource](const CachedImage& image) {
-						return _wcsicmp(image.path.c_str(), identity.c_str()) == 0
-							&& _wcsicmp(image.allowedRoot.c_str(), resource.allowedRoot.c_str()) == 0;
-					});
+					[&resource](const CachedImage& image) { return image.Matches(resource); });
 				if (duplicate != completion.decodedImages.end()
 					|| completion.decodedImages.size() >= kMaximumCachedImages
 					|| completion.decodedImagePixels >= kMaximumDecodedImagePixels) continue;
@@ -1157,8 +1159,8 @@ void CMarkdownPreviewWnd::WorkerMain(
 				if (local) {
 					decoded = LoadVerifiedRaster(resource,
 						kMaximumDecodedImagePixels - completion.decodedImagePixels);
-				} else if (state->remoteImageFetcher) {
-					const auto fetched = state->remoteImageFetcher->Fetch(resource.original, &cancellation);
+				} else if (fetcher) {
+					const auto fetched = fetcher->Fetch(identity, &cancellation);
 					if (cancellation.IsCancellationRequested()) break;
 					decoded = LoadRemoteImage(fetched,
 						kMaximumDecodedImagePixels - completion.decodedImagePixels,
@@ -1455,10 +1457,24 @@ LRESULT CMarkdownPreviewWnd::HandleMessage(UINT message, WPARAM wParam, LPARAM l
 		ContinueLayoutBuild();
 		return 0;
 
+	case WM_TIMER:
+		if (m_presentationTimer && wParam == m_presentationTimer) {
+			::KillTimer(m_hWnd, std::exchange(m_presentationTimer, 0));
+			if (!m_layoutBuild && !m_transientLayout && m_nativeSurfaceTarget && m_backpressured
+				&& ::IsWindowVisible(m_hWnd) && m_backpressured(*m_nativeSurfaceTarget)) {
+				// An ordinary paint cannot arm another check.
+				::InvalidateRect(m_hWnd, nullptr, FALSE);
+			}
+			return 0;
+		}
+		break;
+
 	case WM_NCDESTROY: {
+		if (m_presentationTimer) ::KillTimer(m_hWnd, std::exchange(m_presentationTimer, 0));
+		m_backpressured = {};
 		ResetTextSelection();
 		m_selectionText.clear();
-		m_findCallback = {}; m_copyCommand = {}; m_copySink = {};
+		m_findCallback = {}; m_copyCommand = {}; m_copySink = {}; m_workspaceLink = {};
 		CancelLayoutBuild();
 		(void)m_nativeSurface.Close();
 		m_nativeSurface.SetSink({});
@@ -1524,6 +1540,9 @@ LRESULT CMarkdownPreviewWnd::HandleMessage(UINT message, WPARAM wParam, LPARAM l
 		// boundary for an asynchronously prepared layout generation.
 		(void)::GdiFlush();
 		(void)m_frameSurface.CommitGdiFrame();
+		// An asynchronous child paint can be the last paint in a frame. Do
+		// not leave its new pixels waiting for a parent resize or hide/show.
+		(void)m_nativeSurface.PublishPending();
 		return 0;
 	}
 
@@ -1596,6 +1615,12 @@ void CMarkdownPreviewWnd::RebuildFonts()
 	// reads as a visibly different weight beside the editor.
 	font.lfQuality = CLEARTYPE_QUALITY;
 
+	LOGFONT mathFont = font;
+	(void)wcscpy_s(mathFont.lfFaceName, LF_FACESIZE, L"Cambria Math");
+	for (std::size_t index = 0; index < m_mathFonts.size(); ++index) {
+		mathFont.lfHeight = -ScaleDip(math::kFontSizes[index]);
+		m_mathFonts[index] = ::CreateFontIndirectW(&mathFont);
+	}
 	LOGFONT proseFont = font;
 	(void)wcscpy_s(proseFont.lfFaceName, LF_FACESIZE, kPreviewProseFace);
 	LOGFONT codeFont = font;
@@ -1650,6 +1675,7 @@ void CMarkdownPreviewWnd::DeleteFonts() noexcept
 	for (auto& font : m_headingFonts) {
 		for (auto& variant : font) deleteFont(variant);
 	}
+	for (auto& font : m_mathFonts) deleteFont(font);
 	for (auto& font : m_bodyFonts) deleteFont(font);
 	for (auto& font : m_codeFonts) deleteFont(font);
 }
@@ -1704,19 +1730,18 @@ std::size_t CMarkdownPreviewWnd::GetOrLoadImage(const ResourceReference& resourc
 {
 	const bool local = resource.disposition == ResourceDisposition::ResolvedLocal;
 	const bool remote = resource.disposition == ResourceDisposition::ResolvedHttps;
-	if (!local && !remote) return kInvalidImage;
-	const auto& identity = local ? resource.resolvedPath : resource.original;
+	if (!local && !remote && resource.disposition != ResourceDisposition::ResolvedWorkspace)
+		return kInvalidImage;
 	for (std::size_t index = 0; index < m_images.size(); ++index) {
 		const auto& image = m_images[index];
-		if (_wcsicmp(image.path.c_str(), identity.c_str()) == 0
-			&& _wcsicmp(image.allowedRoot.c_str(), resource.allowedRoot.c_str()) == 0) {
+		if (image.Matches(resource)) {
 			return image.bitmap == nullptr ? kInvalidImage : index;
 		}
 	}
 	// QueueDocument generations decode every admitted local image on their
 	// worker. A missing entry is blocked/failed/over-budget and must not fall
 	// back to synchronous WIC work on the UI layout slice.
-	if (m_layoutImagesPrepared || remote) return kInvalidImage;
+	if (m_layoutImagesPrepared || !local) return kInvalidImage;
 	if (m_images.size() >= kMaximumCachedImages || m_decodedImagePixels >= kMaximumDecodedImagePixels) {
 		return kInvalidImage;
 	}
@@ -2035,9 +2060,11 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 			case BlockKind::Math:
 			case BlockKind::MermaidDiagram: {
 				if (build.blockStage == 0) {
-					if (block.kind == BlockKind::MermaidDiagram
-						&& AppendMermaidDiagram(dc, block, leftPadding,
-							std::max(1, clientWidth - leftPadding - rightPadding), &top)) {
+					const int width = std::max(1, clientWidth - leftPadding - rightPadding);
+					const bool rendered = block.kind == BlockKind::Math
+						? AppendDisplayEquation(dc, block, leftPadding, width, build)
+						: AppendMermaidDiagram(dc, block, leftPadding, width, &top);
+					if (rendered) {
 						build.blockStage = 3;
 					} else {
 						Block notice;
@@ -2047,7 +2074,9 @@ void CMarkdownPreviewWnd::ContinueLayoutBuild()
 						switch (block.fallbackKind) {
 						case NativeFallbackKind::None:
 						case NativeFallbackKind::LiteralSource:
-							notice.text = feature + std::wstring(L" rendering is unavailable; showing literal source.");
+							notice.text = block.kind == BlockKind::Math
+								? std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_MARKDOWN_MATH_SOURCE))
+								: L"Mermaid rendering is unavailable. Showing source.";
 							break;
 						case NativeFallbackKind::UnsupportedSyntax:
 							notice.text = feature + std::wstring(L" syntax is unsupported; showing literal source.");
@@ -2167,6 +2196,13 @@ void CMarkdownPreviewWnd::CommitLayoutBuild()
 		}
 	}
 	::InvalidateRect(m_hWnd, nullptr, FALSE);
+	// A successful submission can still lose its last frame to a busy
+	// non-blocking swap chain. Coalesce layout changes into one check after
+	// the burst, never a polling timer and never a retry from WM_PAINT.
+	if (m_presentationTimer) ::KillTimer(m_hWnd, std::exchange(m_presentationTimer, 0));
+	if (m_backpressured && m_nativeSurface.IsRegistered() && ::IsWindowVisible(m_hWnd)) {
+		m_presentationTimer = ::SetTimer(m_hWnd, static_cast<UINT_PTR>(completed.generation), 100, nullptr);
+	}
 }
 
 void CMarkdownPreviewWnd::CancelLayoutBuild() noexcept
@@ -2277,8 +2313,8 @@ void CMarkdownPreviewWnd::Paint(HDC dc, const RECT& paintRect)
 	if (buffered) {
 		(void)m_backBuffer.Present(dc, paintRect);
 	}
-	// Capture only after the retained buffer has been painted. Publication is
-	// performed by the owner after its post-GDI boundary; this method only copies
+	// Capture only after the retained buffer has been painted. Publication
+	// follows the GDI flush in WM_PAINT. This method only copies
 	// the requested dirty rectangle into the bounded immutable mailbox.
 	const auto sourceDc = buffered ? m_backBuffer.Dc() : dc;
 	(void)m_nativeSurface.CapturePending(sourceDc, paintRect);
@@ -2539,6 +2575,86 @@ void CMarkdownPreviewWnd::DrawDiagram(HDC dc, const mermaid::Diagram& diagram, i
 	::SelectObject(dc, oldFont);
 }
 
+const math::Layout* CMarkdownPreviewWnd::RenderLine::EquationAt(std::size_t start) const noexcept
+{
+	const auto match = std::ranges::lower_bound(equations, start, {}, &Equation::start);
+	return match != equations.end() && match->start == start ? &match->layout : nullptr;
+}
+
+std::optional<math::Layout> CMarkdownPreviewWnd::MeasureEquation(HDC dc, std::wstring_view source,
+	bool display, LayoutBuildState& build) const
+{
+	if (source.size() > build.mathBudget) return {};
+	build.mathBudget -= source.size();
+	return math::Typeset(source, display, [this, dc](std::wstring_view text, int index) {
+		const auto font = m_mathFonts[index];
+		if (!font) return math::Metrics{};
+		const auto previous = ::SelectObject(dc, font);
+		// Cambria Math reserves full line metrics for stacked operators.
+		// Measure each glyph's ink around its baseline instead, with the
+		// nominal em box as a floor for punctuation, spaces and plain text.
+		const int em = ScaleDip(math::kFontSizes[index]);
+		int ascent = em * 3 / 4, descent = std::max(1, em / 5);
+		SIZE size{};
+		const bool measured = ::GetTextExtentPoint32W(dc, text.data(), static_cast<int>(text.size()), &size);
+		if (text.size() == 1) {
+			MAT2 identity{};
+			identity.eM11.value = identity.eM22.value = 1;
+			GLYPHMETRICS ink{};
+			if (::GetGlyphOutlineW(dc, text.front(), GGO_METRICS, &ink, 0, nullptr, &identity) != GDI_ERROR) {
+				ascent = std::max(ascent, static_cast<int>(ink.gmptGlyphOrigin.y));
+				descent = std::max(descent, static_cast<int>(ink.gmBlackBoxY) - static_cast<int>(ink.gmptGlyphOrigin.y));
+			}
+		}
+		::SelectObject(dc, previous);
+		return measured ? math::Metrics{ size.cx, ascent, descent } : math::Metrics{};
+	});
+}
+
+bool CMarkdownPreviewWnd::AppendDisplayEquation(HDC dc, const Block& block, int left, int width,
+	LayoutBuildState& build)
+{
+	if (block.fallbackKind != NativeFallbackKind::LiteralSource) return false;
+	auto layout = MeasureEquation(dc, block.text, true, build);
+	if (!layout || layout->width > width) return false;
+	RenderLine line;
+	line.text = block.text;
+	line.textOffset = m_selectionText.size();
+	m_selectionText += line.text;
+	line.sourceLine = block.sourceLine;
+	line.left = left + (width - layout->width) / 2;
+	line.top = build.top;
+	line.height = layout->ascent + layout->descent + ScaleDip(8);
+	line.equationBaseline = layout->ascent + ScaleDip(4);
+	line.width = layout->width;
+	line.styleRuns.push_back({ 0, line.text.size(), InlineStyleMask(InlineStyleFlag::Math) });
+	line.equations.push_back({ 0, std::move(*layout) });
+	build.top += line.height;
+	m_lines.push_back(std::move(line));
+	return true;
+}
+
+void CMarkdownPreviewWnd::DrawEquation(HDC dc, const math::Layout& equation, int left, int baseline) const
+{
+	const auto color = m_colors.primaryText;
+	::SetTextColor(dc, color);
+	const auto align = ::SetTextAlign(dc, TA_LEFT | TA_BASELINE);
+	for (const auto& glyph : equation.glyphs) {
+		const auto old = ::SelectObject(dc, m_mathFonts[glyph.font]);
+		::TextOutW(dc, left + glyph.x, baseline + glyph.baseline, glyph.text.data(), static_cast<int>(glyph.text.size()));
+		::SelectObject(dc, old);
+	}
+	::SetTextAlign(dc, align);
+	const auto pen = ::SelectObject(dc, ::GetStockObject(DC_PEN));
+	const auto previousColor = ::SetDCPenColor(dc, color);
+	for (const auto& stroke : equation.strokes) {
+		::MoveToEx(dc, left + stroke.x1, baseline + stroke.y1, nullptr);
+		::LineTo(dc, left + stroke.x2, baseline + stroke.y2);
+	}
+	::SetDCPenColor(dc, previousColor);
+	::SelectObject(dc, pen);
+}
+
 void CMarkdownPreviewWnd::DrawLine(HDC dc, const RenderLine& line, int top) const
 {
 	RECT client{};
@@ -2620,7 +2736,12 @@ void CMarkdownPreviewWnd::DrawLine(HDC dc, const RenderLine& line, int top) cons
 			::FillRect(dc, &codeRect, m_codeBackgroundBrush != nullptr ? m_codeBackgroundBrush
 				: static_cast<HBRUSH>(::GetStockObject(LTGRAY_BRUSH)));
 		}
-		(void)::TextOutW(dc, left, top, text.data(), static_cast<int>(text.size()));
+		int y = top;
+		if (!line.equations.empty()) {
+			TEXTMETRICW metrics{};
+			if (::GetTextMetricsW(dc, &metrics)) y += line.equationBaseline - metrics.tmAscent;
+		}
+		(void)::TextOutW(dc, left, y, text.data(), static_cast<int>(text.size()));
 		left += extent.cx;
 		::SelectObject(dc, oldFont);
 	};
@@ -2675,6 +2796,13 @@ void CMarkdownPreviewWnd::DrawLine(HDC dc, const RenderLine& line, int top) cons
 		if (run.Has(InlineStyleFlag::Emphasis)) style |= kStyleEmphasis;
 		if (run.Has(InlineStyleFlag::Link)) style |= kStyleLink;
 		if (run.Has(InlineStyleFlag::Strikethrough)) style |= kStyleStrikethrough;
+		if (run.Has(InlineStyleFlag::Math)) {
+			if (const auto* equation = line.EquationAt(run.start)) {
+				DrawEquation(dc, *equation, left, top + line.equationBaseline);
+				left += equation->width;
+				continue;
+			}
+		}
 		drawSegment(std::wstring_view(line.text).substr(run.start, run.length), style,
 			run.Has(InlineStyleFlag::Code), run.Has(InlineStyleFlag::Image));
 	}
@@ -2702,6 +2830,10 @@ int CMarkdownPreviewWnd::MeasureRenderLine(HDC dc, const RenderLine& line) const
 		if (run.Has(InlineStyleFlag::Emphasis)) style |= kStyleEmphasis;
 		if (run.Has(InlineStyleFlag::Link)) style |= kStyleLink;
 		if (run.Has(InlineStyleFlag::Strikethrough)) style |= kStyleStrikethrough;
+		if (const auto* equation = line.EquationAt(run.start)) {
+			width += equation->width;
+			continue;
+		}
 		measureRun(std::wstring_view(line.text).substr(run.start, run.length), style,
 			run.Has(InlineStyleFlag::Code));
 	}
@@ -2905,6 +3037,7 @@ void CMarkdownPreviewWnd::BeginWrappedText(LayoutBuildState& build, const Block&
 {
 	build.wrappedText.emplace();
 	auto& state = *build.wrappedText;
+	state.markerLength = block.marker.size();
 	if (retainText) {
 		state.ownedText = block.marker;
 		state.ownedText.append(block.text);
@@ -3067,16 +3200,37 @@ bool CMarkdownPreviewWnd::ContinueWrappedText(HDC dc, LayoutBuildState& build,
 		while (length > 0 && IsWrapSpace(charAt(state.start + length - 1))) {
 			--length;
 		}
+		const auto& styleRuns = state.preparedRuns ? *state.preparedRuns : state.normalizedRuns;
+		// Math is atomic. A formula wider in source than in print may fit
+		// on a row of its own. Never typeset half a clipped command.
+		const auto end = state.start + length;
+		const auto last = std::lower_bound(styleRuns.begin(), styleRuns.end(), end,
+			[](const auto& run, std::size_t offset) { return run.End() < offset; });
+		std::optional<math::Layout> wholeEquation;
+		if (last != styleRuns.end() && last->Has(InlineStyleFlag::Math)
+			&& last->start >= state.start && last->start < end && last->End() > end
+			&& last->length <= math::kMaximumExpression && last->End() <= state.start + forcedLength) {
+			if (last->start > state.start) {
+				length = last->start - state.start;
+			} else if (!codeHighlight && state.kind != LineKind::Table) {
+				wholeEquation = MeasureEquation(dc, copyRange(state.start, last->length), false, build);
+				// If layout fails, keep wrapping the literal as normal text.
+				if (wholeEquation && wholeEquation->width <= currentWidth) length = last->length;
+			}
+		}
 		const auto sourceStart = state.start;
 		auto nextStart = std::min(textSize(), state.start + std::max<std::size_t>(1, length));
 		while (nextStart < textSize()
 			&& (IsWrapSpace(charAt(nextStart)) || charAt(nextStart) == L'\n')) ++nextStart;
 		RenderLine renderLine;
 		renderLine.textOffset = m_selectionText.size();
+		if (state.kind == LineKind::Text || state.kind == LineKind::Quote) {
+			renderLine.blockIndex = build.nextBlock;
+			renderLine.blockOffset = state.start;
+			renderLine.markerLength = state.markerLength;
+		}
 		renderLine.text = copyRange(state.start, length);
 		m_selectionText += copyRange(sourceStart, nextStart - sourceStart);
-		const auto& styleRuns = state.preparedRuns != nullptr
-			? *state.preparedRuns : state.normalizedRuns;
 		renderLine.styleRuns = ClipInlineStyleRuns(styleRuns, state.start, length);
 		renderLine.left = currentLeft;
 		renderLine.top = build.top;
@@ -3088,14 +3242,32 @@ bool CMarkdownPreviewWnd::ContinueWrappedText(HDC dc, LayoutBuildState& build,
 			renderLine.codeTokens = ClipCodeHighlightTokens(
 				codeHighlight->tokens, state.codeSourceOffset + state.start, length);
 		}
-		m_lines.push_back(std::move(renderLine));
-		build.top += lineHeight;
-		--*remainingLineBudget;
-		if (remaining == 0) {
-			::SelectObject(dc, oldFont);
-			build.wrappedText.reset();
-			return true;
+		if (!codeHighlight && state.kind != LineKind::Table) {
+			int above = textMetrics.tmAscent, below = textMetrics.tmDescent;
+			for (const auto& run : renderLine.styleRuns) {
+				if (!run.Has(InlineStyleFlag::Math)) continue;
+				const auto offset = state.start + run.start;
+				const auto original = std::ranges::lower_bound(styleRuns, offset, {}, &InlineStyleRun::start);
+				if (original == styleRuns.end() || original->start != offset || original->length != run.length)
+					continue;
+				auto equation = wholeEquation ? std::move(wholeEquation)
+					: MeasureEquation(dc, std::wstring_view(renderLine.text).substr(run.start, run.length), false, build);
+				if (!equation || equation->width > currentWidth) continue;
+				above = std::max(above, equation->ascent);
+				below = std::max(below, equation->descent);
+				renderLine.equations.push_back({ run.start, std::move(*equation) });
+			}
+			if (!renderLine.equations.empty()) {
+				renderLine.equationBaseline = above + ScaleDip(2);
+				renderLine.height = std::max(renderLine.height, above + below + ScaleDip(4));
+			}
 		}
+		build.top += renderLine.height;
+		m_lines.push_back(std::move(renderLine));
+		--*remainingLineBudget;
+		// Finish the row even if it exhausted the slice. Resuming at end
+		// would enter the do-loop again and append a phantom empty line.
+		if (nextStart == textSize()) break;
 		state.start = nextStart;
 		if (state.nextForcedBreak != std::wstring::npos && state.start > state.nextForcedBreak) {
 			state.nextForcedBreak = findBreak(state.start);
@@ -3108,7 +3280,7 @@ bool CMarkdownPreviewWnd::ContinueWrappedText(HDC dc, LayoutBuildState& build,
 			::SelectObject(dc, oldFont);
 			return false;
 		}
-	} while (state.start < textSize());
+	} while (true);
 	::SelectObject(dc, oldFont);
 	build.wrappedText.reset();
 	return true;

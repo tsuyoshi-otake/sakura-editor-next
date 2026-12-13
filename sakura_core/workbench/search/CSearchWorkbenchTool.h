@@ -14,9 +14,16 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace remote {
+struct RemoteReplaceResult;
+struct RemoteSearchResults;
+class RemoteVersion;
+}
 
 namespace workbench::search {
 
@@ -26,28 +33,63 @@ namespace workbench::search {
 //! itself would be a second localization path beside the composition root's.
 //! Each field keeps VS Code's own English text as its fallback, so an
 //! unresolved string still renders what upstream renders.
+//! Switch languages as one complete catalog, including confirmation and failure text.
 struct SearchViewTexts final {
-	std::wstring searchPlaceholder = L"Search";
-	std::wstring replacePlaceholder = L"Replace";
-	std::wstring toggleReplace = L"Toggle Replace";
-	std::wstring matchCase = L"Match Case";
-	std::wstring wholeWord = L"Match Whole Word";
-	std::wstring useRegex = L"Use Regular Expression";
-	std::wstring preserveCase = L"Preserve Case";
-	std::wstring replaceAll = L"Replace All";
-	std::wstring replaceOne = L"Replace";
-	std::wstring replaceInFile = L"Replace All";
-	std::wstring dismiss = L"Dismiss";
-	std::wstring noResults = L"No results found.";
+	const std::wstring searchPlaceholder = L"Search";
+	const std::wstring replacePlaceholder = L"Replace";
+	const std::wstring toggleReplace = L"Toggle Replace";
+	const std::wstring matchCase = L"Match Case";
+	const std::wstring wholeWord = L"Match Whole Word";
+	const std::wstring useRegex = L"Use Regular Expression";
+	const std::wstring preserveCase = L"Preserve Case";
+	const std::wstring replaceAll = L"Replace All";
+	const std::wstring replaceOne = L"Replace";
+	const std::wstring replaceInFile = L"Replace All";
+	const std::wstring dismiss = L"Dismiss";
+	const std::wstring noResults = L"No results found.";
 	//! `{0}` matches, `{1}` files.
-	std::wstring resultSummary = L"{0} results in {1} files";
-	std::wstring searching = L"Searching...";
-	std::wstring limitHit = L"The result set only contains a subset of all matches. Narrow your search.";
-	std::wstring regexUnavailable = L"Regular expression support is unavailable.";
-	std::wstring invalidPattern = L"Invalid regular expression.";
+	const std::wstring resultSummary = L"{0} results in {1} files";
+	const std::wstring searching = L"Searching...";
+	const std::wstring limitHit = L"The result set only contains a subset of all matches. Narrow your search.";
+	const std::wstring regexUnavailable = L"Regular expression support is unavailable.";
+	const std::wstring invalidPattern = L"Invalid regular expression.";
 	//! Upstream's Search welcome content when no folder is open.
-	std::wstring noWorkspace = L"You have not opened a folder in which to search.";
-	std::wstring replaceFailed = L"{0} files could not be replaced.";
+	const std::wstring noWorkspace = L"You have not opened a folder in which to search.";
+	const std::wstring replaceFailed = L"{0} files could not be replaced.";
+	const std::wstring remoteUnavailable = L"Remote search is unavailable.";
+	const std::wstring remoteUnsupported = L"Remote search supports literal text and whole words up to 128 UTF-16 units on one line. Regular expressions are unavailable.";
+	const std::wstring remoteSkipped = L"{0} entries skipped.";
+	const std::wstring remoteConfirm = L"Replace {0} matches in {1}? This optimistic save checks the file version, but concurrent changes can still be overwritten.";
+	const std::wstring remoteReplacing = L"Replacing in {0}...";
+	const std::wstring remoteReplaced = L"Replaced {0} matches in {1}.";
+	const std::wstring remoteReplaceFailed = L"Replace failed for {0}. Search again.";
+	const std::wstring remoteActiveFile = L"Close {0} before replacing.";
+	const std::wstring remoteUnknown = L"Save unconfirmed for {0}. Verify the file and search again.";
+	const std::wstring remoteConfirmAll = L"Replace {0} matches across {1} remote files? Each optimistic save checks the version but can overwrite a concurrent change. On failure or cancellation, files already saved stay changed.";
+	const std::wstring remoteProgress = L"{0} of {1} files checked. Press Esc to stop.";
+	const std::wstring remoteDone = L"Replaced {0} matches in {1} files.";
+	const std::wstring remotePartial = L"{0} of {1} files completed. Later files untouched.";
+	const std::wstring remoteCancelling = L"Stopping after the pending save is resolved.";
+	const std::wstring remoteCancelled = L"Stopped at {0}. Search again.";
+	const std::wstring remoteNoChange = L"No content changed.";
+	const std::wstring remoteReplaceInvalid = L"Enter up to 4096 characters on one line.";
+	const std::wstring remoteConflict = L"{0} changed. Search again before replacing.";
+	const std::wstring remoteReplaceUnavailable = L"Remote replace is unavailable.";
+};
+
+//! All callbacks run on the owning UI thread. Rejection can complete inline.
+//! Only reads are cancelled by edits. A submitted write has its own outcome.
+struct SearchRemoteOperations {
+	std::function<std::uint64_t(SearchQuery, std::function<void(remote::RemoteSearchResults)>)> search;
+	std::function<void(std::uint64_t)> cancel;
+	//! No file index selects the captured visible result set. Otherwise
+	//! both indices refer to the original snapshot, independent of dismissal.
+	std::function<std::uint64_t(const remote::RemoteSearchResults&, std::optional<std::size_t>,
+		std::optional<std::size_t>, SearchQuery, bool, std::function<void(remote::RemoteReplaceResult)>,
+		std::function<void(std::size_t)>)> replace;
+	std::function<bool(std::uint64_t)> cancelReplace;
+	//! An absent confirmation presenter uses the native warning, default No.
+	std::function<bool(HWND, std::wstring_view)> confirmReplace;
 };
 
 //! DPI-aware geometry for the native equivalent of VS Code's searchWidget.
@@ -90,6 +132,10 @@ public:
 	//! Opens one match: full path, 1-based line, 1-based column, match length.
 	using MatchActivationCallback =
 		std::function<void(std::wstring_view, std::int64_t, int, int)>;
+	//! Linux relative path and the exact matched version, then 1-based UTF-16
+	//! line, column and match length. A stale version cannot reopen a later file.
+	using RemoteMatchActivationCallback =
+		std::function<void(std::wstring_view, const remote::RemoteVersion&, std::int64_t, int, int)>;
 	//! Raised after a replace pass rewrote files, so the host can reload any
 	//! editor showing them. VS Code's replace goes through the text model for the
 	//! same reason: a stale open document must not overwrite the new contents.
@@ -108,6 +154,11 @@ public:
 	void Close() override;
 
 	void SetRoot(std::wstring root);
+	//! Local search and replacement stay suspended until ClearRemoteRoot.
+	//! A disconnected projection (epoch zero) must never search the local root.
+	void SetRemoteRoot(std::uint64_t epoch, SearchRemoteOperations operations, RemoteMatchActivationCallback activate);
+	void ClearRemoteRoot();
+	[[nodiscard]] bool IsRemote() const noexcept;
 	void SetPalette(const theme::ThemePalette& palette);
 	void SetTexts(SearchViewTexts texts);
 	void SetMatchActivationCallback(MatchActivationCallback callback);

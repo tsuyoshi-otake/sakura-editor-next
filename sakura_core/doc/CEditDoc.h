@@ -41,6 +41,9 @@
 #include "basis/CEol.h"
 #include "macro/CCookieManager.h"
 #include "util/design_template.h"
+#include <string>
+
+namespace remote { class RemoteEditor; }
 
 class CSMacroMgr; // 2002/2/10 aroka
 class CEditWnd; // Sep. 10, 2002 genta
@@ -85,6 +88,10 @@ public:
 	//状態
 	void GetEditInfo( EditInfo* ) const;	//!< 編集ファイル情報を取得 //2007.10.24 kobake 関数名変更: SetFileInfo→GetEditInfo
 	bool IsAcceptLoad() const;				//!< このウィンドウで(新しいウィンドウを開かずに)新しいファイルを開けるか
+	//! A remote working copy never has a Win32 file path. Local adapters must
+	//! distinguish it from an untitled document, including during disconnect.
+	[[nodiscard]] bool IsRemoteDocument() const noexcept { return !m_remoteResourceUri.empty(); }
+	[[nodiscard]] const std::wstring& GetRemoteResourceUri() const noexcept { return m_remoteResourceUri; }
 
 	//イベント
 	BOOL	HandleCommand(EFunctionCode nCommand) const;
@@ -144,6 +151,11 @@ public:
 	HBITMAP			m_hBackImg = nullptr;
 	int				m_nBackImgWidth;
 	int				m_nBackImgHeight;
+
+private:
+	friend class remote::RemoteEditor;
+	std::wstring m_remoteResourceUri;
+	bool m_remoteWritePending = false;
 };
 
 CEditDoc* GetDocument() noexcept;

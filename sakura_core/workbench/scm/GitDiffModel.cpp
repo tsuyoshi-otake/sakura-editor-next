@@ -70,7 +70,19 @@ std::optional<std::wstring> RelativeRepositoryPath(
 	if (full[root.size()] != L'\\') return std::nullopt;
 	// Sliced out of the original, so the answer keeps the file's own spelling
 	// rather than the upper-cased form the comparison needed.
-	return ToGitPath(absolutePath.substr(root.size() + 1));
+	auto relative = ToGitPath(absolutePath.substr(root.size() + 1));
+	// Query paths come from JSON rather than URI normalization. In particular
+	// "root/../other" shares the prefix but does not identify a file in root.
+	std::wstring_view remaining(relative);
+	for (;;) {
+		const auto slash = remaining.find(L'/');
+		const auto part = remaining.substr(0, slash);
+		if (part.empty() || part == L"." || part == L".." || part.find(L'\0') != std::wstring_view::npos
+			|| part.find(L':') != std::wstring_view::npos) return std::nullopt;
+		if (slash == std::wstring_view::npos) break;
+		remaining.remove_prefix(slash + 1);
+	}
+	return relative;
 }
 
 //! `path.basename`. The row's own path, so both separators must be honoured.
@@ -273,6 +285,7 @@ std::optional<GitUriParams> ParseGitUriQuery(std::wstring_view query)
 
 	GitUriParams params;
 	bool sawPath = false;
+	bool sawRef = false;
 	while (true) {
 		std::string key;
 		commands::json::SkipWhitespace(utf8, index);
@@ -280,11 +293,12 @@ std::optional<GitUriParams> ParseGitUriQuery(std::wstring_view query)
 		if (!commands::json::Expect(utf8, index, ':')) return std::nullopt;
 		commands::json::SkipWhitespace(utf8, index);
 		if (key == "path") {
-			if (!commands::json::ReadWideString(utf8, index, params.path)) return std::nullopt;
+			if (sawPath || !commands::json::ReadWideString(utf8, index, params.path)) return std::nullopt;
 			sawPath = true;
 		}
 		else if (key == "ref") {
-			if (!commands::json::ReadWideString(utf8, index, params.ref)) return std::nullopt;
+			if (sawRef || !commands::json::ReadWideString(utf8, index, params.ref)) return std::nullopt;
+			sawRef = true;
 		}
 		else {
 			// `submoduleOf` is upstream's third member. Nothing here can act on
@@ -343,6 +357,21 @@ std::optional<GitDiffEndpoint> ResolveGitDiffEndpointUri(std::wstring_view uri, 
 		source = EGitDiffSource::Repository;
 		absolute = std::move(params->path);
 		ref = std::move(params->ref);
+		// A ref forms the first half of a single <rev>:<path> argument. Only
+		// the explicit index stages may carry their own colon. A range or an
+		// option is never a request for one file. Preserve HEAD~N and HEAD^.
+		if (ref.size() == 2 && ref[0] == L'~' && ref[1] >= L'0' && ref[1] <= L'3') ref[0] = L':';
+		const bool stage = ref.size() == 2 && ref[0] == L':' && ref[1] >= L'0' && ref[1] <= L'3';
+		if ((!stage && ref.find(L':') != std::wstring::npos) || ref.starts_with(L'-') || ref.starts_with(L'^')
+			|| ref.find(L"..") != std::wstring::npos
+			|| std::ranges::any_of(ref, [](wchar_t c) { return c < 32 || c == 127; })) return std::nullopt;
+		const auto file = platform::uri::Uri::FromWindowsPath(absolute);
+		if (!file || NormalizeForComparison(file.value->Authority()) != NormalizeForComparison(parsed.value->Authority()))
+			return std::nullopt;
+		const auto projectedPath = NormalizeForComparison(parsed.value->Path());
+		const auto actualPath = NormalizeForComparison(file.value->Path());
+		// VS Code's quick diff provider optionally appends .git for language detection.
+		if (projectedPath != actualPath && projectedPath != actualPath + L".GIT") return std::nullopt;
 	}
 	else {
 		const auto windowsPath = parsed.value->ToWindowsPath();

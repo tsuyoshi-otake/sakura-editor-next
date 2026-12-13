@@ -98,7 +98,8 @@ struct ProblemsResourceLabel {
 	if (path.empty()) path = parsed.value ? parsed.value->Path() : std::wstring(resourceUri);
 
 	ProblemsResourceLabel label{ .path = path };
-	const auto separator = path.find_last_of(L"/\\");
+	const auto separator = parsed.value && parsed.value->Scheme() == L"vscode-remote"
+		? path.find_last_of(L'/') : path.find_last_of(L"/\\");
 	label.name = separator == std::wstring::npos ? path : path.substr(separator + 1);
 	label.description = separator == std::wstring::npos ? std::wstring{} : path.substr(0, separator);
 	return label;
@@ -237,7 +238,8 @@ struct ProblemsResourceLabel {
 	const auto parsedLeft = platform::uri::Uri::Parse(left);
 	const auto parsedRight = platform::uri::Uri::Parse(right);
 	if (parsedLeft.value && parsedRight.value) {
-		return platform::uri::UriIdentityService::IsEqual(*parsedLeft.value, *parsedRight.value);
+		return problems::MarkerService::ResourceKey(*parsedLeft.value)
+			== problems::MarkerService::ResourceKey(*parsedRight.value);
 	}
 	return left == right;
 }

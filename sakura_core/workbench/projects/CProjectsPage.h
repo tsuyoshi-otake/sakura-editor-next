@@ -145,6 +145,8 @@ struct ProjectsPageOptions final {
 	ProjectAgentSessionManagement sessionManagement;
 	//! Unix seconds for the age column; absent = the system clock.
 	ProjectsClock nowUnixSeconds;
+	//! Read the committed Ready binding only. Must not start a connection.
+	std::function<std::optional<remote::RemoteProjectIdentity>()> connectedRemote;
 };
 
 [[nodiscard]] std::unique_ptr<viewcontainer::IViewContainerPage>

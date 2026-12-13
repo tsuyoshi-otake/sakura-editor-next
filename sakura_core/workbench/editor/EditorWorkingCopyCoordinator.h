@@ -71,8 +71,6 @@ private:
 
 	[[nodiscard]] EditorWorkingCopyOperationResult SaveOrRevert(const EditorWorkingCopyOperationMetadata& operation,
 		const std::string& inputId, const EditorWorkingCopySaveOptions& saveOptions);
-	[[nodiscard]] EditorWorkingCopyOperationResult RevertTransactional(const EditorWorkingCopyOperationMetadata& operation,
-		const std::string& inputId);
 	[[nodiscard]] EditorWorkingCopyOperationResult CommitSuccessfulSave(const LocatedInput& located,
 		const std::string& inputId, const EditorWorkingCopyBackendResult& backendResult,
 		const std::optional<EditorDocumentIdentity>& requiredIdentity, bool allowIdentityReplacement);

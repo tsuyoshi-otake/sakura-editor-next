@@ -42,6 +42,7 @@
 #include <cwctype>
 #include <cwchar>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <set>
@@ -59,6 +60,7 @@ constexpr wchar_t kExplorerWindowClass[] = L"SakuraNativeExplorerTool";
 constexpr UINT kWorkerResultMessage = WM_APP + 0x571;
 constexpr UINT kDirectoryChangedMessage = WM_APP + 0x572;
 constexpr UINT kActivateFileMessage = WM_APP + 0x573;
+constexpr UINT kRevealRemoteMessage = WM_APP + 0x574;
 constexpr UINT_PTR kRefreshTimer = 1;
 //! Subclass on a folder row's rename box; see DirectoryLabelEditSubclassProc.
 constexpr UINT_PTR kDirectoryLabelEditSubclassId = 1;
@@ -315,7 +317,7 @@ struct NotificationGate {
 struct SharedWorkerState {
 	std::mutex mutex;
 	std::deque<Job> jobs;
-	std::wstring root;
+	std::vector<std::wstring> roots;
 	std::atomic<std::uint64_t> rootGeneration{ 1 };
 	std::atomic<ExplorerWorkerState> state{ ExplorerWorkerState::Idle };
 	std::shared_ptr<NotificationGate> gate = std::make_shared<NotificationGate>();
@@ -427,47 +429,82 @@ void PostDirectoryChanged(const std::shared_ptr<SharedWorkerState>& shared, std:
 		FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
 }
 
+// Completion routines run on the one Explorer worker during its alertable wait.
+// This avoids both a worker per folder and the WaitForMultipleObjects handle cap.
+class DirectoryWatch final : private OVERLAPPED {
+public:
+	explicit DirectoryWatch(const std::wstring& path) : OVERLAPPED{}, m_directory(OpenWatchDirectory(path)) {}
+	DirectoryWatch(const DirectoryWatch&) = delete;
+	DirectoryWatch& operator=(const DirectoryWatch&) = delete;
+
+	~DirectoryWatch()
+	{
+		if (m_directory == INVALID_HANDLE_VALUE) return;
+		if (m_pending) {
+			(void)::CancelIoEx(m_directory, this);
+			// CancelIoEx only requests cancellation. Keep the buffer and OVERLAPPED
+			// alive until the completion routine has consumed the terminal result.
+			while (m_pending) (void)::SleepEx(INFINITE, TRUE);
+		}
+		::CloseHandle(m_directory);
+	}
+
+	[[nodiscard]] bool Rearm()
+	{
+		if (m_directory == INVALID_HANDLE_VALUE || m_pending || m_failed) return false;
+		const bool changed = std::exchange(m_changed, false);
+		static_cast<OVERLAPPED&>(*this) = {};
+		m_pending = ::ReadDirectoryChangesW(m_directory, m_buffer.data(), static_cast<DWORD>(sizeof(m_buffer)), TRUE,
+			FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+			nullptr, this, OnChange) != FALSE;
+		m_failed = !m_pending;
+		return changed;
+	}
+
+private:
+	static void CALLBACK OnChange(DWORD error, DWORD, LPOVERLAPPED overlapped)
+	{
+		auto& watch = *static_cast<DirectoryWatch*>(overlapped);
+		watch.m_pending = false;
+		// Zero-byte success also requires re-enumeration after a buffer overflow.
+		watch.m_changed = error == ERROR_SUCCESS || error == ERROR_NOTIFY_ENUM_DIR;
+		watch.m_failed = !watch.m_changed;
+	}
+
+	HANDLE m_directory;
+	std::array<DWORD, 2048> m_buffer{};
+	bool m_pending = false;
+	bool m_changed = false;
+	bool m_failed = false;
+};
+
 void WorkerMain(std::shared_ptr<SharedWorkerState> shared)
 {
-	HANDLE watch = INVALID_HANDLE_VALUE;
-	HANDLE watchEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	OVERLAPPED overlapped{};
-	std::vector<std::byte> changeBuffer(8192);
+	std::vector<std::unique_ptr<DirectoryWatch>> watches;
 	std::uint64_t watchedGeneration = 0;
-	bool readPending = false;
-
-	auto closeWatch = [&] {
-		if (watch != INVALID_HANDLE_VALUE) {
-			if (readPending) (void)::CancelIoEx(watch, &overlapped);
-			::CloseHandle(watch);
-			watch = INVALID_HANDLE_VALUE;
-			readPending = false;
-		}
-		::ResetEvent(watchEvent);
-		std::memset(&overlapped, 0, sizeof(overlapped));
-		overlapped.hEvent = watchEvent;
-	};
-
-	if (watchEvent == nullptr || shared->stopEvent == nullptr || shared->wakeEvent == nullptr) {
+	if (shared->stopEvent == nullptr || shared->wakeEvent == nullptr) {
 		shared->state.store(ExplorerWorkerState::Stopped, std::memory_order_release);
-		if (watchEvent != nullptr) ::CloseHandle(watchEvent);
 		return;
 	}
-	overlapped.hEvent = watchEvent;
 
 	for (;;) {
 		if (::WaitForSingleObject(shared->stopEvent, 0) == WAIT_OBJECT_0) break;
-		const auto currentGeneration = shared->rootGeneration.load(std::memory_order_acquire);
 
 		Job job;
 		bool hasJob = false;
+		std::uint64_t currentGeneration;
+		std::vector<std::wstring> roots;
 		{
 			const std::lock_guard lock(shared->mutex);
-			while (!shared->jobs.empty() && shared->jobs.front().rootGeneration != currentGeneration) shared->jobs.pop_front();
+			// UpdateRoots clears the previous queue under this same lock. Reading
+			// the generation outside it could discard the first jobs of a new tree.
+			currentGeneration = shared->rootGeneration.load(std::memory_order_acquire);
 			if (!shared->jobs.empty()) {
 				job = std::move(shared->jobs.front());
 				shared->jobs.pop_front();
 				hasJob = true;
+			} else if (currentGeneration != watchedGeneration) {
+				roots = shared->roots;
 			}
 		}
 		if (hasJob) {
@@ -484,7 +521,6 @@ void WorkerMain(std::shared_ptr<SharedWorkerState> shared)
 			continue;
 		}
 
-		shared->state.store(ExplorerWorkerState::Idle, std::memory_order_release);
 		// Re-arm the watch only once every queued enumeration has been served.
 		// Opening the directory handle is a synchronous filesystem call, and a
 		// root change queues its enumeration at the same moment it bumps the
@@ -492,40 +528,26 @@ void WorkerMain(std::shared_ptr<SharedWorkerState> shared)
 		// ahead of the work the user is waiting to see, so a cold or busy
 		// volume delays the first contents of the folder they just opened.
 		if (currentGeneration != watchedGeneration) {
-			closeWatch();
-			std::wstring root;
-			{
-				const std::lock_guard lock(shared->mutex);
-				root = shared->root;
+			watches.clear();
+			for (const auto& root : roots) {
+				if (::WaitForSingleObject(shared->stopEvent, 0) == WAIT_OBJECT_0 ||
+					currentGeneration != shared->rootGeneration.load(std::memory_order_acquire)) break;
+				watches.push_back(std::make_unique<DirectoryWatch>(root));
 			}
-			watch = OpenWatchDirectory(root);
 			watchedGeneration = currentGeneration;
 		}
-		if (watch != INVALID_HANDLE_VALUE && !readPending) {
-			DWORD ignored{};
-			::ResetEvent(watchEvent);
-			readPending = ::ReadDirectoryChangesW(watch, changeBuffer.data(), static_cast<DWORD>(changeBuffer.size()), TRUE,
-				FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
-				&ignored, &overlapped, nullptr) != FALSE;
-		}
-		HANDLE events[] = { shared->stopEvent, shared->wakeEvent, watchEvent };
-		const DWORD count = watch != INVALID_HANDLE_VALUE && readPending ? 3 : 2;
-		const DWORD wait = ::WaitForMultipleObjects(count, events, FALSE, INFINITE);
-		if (wait == WAIT_OBJECT_0) break;
-		if (wait == WAIT_OBJECT_0 + 1) {
-			::ResetEvent(shared->wakeEvent);
-			continue;
-		}
-		if (wait == WAIT_OBJECT_0 + 2) {
-			DWORD bytes{};
-			if (::GetOverlappedResult(watch, &overlapped, &bytes, FALSE) && bytes != 0) PostDirectoryChanged(shared, watchedGeneration);
-			readPending = false;
-		}
+		bool changed = false;
+		for (auto& watch : watches) changed |= watch->Rearm();
+		if (changed) PostDirectoryChanged(shared, watchedGeneration);
+		shared->state.store(ExplorerWorkerState::Idle, std::memory_order_release);
+		HANDLE events[] = { shared->stopEvent, shared->wakeEvent };
+		const DWORD wait = ::WaitForMultipleObjectsEx(2, events, FALSE, INFINITE, TRUE);
+		if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
+		if (wait == WAIT_OBJECT_0 + 1) ::ResetEvent(shared->wakeEvent);
 	}
 	shared->state.store(ExplorerWorkerState::CancelRequested, std::memory_order_release);
-	closeWatch();
+	watches.clear();
 	shared->state.store(ExplorerWorkerState::Stopped, std::memory_order_release);
-	::CloseHandle(watchEvent);
 }
 
 [[nodiscard]] bool EnsureExplorerClass(HINSTANCE instance)
@@ -552,9 +574,107 @@ struct CExplorerTool::Impl {
 		bool isDirectory{};
 		bool isReparsePoint{};
 		bool isWorkspaceRoot{};
+		std::size_t rootOrder{};
 		bool queued{};
 		bool refreshAfterQueued{};
+		std::unique_ptr<remote::RemoteVersion> remoteVersion;
 	};
+
+	// Captured before an edit, menu or confirmation pumps the native queue.
+	// A matching display name alone must never authorize a later operation.
+	struct RemoteTarget {
+		std::uint64_t id{};
+		std::uint64_t parent{};
+		std::wstring path;
+		remote::RemoteVersion version;
+		bool directory{};
+		bool operator==(const RemoteTarget&) const = default;
+	};
+
+	struct RemoteReconciliation {
+		std::wstring name;
+		bool removed{};
+		UINT refreshNotice{};
+	};
+
+	struct RemoteSnapshot {
+		std::vector<remote::RemoteEntry> entries;
+		std::size_t pages{};
+		bool unsupported{};
+		RemoteReconciliation reconciliation;
+	};
+
+	struct RemoteDirectory {
+		remote::RemoteFiles::Id operation{};
+		static constexpr std::size_t kAutomaticPages = 8;
+		std::size_t pages{};
+		std::optional<RemoteSnapshot> replacement;
+		std::optional<remote::RemoteCursor> next;
+		HTREEITEM status{};
+		HTREEITEM warning{};
+		UINT warningLabel{ STR_WORKBENCH_EXPLORER_REMOTE_UNSUPPORTED };
+		UINT statusLabel{};
+		std::set<std::wstring> names;
+		RemoteReconciliation reconciliation;
+	};
+
+	struct DeferredRemotePage {
+		std::uint64_t nodeId{};
+		std::uint64_t request{};
+		remote::RemotePage page;
+	};
+
+	// A new projection is a callback fence, including a refresh on the same
+	// connection. The transport owns only a weak reference to this projection.
+	struct RemoteTree {
+		Impl* owner{};
+		std::wstring displayName;
+		std::uint64_t epoch{};
+		ExplorerRemoteOperations operations;
+		FileActivationCallback activate;
+		std::unordered_map<std::uint64_t, RemoteDirectory> directories;
+		std::set<std::wstring> expanded;
+		std::map<std::wstring, std::uint64_t> watched;
+		std::set<std::uint64_t> changed;
+		std::uint64_t refreshing{};
+		bool dispatching{};
+		bool watchFailed{};
+		HTREEITEM watchWarning{};
+		std::vector<DeferredRemotePage> deferred;
+		std::optional<RemoteTarget> renameEdit;
+		bool modal{};
+		bool needsRefresh{};
+		std::uint64_t reconciling{};
+		std::uint64_t mutationRequest{};
+		remote::RemoteFiles::Id mutationOperation{};
+		HTREEITEM mutationNotice{};
+		UINT mutationLabel{};
+
+		// Passive restoration selects an existing row as it is listed. An
+		// editor reveal actively follows the parent chain. Only one can own
+		// the pending selection, scoped to this projection.
+		void RequestSelection(std::wstring path, std::uint64_t parent = 0)
+		{
+			m_selection = std::move(path);
+			m_revealParent = parent;
+		}
+		bool Restoring(std::wstring_view path) const { return !m_revealParent && m_selection == path; }
+		bool WaitingOn(std::uint64_t id) const { return m_revealParent && m_revealParent == id; }
+		void CancelReveal() { if (m_revealParent) RequestSelection({}); }
+		void CancelIfWaitingOn(std::uint64_t id) { if (WaitingOn(id)) CancelReveal(); }
+		std::pair<std::uint64_t, std::wstring> TakeReveal()
+		{
+			if (!m_revealParent) return {};
+			return { std::exchange(m_revealParent, 0), std::exchange(m_selection, {}) };
+		}
+
+	private:
+		std::wstring m_selection;
+		std::uint64_t m_revealParent{};
+	};
+	std::shared_ptr<RemoteTree> remoteTree;
+
+	[[nodiscard]] bool HasRoot() const noexcept { return remoteTree || !folders.empty(); }
 
 	std::shared_ptr<SharedWorkerState> shared = std::make_shared<SharedWorkerState>();
 	std::thread worker;
@@ -597,21 +717,21 @@ struct CExplorerTool::Impl {
 	bool filesPaneExpanded{ true };
 	std::size_t hoveredWelcomeBlock{};
 	FileActivationCallback activateFile;
-	std::wstring root;
+	std::vector<ExplorerWorkspaceFolder> folders;
+	std::wstring workspaceName;
 	std::unordered_map<std::uint64_t, Node> nodes;
 	// Expansion is owned by stable filesystem paths. Refresh reconciles existing
 	// TreeView items in place so expanded descendants, selection, and scroll
 	// metrics do not oscillate while filesystem watcher results arrive.
 	std::set<std::wstring, ExplorerPathLess> expandedPaths;
 	std::uint64_t nextNodeId = 1;
-	// The workspace root is a node without a TreeView item: VS Code renders a root
-	// row only for a multi-root workspace, and this fork's multi-root boundary is
-	// explicitly unsupported.  The node still exists because enumeration, refresh,
-	// and the empty-area context menu all address the root folder as a resource.
+	// Only a sole folder has an item-less parent and an unambiguous target
+	// for commands invoked without a selection.
 	std::uint64_t workspaceRootNodeId{};
 	std::uint64_t nextRequestGeneration = 1;
 	std::uint64_t currentRootGeneration = 1;
 	bool active{};
+	bool viewVisible{ true };
 	bool closed{};
 	bool trackingTreeMouseLeave{};
 	int wheelDeltaRemainder{};
@@ -621,6 +741,7 @@ struct CExplorerTool::Impl {
 	HTREEITEM clickNotificationItem{};
 	bool clickNotificationItemReady{};
 	std::wstring pendingActivationPath;
+	std::uint64_t pendingMoreNodeId{};
 	ExplorerFileActivationKind pendingActivationKind{ ExplorerFileActivationKind::Preview };
 	bool fileActivationPosted{};
 	CommandCallback commandCallback;
@@ -637,6 +758,8 @@ struct CExplorerTool::Impl {
 	bool labelEditArmed{};
 	bool labelEditIsCreate{};
 	bool createEntryIsDirectory{};
+	std::uint64_t remoteEditParent{};
+	std::uint64_t remoteEditSelection{};
 	//! Rename: the edited entry's full path.  Create: the parent directory.
 	std::wstring labelEditPath;
 	//! The temporary lParam-0 row an inline create edits.  It never becomes a
@@ -664,7 +787,7 @@ struct CExplorerTool::Impl {
 	void UpdateHeaderActionRects()
 	{
 		for (auto& actionBounds : headerActionRects) actionBounds = RECT{};
-		if (window == nullptr || root.empty()) return;
+		if (window == nullptr || !HasRoot()) return;
 		RECT client{};
 		if (!::GetClientRect(window, &client)) return;
 		const int side = ScaleDip(kHeaderActionSideDip);
@@ -673,6 +796,9 @@ struct CExplorerTool::Impl {
 		const int top = std::max(0, (HeaderHeight() - side) / 2);
 		for (std::size_t position = headerActionRects.size(); position != 0; --position) {
 			const std::size_t index = position - 1;
+			if (remoteTree && (!remoteTree->epoch || !remoteTree->operations.create)
+				&& (kHeaderActions[index].commandId == commands::kCreateFileFromExplorerCommandId
+				|| kHeaderActions[index].commandId == commands::kCreateFolderFromExplorerCommandId)) continue;
 			const int left = std::max(0, right - side);
 			headerActionRects[index] = RECT{ left, top, right, top + side };
 			right = left - gap;
@@ -681,7 +807,7 @@ struct CExplorerTool::Impl {
 
 	[[nodiscard]] int HeaderActionAt(POINT point) const noexcept
 	{
-		if (root.empty()) return -1;
+		if (!HasRoot()) return -1;
 		for (std::size_t index = 0; index < headerActionRects.size(); ++index) {
 			const auto& actionBounds = headerActionRects[index];
 			if (point.x >= actionBounds.left && point.x < actionBounds.right
@@ -712,7 +838,7 @@ struct CExplorerTool::Impl {
 		welcomeMessageRect = RECT{};
 		welcomeBlocks = BuildExplorerWelcomeBlocks(welcomeState);
 		welcomeBlockRects.assign(welcomeBlocks.size(), RECT{});
-		if (window == nullptr || !root.empty()) return;
+		if (window == nullptr || HasRoot()) return;
 		RECT client{};
 		if (!::GetClientRect(window, &client)) return;
 		const int clientWidth = std::max(0L, client.right - client.left);
@@ -767,7 +893,7 @@ struct CExplorerTool::Impl {
 				std::max(0L, client.right - client.left),
 				std::max(0L, client.bottom - top),
 				SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW);
-			::ShowWindow(tree, !root.empty() && filesPaneExpanded ? SW_SHOWNOACTIVATE : SW_HIDE);
+			::ShowWindow(tree, HasRoot() && filesPaneExpanded ? SW_SHOWNOACTIVATE : SW_HIDE);
 		}
 		// UpdateOverlayScrollbar keys the overlay off the tree's own WS_VISIBLE, so
 		// hiding the tree above already withdraws the scrollbar.
@@ -780,6 +906,7 @@ struct CExplorerTool::Impl {
 	{
 		if (closed || window == nullptr) return;
 		filesPaneExpanded = !filesPaneExpanded;
+		SyncRemoteWatch();
 		LayoutChildren();
 		::InvalidateRect(window, nullptr, FALSE);
 	}
@@ -807,7 +934,7 @@ struct CExplorerTool::Impl {
 
 	void UpdateEmptyStateHover(POINT point)
 	{
-		const std::size_t hovered = root.empty() ? WelcomeActionAt(point) : 0;
+		const std::size_t hovered = !HasRoot() ? WelcomeActionAt(point) : 0;
 		if (hoveredWelcomeBlock == hovered) return;
 		hoveredWelcomeBlock = hovered;
 		if (window != nullptr) ::InvalidateRect(window, nullptr, FALSE);
@@ -840,13 +967,19 @@ struct CExplorerTool::Impl {
 		DrawExplorerIcon(dc, twistie, filesPaneExpanded ? L"chevron-down" : L"chevron-right", palette.text);
 		RECT title{ header.left + ScaleDip(kHeaderTitleInsetDip), header.top,
 			header.right - ScaleDip(kHeaderInsetDip), header.bottom };
-		if (!root.empty() && headerActionRects.front().right > headerActionRects.front().left) {
-			title.right = std::max(title.left, headerActionRects.front().left - ScaleDip(4));
+		for (const auto& bounds : headerActionRects) {
+			if (bounds.right > bounds.left) {
+				title.right = std::max(title.left, bounds.left - ScaleDip(4));
+				break;
+			}
 		}
-		const std::wstring titleText = root.empty() ? std::wstring(LS(STR_WORKBENCH_EXPLORER_NO_FOLDER_OPENED)) : CExplorerTool::WorkspaceDisplayName(root);
+		const std::wstring titleText = remoteTree ? remoteTree->displayName
+			: folders.empty() ? std::wstring(LS(STR_WORKBENCH_EXPLORER_NO_FOLDER_OPENED))
+			: folders.size() == 1 ? folders.front().displayName
+			: workspaceName.empty() ? std::wstring(LS(STR_WORKBENCH_EXPLORER_TITLE)) : workspaceName;
 		::DrawTextW(dc, titleText.c_str(), static_cast<int>(titleText.size()), &title,
 			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-		if (!root.empty()) {
+		if (HasRoot()) {
 			for (std::size_t index = 0; index < headerActionRects.size(); ++index) {
 				const RECT& action = headerActionRects[index];
 				if (action.right <= action.left || action.bottom <= action.top) continue;
@@ -874,7 +1007,7 @@ struct CExplorerTool::Impl {
 
 	void PaintEmptyState(HDC dc)
 	{
-		if (dc == nullptr || !root.empty() || !filesPaneExpanded) return;
+		if (dc == nullptr || HasRoot() || !filesPaneExpanded) return;
 		LayoutEmptyState();
 		const HGDIOBJ previousFont = font.Get() == nullptr ? nullptr : ::SelectObject(dc, font.Get());
 		const int previousBackgroundMode = ::SetBkMode(dc, TRANSPARENT);
@@ -983,16 +1116,27 @@ struct CExplorerTool::Impl {
 		return pointerHoverItem;
 	}
 
-	void QueueFileActivation(HTREEITEM item, ExplorerFileActivationKind kind)
+	void QueueFileActivation(HTREEITEM item, ExplorerFileActivationKind kind, bool allowMore = true)
 	{
-		if (closed || !activateFile || window == nullptr || tree == nullptr || item == nullptr) return;
+		if (closed || window == nullptr || tree == nullptr || item == nullptr) return;
 		TVITEMW info{};
 		info.mask = TVIF_PARAM;
 		info.hItem = item;
 		if (!TreeView_GetItem(tree, &info)) return;
 		const auto* node = FindNode(static_cast<std::uint64_t>(info.lParam));
-		if (node == nullptr || node->isDirectory) return;
-		if (pendingActivationPath != node->path) {
+		if (node == nullptr) {
+			if (!allowMore || !remoteTree) return;
+			const auto parent = TreeView_GetParent(tree, item);
+			const auto* directory = parent ? FindNodeByItem(parent) : FindNode(workspaceRootNodeId);
+			if (!directory) return;
+			const auto found = remoteTree->directories.find(directory->id);
+			if (found == remoteTree->directories.end() || found->second.status != item || !found->second.next) return;
+			pendingMoreNodeId = directory->id;
+			pendingActivationPath.clear();
+		} else if (node->isDirectory || !(remoteTree ? remoteTree->activate : activateFile)) {
+			return;
+		} else if (pendingActivationPath != node->path) {
+			pendingMoreNodeId = 0;
 			pendingActivationPath = node->path;
 			pendingActivationKind = kind;
 		} else if (kind == ExplorerFileActivationKind::Pinned) {
@@ -1003,6 +1147,7 @@ struct CExplorerTool::Impl {
 		if (fileActivationPosted) return;
 		fileActivationPosted = ::PostMessageW(window, kActivateFileMessage, 0, 0) != FALSE;
 		if (!fileActivationPosted) {
+			pendingMoreNodeId = 0;
 			pendingActivationPath.clear();
 			pendingActivationKind = ExplorerFileActivationKind::Preview;
 		}
@@ -1011,11 +1156,17 @@ struct CExplorerTool::Impl {
 	void DispatchQueuedFileActivation()
 	{
 		fileActivationPosted = false;
+		if (const auto parentId = std::exchange(pendingMoreNodeId, 0)) {
+			if (auto* node = FindNode(parentId); !closed && remoteTree && node) QueueRemotePage(*node, true);
+			return;
+		}
 		auto path = std::move(pendingActivationPath);
 		const auto kind = pendingActivationKind;
 		pendingActivationPath.clear();
 		pendingActivationKind = ExplorerFileActivationKind::Preview;
-		if (!closed && activateFile && !path.empty()) activateFile(path, kind);
+		if (closed || path.empty()) return;
+		const auto activate = remoteTree ? remoteTree->activate : activateFile;
+		if (activate) activate(path, kind);
 	}
 
 	void ScrollByMouseWheel(WPARAM wheelState)
@@ -1081,6 +1232,8 @@ struct CExplorerTool::Impl {
 			::RemoveWindowSubclass(hwnd, TreeSubclassProc, subclassId);
 			return ::DefSubclassProc(hwnd, message, wParam, lParam);
 		}
+		if (impl && impl->remoteTree && (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN
+			|| message == WM_KEYDOWN || message == WM_MOUSEWHEEL)) impl->remoteTree->CancelReveal();
 		if (impl != nullptr && message == WM_MOUSEWHEEL) {
 			impl->ScrollByMouseWheel(wParam);
 			return 0;
@@ -1089,6 +1242,10 @@ struct CExplorerTool::Impl {
 		// selection-scoped keys act only on the quiescent tree, matching VS
 		// Code's F2 / Delete / Shift+Delete Explorer keybindings.
 		if (impl != nullptr && message == WM_KEYDOWN && !impl->labelEditActive) {
+			if (impl->remoteTree && (wParam == VK_F2 || wParam == VK_DELETE)) {
+				impl->RemoteSelectionKey(wParam, lParam);
+				return 0;
+			}
 			if (wParam == VK_F2) {
 				impl->DispatchSelectionKeyCommand(commands::kRenameFileCommandId);
 				return 0;
@@ -1146,6 +1303,19 @@ struct CExplorerTool::Impl {
 			}
 		}
 		const LRESULT result = ::DefSubclassProc(hwnd, message, wParam, lParam);
+		// TVIS_EXPANDEDONCE can suppress further TVN_ITEMEXPANDING events
+		// for programmatic expand/collapse. Reconcile the committed item state.
+		if (impl && impl->remoteTree && message == TVM_EXPAND && result && lParam) {
+			const auto item = reinterpret_cast<HTREEITEM>(lParam);
+			if (auto* node = impl->FindNodeByItem(item)) {
+				const bool open = (TreeView_GetItemState(hwnd, item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
+				if (open != impl->remoteTree->expanded.contains(node->path)) {
+					if (open) impl->remoteTree->expanded.insert(node->path);
+					else impl->remoteTree->expanded.erase(node->path);
+					impl->SyncRemoteWatch();
+				}
+			}
+		}
 		// TreeView's NM_CLICK notification carries no item or pointer coordinates.
 		// Resolve the physical down/up gesture at the control boundary instead of
 		// opening whichever item happened to be selected when the notification ran.
@@ -1205,6 +1375,23 @@ struct CExplorerTool::Impl {
 
 	[[nodiscard]] Node* FindNodeByPath(std::wstring_view path)
 	{
+		if (remoteTree) {
+			for (auto& [id, node] : nodes) {
+				if (node.path == path) return &node;
+			}
+			return nullptr;
+		}
+		// A workspace may include a parent directory and one of its subfolders.
+		// Start an inline edit under the selected occurrence of a shared path.
+		if (tree != nullptr) {
+			const auto item = TreeView_GetSelection(tree);
+			if (item != nullptr) {
+				auto* selected = FindNodeByItem(item);
+				if (selected != nullptr && selected->path == path) return selected;
+				auto* parent = FindNodeByItem(TreeView_GetParent(tree, item));
+				if (parent != nullptr && parent->path == path) return parent;
+			}
+		}
 		for (auto& [id, node] : nodes) {
 			(void)id;
 			if (::CompareStringOrdinal(node.path.c_str(), static_cast<int>(node.path.size()),
@@ -1213,6 +1400,18 @@ struct CExplorerTool::Impl {
 			}
 		}
 		return nullptr;
+	}
+
+	[[nodiscard]] bool IsWorkspaceFolder(std::wstring_view path) const
+	{
+		if (remoteTree || path.empty()) return false;
+		const auto resource = platform::uri::Uri::FromWindowsPath(path);
+		if (!resource) return false;
+		for (const auto& folder : folders) {
+			const auto uri = platform::uri::Uri::FromWindowsPath(folder.path);
+			if (uri && platform::uri::UriIdentityService::IsEqual(*resource.value, *uri.value)) return true;
+		}
+		return false;
 	}
 
 	//! Null for an unknown item and for the lParam-0 rows (the enumeration
@@ -1231,7 +1430,7 @@ struct CExplorerTool::Impl {
 	//! stable command.  A path the URI boundary rejects dispatches nothing.
 	void DispatchResourceCommand(std::string_view commandId, const std::wstring& path)
 	{
-		if (closed || !commandCallback || path.empty()) return;
+		if (closed || remoteTree || !commandCallback || path.empty()) return;
 		const auto uri = platform::uri::Uri::FromWindowsPath(path);
 		if (!uri) return;
 		const commands::ExplorerResourceArguments arguments{ uri.value->ToString() };
@@ -1243,10 +1442,43 @@ struct CExplorerTool::Impl {
 	//! rename and both deletions.
 	void DispatchSelectionKeyCommand(std::string_view commandId)
 	{
-		if (tree == nullptr) return;
+		if (remoteTree || tree == nullptr) return;
 		const auto* node = FindNodeByItem(TreeView_GetSelection(tree));
-		if (node == nullptr || node->isWorkspaceRoot) return;
+		if (node == nullptr || node->isWorkspaceRoot || (node->isDirectory && IsWorkspaceFolder(node->path))) return;
 		DispatchResourceCommand(commandId, node->path);
+	}
+
+	[[nodiscard]] bool CanMutateRemote() const
+	{
+		return !closed && tree && !labelEditActive && remoteTree && remoteTree->epoch
+			&& !remoteTree->modal && !remoteTree->needsRefresh && !remoteTree->mutationRequest
+			&& !remoteTree->reconciling;
+	}
+
+	[[nodiscard]] std::optional<RemoteTarget> SelectedRemoteTarget()
+	{
+		if (!CanMutateRemote()) return {};
+		const auto* node = FindNodeByItem(TreeView_GetSelection(tree));
+		if (!node || node->isWorkspaceRoot || node->isReparsePoint || node->path.empty()
+			|| !node->remoteVersion || node->remoteVersion->Empty()) return {};
+		const auto parentItem = TreeView_GetParent(tree, node->item);
+		const auto* parent = parentItem ? FindNodeByItem(parentItem) : FindNode(workspaceRootNodeId);
+		if (!parent || !parent->isDirectory) return {};
+		return RemoteTarget{ node->id, parent->id, node->path, *node->remoteVersion, node->isDirectory };
+	}
+
+	void RemoteSelectionKey(WPARAM key, LPARAM flags)
+	{
+		// A held key must not prompt again for the next selected item. Plain
+		// Delete has no Linux trash provider and must not become permanent.
+		if ((flags & (1L << 30)) || (::GetKeyState(VK_CONTROL) & 0x8000)
+			|| (::GetKeyState(VK_MENU) & 0x8000)) return;
+		const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+		if (key == VK_F2 && !shift) {
+			if (const auto target = SelectedRemoteTarget()) BeginRename(target->path);
+		} else if (key == VK_DELETE && shift) {
+			if (const auto target = SelectedRemoteTarget()) CommitRemoteChange(*target, std::nullopt);
+		}
 	}
 
 	//! WM_CONTEXTMENU route.  A keyboard menu request (lParam -1) anchors on
@@ -1257,7 +1489,7 @@ struct CExplorerTool::Impl {
 	void ShowContextMenu(LPARAM lParam)
 	{
 		if (closed || tree == nullptr || window == nullptr || labelEditActive
-			|| !commandCallback || !menuTitleResolver) {
+			|| !menuTitleResolver || (remoteTree ? !CanMutateRemote() : !commandCallback)) {
 			return;
 		}
 		Node* node = nullptr;
@@ -1286,17 +1518,23 @@ struct CExplorerTool::Impl {
 				if (node == nullptr) return;
 			}
 		}
-		const auto kind = node->isWorkspaceRoot ? EExplorerResourceKind::WorkspaceRoot
+		const auto kind = (node->isWorkspaceRoot || (node->isDirectory && IsWorkspaceFolder(node->path)))
+			? EExplorerResourceKind::WorkspaceRoot
 			: node->isDirectory ? EExplorerResourceKind::Folder
 			: EExplorerResourceKind::File;
-		// Only the local Win32 filesystem is served here and every local
-		// resource can reach the Recycle Bin, so the menu carries the trash
-		// item; the permanent deletion remains reachable through Shift+Delete
-		// and the trash-failure fallback prompt.
-		const auto rows = BuildExplorerContextMenuRows(kind, true);
+		const auto projection = remoteTree;
+		const auto target = projection && !node->isWorkspaceRoot ? SelectedRemoteTarget() : std::nullopt;
+		if (projection && !node->isWorkspaceRoot && (!target || target->id != node->id)) return;
+		const auto rows = projection
+			? BuildRemoteExplorerContextMenuRows(kind, projection->operations.create != nullptr,
+				projection->operations.rename && projection->operations.confirmRename,
+				projection->operations.remove && projection->operations.confirmRemove)
+			: BuildExplorerContextMenuRows(kind, true);
+		if (rows.empty()) return;
 		// A copy, not a reference: `TrackPopupMenu` pumps messages, so a worker
 		// result could reconcile the node map while the menu is open.
 		const std::wstring resourcePath = node->path;
+		const auto menuGeneration = currentRootGeneration;
 		node = nullptr;
 
 		std::vector<std::string_view> commandIds;
@@ -1322,26 +1560,53 @@ struct CExplorerTool::Impl {
 
 		// The owning window must be foreground or the menu never sees its own
 		// dismissal; the trailing `WM_NULL` is that requirement's second half.
+		if (projection) projection->modal = true;
 		::SetForegroundWindow(window);
 		const auto chosen = ::TrackPopupMenu(menu,
 			TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
 			screen.x, screen.y, 0, window, nullptr);
 		::DestroyMenu(menu);
+		if (projection) {
+			projection->modal = false;
+			if (!projection->owner) return;
+		}
 		(void)::PostMessageW(window, WM_NULL, 0, 0);
-		if (chosen <= 0 || static_cast<std::size_t>(chosen) > commandIds.size()) return;
-		DispatchResourceCommand(commandIds[static_cast<std::size_t>(chosen) - 1], resourcePath);
+		if (menuGeneration != currentRootGeneration || chosen <= 0 || static_cast<std::size_t>(chosen) > commandIds.size()) return;
+		const auto command = commandIds[static_cast<std::size_t>(chosen) - 1];
+		if (!projection) {
+			DispatchResourceCommand(command, resourcePath);
+			return;
+		}
+		if (target && target != SelectedRemoteTarget()) return;
+		if (command == commands::kExplorerNewFileCommandId || command == commands::kExplorerNewFolderCommandId) {
+			BeginCreate(resourcePath, command == commands::kExplorerNewFolderCommandId);
+		} else if (target && command == commands::kRenameFileCommandId) {
+			BeginRename(resourcePath);
+		} else if (target && command == commands::kDeleteFileCommandId) {
+			CommitRemoteChange(*target, std::nullopt);
+		}
 	}
 
 	bool BeginRename(std::wstring_view path)
 	{
 		if (closed || tree == nullptr || labelEditActive) return false;
-		const auto* node = FindNodeByPath(path);
-		if (node == nullptr || node->isWorkspaceRoot) return false;
+		const auto projection = remoteTree;
+		auto target = SelectedRemoteTarget();
+		if (projection && (!target || target->path != path || !projection->operations.rename
+			|| !projection->operations.confirmRename)) return false;
+		const auto* node = target ? FindNode(target->id) : FindNodeByPath(path);
+		if (node == nullptr || node->isWorkspaceRoot || (node->isDirectory && IsWorkspaceFolder(node->path))) return false;
 		const auto item = node->item;
 		const std::wstring name = node->name;
 		const bool isDirectory = node->isDirectory;
 		(void)TreeView_SelectItem(tree, item);
 		::SetFocus(tree);
+		if (projection) {
+			if (!projection->owner || target != SelectedRemoteTarget()) return false;
+			remoteEditParent = target->parent;
+			remoteEditSelection = target->id;
+			projection->renameEdit = std::move(target);
+		}
 		labelEditArmed = true;
 		labelEditIsCreate = false;
 		labelEditPath.assign(path);
@@ -1350,6 +1615,8 @@ struct CExplorerTool::Impl {
 			labelEditArmed = false;
 			labelEditActive = false;
 			labelEditPath.clear();
+			remoteEditParent = remoteEditSelection = 0;
+			if (projection) projection->renameEdit.reset();
 			return false;
 		}
 		if (isDirectory) AlignDirectoryLabelEdit(edit);
@@ -1384,11 +1651,16 @@ struct CExplorerTool::Impl {
 	bool BeginCreate(std::wstring_view parentDirectory, bool directory)
 	{
 		if (closed || tree == nullptr || labelEditActive) return false;
+		if (remoteTree && (!CanMutateRemote() || !remoteTree->operations.create)) return false;
 		const auto* parent = FindNodeByPath(parentDirectory);
 		if (parent == nullptr || !parent->isDirectory || parent->isReparsePoint) return false;
 		const auto parentItem = parent->item;
 		const std::wstring parentPath = parent->path;
-		(void)TreeView_Expand(tree, parentItem, TVE_EXPAND);
+		const auto parentId = parent->id;
+		const auto* selected = FindNodeByItem(TreeView_GetSelection(tree));
+		const auto selectionId = selected ? selected->id : 0;
+		if (parentItem) (void)TreeView_Expand(tree, parentItem, TVE_EXPAND);
+		if (!FindNode(parentId)) return false;
 		TVINSERTSTRUCTW insert{};
 		insert.hParent = parentItem;
 		insert.hInsertAfter = TVI_FIRST;
@@ -1398,6 +1670,8 @@ struct CExplorerTool::Impl {
 		const auto item = TreeView_InsertItem(tree, &insert);
 		if (item == nullptr) return false;
 		createEditItem = item;
+		remoteEditParent = remoteTree ? parentId : 0;
+		remoteEditSelection = remoteTree ? selectionId : 0;
 		createEntryIsDirectory = directory;
 		labelEditIsCreate = true;
 		labelEditPath = parentPath;
@@ -1409,6 +1683,7 @@ struct CExplorerTool::Impl {
 			labelEditActive = false;
 			labelEditIsCreate = false;
 			createEntryIsDirectory = false;
+			remoteEditParent = remoteEditSelection = 0;
 			labelEditPath.clear();
 			(void)TreeView_DeleteItem(tree, createEditItem);
 			createEditItem = nullptr;
@@ -1419,15 +1694,23 @@ struct CExplorerTool::Impl {
 
 	bool BeginCreateFromSelection(bool directory)
 	{
-		if (closed || tree == nullptr || root.empty()) return false;
+		if (closed || tree == nullptr || !HasRoot()) return false;
 		const HTREEITEM selected = TreeView_GetSelection(tree);
 		const Node* node = selected != nullptr ? FindNodeByItem(selected) : FindNode(workspaceRootNodeId);
+		if (!node && remoteTree && selected) {
+			// An empty/loading/status row is a child of the displayed directory.
+			// Its lack of a resource id does not redirect creation to the root.
+			if (const auto parent = TreeView_GetParent(tree, selected)) {
+				node = FindNodeByItem(parent);
+				return node && BeginCreate(node->path, directory);
+			}
+		}
 		if (node == nullptr) node = FindNode(workspaceRootNodeId);
 		if (node == nullptr) return false;
 		if (node->isDirectory) return BeginCreate(node->path, directory);
-		const auto separator = node->path.find_last_of(L"\\/");
-		if (separator == std::wstring::npos) return false;
-		return BeginCreate(std::wstring_view(node->path).substr(0, separator), directory);
+		const auto parent = TreeView_GetParent(tree, node->item);
+		const Node* parentNode = parent ? FindNodeByItem(parent) : FindNode(workspaceRootNodeId);
+		return parentNode && BeginCreate(parentNode->path, directory);
 	}
 
 	//! TVN_ENDLABELEDIT terminal for both the rename and the create edit.  A
@@ -1437,24 +1720,49 @@ struct CExplorerTool::Impl {
 	void FinishLabelEdit(const wchar_t* text)
 	{
 		if (!labelEditActive) return;
+		// Copy before deleting the provisional row owned by the native control.
+		const std::wstring entered = text ? text : L"";
 		labelEditActive = false;
 		const bool isCreate = labelEditIsCreate;
 		labelEditIsCreate = false;
 		const bool directory = createEntryIsDirectory;
 		createEntryIsDirectory = false;
 		const std::wstring path = std::move(labelEditPath);
+		const auto remoteParent = std::exchange(remoteEditParent, 0);
+		const auto previousSelection = std::exchange(remoteEditSelection, 0);
 		labelEditPath.clear();
 		if (createEditItem != nullptr) {
 			if (tree != nullptr) (void)TreeView_DeleteItem(tree, createEditItem);
 			createEditItem = nullptr;
 		}
-		if (closed) {
+		if (closed || remoteTree || remoteParent) {
 			deferredResults.clear();
+			if (closed || !remoteTree || !remoteParent) return;
+			const auto projection = remoteTree;
+			const auto rename = std::exchange(projection->renameEdit, std::nullopt);
+			if (isCreate) {
+				const auto* selected = FindNode(previousSelection);
+				(void)TreeView_SelectItem(tree, selected ? selected->item : nullptr);
+			}
+			// Reconcile any pages already returned before acting on the
+			// selection. The parent may have disappeared during the edit.
+			auto pages = std::move(projection->deferred);
+			projection->deferred.clear();
+			for (auto& deferred : pages) {
+				if (!projection->owner) return;
+				ApplyRemotePage(deferred.nodeId, deferred.request, std::move(deferred.page));
+			}
+			if (projection->owner) QueueNextRemoteChange();
+			if (!projection->owner || !text) return;
+			if (isCreate) {
+				CommitRemoteCreate(remoteParent, path, entered, directory);
+			} else if (rename) {
+				CommitRemoteChange(*rename, entered);
+			}
 			return;
 		}
 		DispatchDeferredResults();
 		if (text == nullptr) return;
-		const std::wstring_view entered(text);
 		// An invalid name is no commit; the divergence from upstream's inline
 		// error message is recorded in this directory's CLAUDE.md.
 		if (!IsValidExplorerEntryName(entered)) return;
@@ -1574,7 +1882,7 @@ struct CExplorerTool::Impl {
 	*/
 	[[nodiscard]] std::optional<decorations::ResolvedFileDecoration> DecorationFor(const Node& node) const
 	{
-		if (fileDecorations.Empty() || node.path.empty()) return std::nullopt;
+		if (remoteTree || fileDecorations.Empty() || node.path.empty()) return std::nullopt;
 		if (!decorationOptions.colors && !decorationOptions.badges) return std::nullopt;
 		return fileDecorations.Resolve(node.path, node.isDirectory);
 	}
@@ -1787,7 +2095,8 @@ struct CExplorerTool::Impl {
 		(void)TreeView_InsertItem(tree, &insert);
 	}
 
-	HTREEITEM InsertNode(HTREEITEM parent, ExplorerEntry entry, HTREEITEM insertAfter = TVI_LAST)
+	HTREEITEM InsertNode(HTREEITEM parent, ExplorerEntry entry, HTREEITEM insertAfter = TVI_LAST,
+		bool workspaceRoot = false)
 	{
 		const bool canExpand = CanExpand(entry);
 		Node node;
@@ -1796,9 +2105,7 @@ struct CExplorerTool::Impl {
 		node.path = std::move(entry.path);
 		node.isDirectory = entry.isDirectory;
 		node.isReparsePoint = entry.isReparsePoint;
-		// Every inserted row is a descendant of the workspace root; the root itself
-		// is the item-less node PopulateRoot synthesizes.
-		node.isWorkspaceRoot = false;
+		node.isWorkspaceRoot = workspaceRoot;
 		TVINSERTSTRUCTW insert{};
 		insert.hParent = parent;
 		insert.hInsertAfter = insertAfter;
@@ -1817,42 +2124,626 @@ struct CExplorerTool::Impl {
 		const auto [it, inserted] = nodes.emplace(node.id, std::move(node));
 		if (inserted && canExpand) {
 			InsertPlaceholder(item);
-			if (expandedPaths.contains(it->second.path)) {
+			const bool restore = remoteTree ? remoteTree->expanded.contains(it->second.path)
+				: expandedPaths.contains(it->second.path);
+			if (!workspaceRoot && restore) {
 				(void)TreeView_Expand(tree, item, TVE_EXPAND);
 			}
 		}
 		return item;
 	}
 
-	void PopulateRoot()
+	// Agent pages follow scandir order. Sort the visible union, including
+	// earlier pages, with the same folder-first ordering as the local tree.
+	static int CALLBACK CompareRemoteRows(LPARAM first, LPARAM second, LPARAM context)
+	{
+		auto& self = *reinterpret_cast<Impl*>(context);
+		const auto* a = self.FindNode(static_cast<std::uint64_t>(first));
+		const auto* b = self.FindNode(static_cast<std::uint64_t>(second));
+		if (!a || !b) return a ? -1 : b ? 1 : 0;
+		if (a->isDirectory != b->isDirectory) return a->isDirectory ? -1 : 1;
+		const int order = CompareNoCase(a->name, b->name);
+		return order != 0 ? order : a->name.compare(b->name);
+	}
+
+	// Status rows never carry a resource id. A Linux file can have the same
+	// display text as any of these actions without becoming the action.
+	void SetRemoteLabel(HTREEITEM parent, HTREEITEM& item, UINT label)
+	{
+		if (!label) {
+			if (item) (void)TreeView_DeleteItem(tree, item);
+			item = nullptr;
+			return;
+		}
+		TVINSERTSTRUCTW insert{};
+		insert.hParent = parent ? parent : TVI_ROOT;
+		insert.hInsertAfter = TVI_LAST;
+		insert.item.mask = TVIF_TEXT;
+		insert.item.pszText = const_cast<wchar_t*>(LS(label));
+		if (item) {
+			insert.item.hItem = item;
+			(void)TreeView_SetItem(tree, &insert.item);
+		} else {
+			item = TreeView_InsertItem(tree, &insert);
+		}
+	}
+
+	void SetRemoteMutationNotice(UINT label)
+	{
+		remoteTree->mutationLabel = label;
+		SetRemoteLabel(nullptr, remoteTree->mutationNotice, label);
+		if (remoteTree->mutationNotice) (void)TreeView_EnsureVisible(tree, remoteTree->mutationNotice);
+		UpdateOverlayScrollbar();
+	}
+
+	void ReconcileRemoteMutation(std::uint64_t parentId, const std::wstring& path, bool removed, UINT refreshNotice)
+	{
+		const auto projection = remoteTree;
+		const auto found = projection->directories.find(parentId);
+		if (found == projection->directories.end() || found->second.pages > RemoteDirectory::kAutomaticPages) {
+			// Do not throw away a large, explicitly paged-in prefix.
+			projection->needsRefresh = true;
+			SetRemoteMutationNotice(refreshNotice);
+			return;
+		}
+		projection->reconciling = parentId;
+		if (!removed) projection->RequestSelection(path);
+		found->second.reconciliation = { path.substr(path.rfind(L'/') + 1), removed, refreshNotice };
+		projection->changed.insert(parentId);
+		SetRemoteMutationNotice(0);
+		QueueNextRemoteChange();
+	}
+
+	void CompleteRemoteChange(std::uint64_t request, const RemoteTarget& target, const std::wstring& destination,
+		const remote::RemoteFileResult& result, bool matchingEntry)
+	{
+		const auto projection = remoteTree;
+		if (closed || !projection || projection->mutationRequest != request) return;
+		projection->mutationRequest = 0;
+		projection->mutationOperation = 0;
+		if (result.OutcomeUnknown() || (result.Succeeded() && (result.epoch != projection->epoch || !matchingEntry))) {
+			projection->needsRefresh = true;
+			SetRemoteMutationNotice(STR_WORKBENCH_EXPLORER_REMOTE_CHANGE_UNKNOWN);
+			return;
+		}
+		if (!result.Succeeded()) {
+			const auto& code = result.errorCode;
+			SetRemoteMutationNotice(code == L"exists" ? STR_WORKBENCH_EXPLORER_REMOTE_CREATE_EXISTS
+				: code == L"permission_denied" || code == L"read_only" ? STR_WORKBENCH_EXPLORER_REMOTE_PERMISSION
+				: code == L"not_empty" ? STR_WORKBENCH_EXPLORER_REMOTE_NOT_EMPTY
+				: code == L"busy" ? STR_WORKBENCH_EXPLORER_REMOTE_CHANGE_BUSY
+				: code == L"stale_version" || code == L"conflict" || code == L"not_found"
+					? STR_WORKBENCH_EXPLORER_REMOTE_CHANGE_STALE
+				: code == L"cancelled" ? 0 : STR_WORKBENCH_EXPLORER_REMOTE_CHANGE_FAILED);
+			return;
+		}
+		const bool removed = destination.empty();
+		ReconcileRemoteMutation(target.parent, removed ? target.path : destination, removed,
+			STR_WORKBENCH_EXPLORER_REMOTE_CHANGED);
+	}
+
+	// A missing name means permanent, non-recursive removal. An empty name
+	// supplied by an edit is invalid and must never be interpreted as removal.
+	void CommitRemoteChange(const RemoteTarget& target, std::optional<std::wstring_view> name)
+	{
+		const auto projection = remoteTree;
+		if (!CanMutateRemote()) return;
+		const auto& operations = projection->operations;
+		if (name ? !operations.rename || !operations.confirmRename : !operations.remove || !operations.confirmRemove) return;
+		if (target != SelectedRemoteTarget()) {
+			SetRemoteMutationNotice(STR_WORKBENCH_EXPLORER_REMOTE_CHANGE_STALE);
+			return;
+		}
+		std::wstring destination;
+		if (name) {
+			destination = target.path.substr(0, target.path.rfind(L'/') + 1);
+			destination.append(*name);
+			if (destination == target.path) return;
+			if (name->empty() || name->find(L'/') != std::wstring_view::npos || !remote::RemoteFiles::ValidPath(destination)) {
+				SetRemoteMutationNotice(STR_WORKBENCH_EXPLORER_REMOTE_CREATE_INVALID);
+				return;
+			}
+		}
+		projection->modal = true;
+		const bool confirmed = name ? operations.confirmRename(target.path, destination) : operations.confirmRemove(target.path);
+		projection->modal = false;
+		if (!projection->owner || !confirmed) return;
+		if (target != SelectedRemoteTarget()) {
+			SetRemoteMutationNotice(STR_WORKBENCH_EXPLORER_REMOTE_CHANGE_STALE);
+			return;
+		}
+		const auto request = projection->mutationRequest = nextRequestGeneration++;
+		SetRemoteMutationNotice(name ? STR_WORKBENCH_EXPLORER_REMOTE_RENAME_PENDING : STR_WORKBENCH_EXPLORER_REMOTE_REMOVE_PENDING);
+		auto receive = [weak = std::weak_ptr<RemoteTree>(projection), request, target, destination](
+			const remote::RemoteFileResult& result, bool matchingEntry) {
+			if (auto current = weak.lock(); current && current->owner) {
+				current->owner->CompleteRemoteChange(request, target, destination, result, matchingEntry);
+			}
+		};
+		const auto operation = name
+			? operations.rename(target.path, destination, target.version,
+				[receive, destination, directory = target.directory](remote::RemoteMetadata result) {
+					receive(result, result.entry.path == destination && result.entry.type == (directory ? L"directory" : L"file"));
+				})
+			: operations.remove(target.path, target.version, [receive](remote::RemoteFileResult result) { receive(result, true); });
+		if (projection->owner && projection->mutationRequest == request) {
+			if (operation) projection->mutationOperation = operation;
+			else receive({}, false);
+		}
+	}
+
+	void CompleteRemoteCreate(std::uint64_t request, std::uint64_t parentId,
+		const std::wstring& path, bool directory, const remote::RemoteMetadata& result)
+	{
+		const auto projection = remoteTree;
+		if (closed || !projection || projection->mutationRequest != request) return;
+		projection->mutationRequest = 0;
+		projection->mutationOperation = 0;
+		// Do not retry a mutation if publication could have preceded a lost
+		// acknowledgement. A malformed success is equally inconclusive.
+		if (result.OutcomeUnknown() || (result.Succeeded() && (result.epoch != projection->epoch
+			|| result.entry.path != path || result.entry.type != (directory ? L"directory" : L"file")))) {
+			SetRemoteMutationNotice(STR_WORKBENCH_EXPLORER_REMOTE_CREATE_UNKNOWN);
+			return;
+		}
+		if (!result.Succeeded()) {
+			const auto& code = result.errorCode;
+			SetRemoteMutationNotice(code == L"exists" ? STR_WORKBENCH_EXPLORER_REMOTE_CREATE_EXISTS
+				: code == L"permission_denied" || code == L"read_only" ? STR_WORKBENCH_EXPLORER_REMOTE_PERMISSION
+				: code == L"cancelled" ? 0 : STR_WORKBENCH_EXPLORER_REMOTE_CREATE_FAILED);
+			return;
+		}
+		ReconcileRemoteMutation(parentId, path, false, STR_WORKBENCH_EXPLORER_REMOTE_CREATED);
+		// VS Code pins a newly created file and selects a new directory.
+		if (projection->owner && !directory && projection->activate) {
+			projection->activate(path, ExplorerFileActivationKind::Pinned);
+		}
+	}
+
+	void CommitRemoteCreate(std::uint64_t parentId, std::wstring_view parentPath,
+		std::wstring_view name, bool directory)
+	{
+		const auto projection = remoteTree;
+		const auto* parent = FindNode(parentId);
+		if (!parent || !parent->isDirectory || parent->path != parentPath || !projection->operations.create) {
+			SetRemoteMutationNotice(STR_WORKBENCH_EXPLORER_REMOTE_CREATE_FAILED);
+			return;
+		}
+		std::wstring path(parentPath);
+		if (!path.empty()) path.push_back(L'/');
+		path.append(name);
+		if (name.empty() || name.find(L'/') != std::wstring_view::npos || !remote::RemoteFiles::ValidPath(path)) {
+			SetRemoteMutationNotice(STR_WORKBENCH_EXPLORER_REMOTE_CREATE_INVALID);
+			return;
+		}
+		const auto request = projection->mutationRequest = nextRequestGeneration++;
+		SetRemoteMutationNotice(STR_WORKBENCH_EXPLORER_REMOTE_CREATE_PENDING);
+		auto receive = [weak = std::weak_ptr<RemoteTree>(projection), request, parentId, path, directory](
+			remote::RemoteMetadata result) {
+			if (auto current = weak.lock(); current && current->owner) {
+				current->owner->CompleteRemoteCreate(request, parentId, path, directory, result);
+			}
+		};
+		const auto operation = projection->operations.create(std::move(path), directory, receive);
+		if (projection->owner && projection->mutationRequest == request) {
+			if (operation) projection->mutationOperation = operation;
+			else receive({});
+		}
+	}
+
+	void QueueNextRemoteChange()
+	{
+		const auto projection = remoteTree;
+		if (!projection || labelEditActive || projection->dispatching || projection->refreshing) return;
+		projection->dispatching = true;
+		while (projection->owner && !projection->refreshing && !projection->changed.empty()) {
+			const auto id = *projection->changed.begin();
+			auto* node = FindNode(id);
+			if (node && node->queued) break; // Continue when the user-requested page completes.
+			projection->changed.erase(id);
+			if (!node) continue;
+			auto& directory = projection->directories.at(id);
+			if (directory.reconciliation.name.empty() && !projection->watched.contains(node->path)) continue;
+			projection->refreshing = id;
+			directory.replacement.emplace();
+			directory.replacement->reconciliation = std::exchange(directory.reconciliation, {});
+			QueueRemotePage(*node, false);
+		}
+		projection->dispatching = false;
+	}
+
+	void ApplyRemoteChanges(remote::RemoteChanges changes)
+	{
+		if (!remoteTree || changes.epoch != remoteTree->epoch || remoteTree->watched.empty()) return;
+		if (!changes.Succeeded()) {
+			remoteTree->watchFailed = true;
+			SetRemoteLabel(nullptr, remoteTree->watchWarning, STR_WORKBENCH_EXPLORER_REMOTE_WATCH_UNAVAILABLE);
+			UpdateOverlayScrollbar();
+			return;
+		}
+		for (const auto& path : changes.paths) {
+			const auto it = remoteTree->watched.find(path);
+			if (it != remoteTree->watched.end()) remoteTree->changed.insert(it->second);
+		}
+		QueueNextRemoteChange();
+	}
+
+	void SyncRemoteWatch()
+	{
+		if (!remoteTree || !remoteTree->operations.watch || !remoteTree->epoch || closed) return;
+		std::map<std::wstring, std::uint64_t> visible;
+		bool limited = false;
+		if (active && viewVisible && filesPaneExpanded) {
+			for (const auto& [id, directory] : remoteTree->directories) {
+				const auto* node = FindNode(id);
+				if (!node || !directory.pages) continue;
+				// An expanded child remembers its expansion across a parent's
+				// collapse. Only subscribe while the full ancestor chain is open.
+				bool shown = true;
+				for (auto item = node->item; item; item = TreeView_GetParent(tree, item)) {
+					const auto* ancestor = FindNodeByItem(item);
+					if (!ancestor || !remoteTree->expanded.contains(ancestor->path)) {
+						shown = false;
+						break;
+					}
+				}
+				if (!shown) continue;
+				// Preserve an explicitly paged-in large prefix. A bounded
+				// automatic refresh must never silently truncate its tail.
+				if (directory.pages > RemoteDirectory::kAutomaticPages) {
+					limited = true;
+					continue;
+				}
+				visible.emplace(node->path, id);
+				if (visible.size() > remote::RemoteFiles::kMaximumWatches) {
+					limited = true;
+					visible.erase(std::prev(visible.end()));
+				}
+			}
+		}
+		if (limited || remoteTree->watchFailed || remoteTree->watchWarning) {
+			SetRemoteLabel(nullptr, remoteTree->watchWarning, (limited || remoteTree->watchFailed)
+				? STR_WORKBENCH_EXPLORER_REMOTE_WATCH_UNAVAILABLE : 0);
+		}
+		if (visible == remoteTree->watched) return;
+		remoteTree->watched = std::move(visible);
+		std::vector<std::wstring> paths;
+		paths.reserve(remoteTree->watched.size());
+		for (const auto& item : remoteTree->watched) paths.push_back(item.first);
+		remoteTree->operations.watch(std::move(paths), [weak = std::weak_ptr<RemoteTree>(remoteTree)](remote::RemoteChanges changes) {
+			if (auto projection = weak.lock(); projection && projection->owner) {
+				projection->owner->ApplyRemoteChanges(std::move(changes));
+			}
+		});
+	}
+
+	// Advance only along the exact POSIX ancestor chain. Each unloaded
+	// directory uses the normal disclosure request, watch and page budget.
+	// A posted continuation lets even a synchronous List unwind first.
+	void ContinueRemoteReveal()
+	{
+		const auto projection = remoteTree;
+		if (!projection) return;
+		auto [parentId, path] = projection->TakeReveal();
+		if (!parentId || closed || !tree || labelEditActive || projection->modal || projection->mutationRequest
+			|| projection->reconciling) return;
+		while (projection == remoteTree && projection->owner) {
+			auto* parent = FindNode(parentId);
+			if (!parent || !parent->isDirectory) return;
+			if (parent->queued) {
+				projection->RequestSelection(std::move(path), parentId);
+				return;
+			}
+			const auto found = projection->directories.find(parent->id);
+			if (found == projection->directories.end()) return;
+			const auto& directory = found->second;
+			const auto start = parent->path.empty() ? 0 : parent->path.size() + 1;
+			const auto slash = path.find(L'/', start);
+			const auto name = path.substr(start, slash - start);
+			if (!directory.names.contains(name)) {
+				if (directory.next && directory.pages < RemoteDirectory::kAutomaticPages) {
+					projection->RequestSelection(std::move(path), parentId);
+					QueueRemotePage(*parent, true);
+				}
+				return;
+			}
+			auto item = parent->item ? TreeView_GetChild(tree, parent->item) : TreeView_GetRoot(tree);
+			Node* next = nullptr;
+			for (; item; item = TreeView_GetNextSibling(tree, item)) {
+				next = FindNodeByItem(item);
+				if (next && next->name == name) break;
+			}
+			if (!item || !next) return;
+			if (slash == std::wstring::npos) {
+				if (!next->isDirectory && TreeView_SelectItem(tree, item)) (void)TreeView_EnsureVisible(tree, item);
+				return;
+			}
+			if (!next->isDirectory) return;
+			parentId = next->id;
+			if (!projection->expanded.contains(next->path) && !TreeView_Expand(tree, item, TVE_EXPAND)) return;
+		}
+	}
+
+	void ApplyRemotePage(std::uint64_t id, std::uint64_t request, remote::RemotePage page)
+	{
+		auto* node = FindNode(id);
+		if (!node || !remoteTree || !node->queued || node->requestGeneration != request) return;
+		if (labelEditActive) {
+			// At most one completion per submitted directory. Stop watch
+			// dispatch until FinishLabelEdit releases the provisional row.
+			remoteTree->directories.at(id).operation = 0;
+			remoteTree->deferred.push_back({ id, request, std::move(page) });
+			return;
+		}
+		node->queued = false;
+		auto& directory = remoteTree->directories.at(id);
+		directory.operation = 0;
+		const auto parent = node->item;
+		const bool replacing = directory.replacement.has_value();
+		const bool afterMutation = replacing && !directory.replacement->reconciliation.name.empty();
+		if (replacing && (!page.Succeeded() || page.epoch != remoteTree->epoch ||
+			(!afterMutation && !remoteTree->watched.contains(node->path)))) {
+			remoteTree->CancelIfWaitingOn(id);
+			// Keep the old rows, expanded children and cursor on failed refresh.
+			if (afterMutation) {
+				remoteTree->reconciling = 0;
+				remoteTree->needsRefresh = true;
+				SetRemoteMutationNotice(directory.replacement->reconciliation.refreshNotice);
+			}
+			if (remoteTree->watched.contains(node->path)) {
+				directory.warningLabel = page.errorCode == L"permission_denied"
+					? STR_WORKBENCH_EXPLORER_REMOTE_PERMISSION : STR_WORKBENCH_EXPLORER_REMOTE_UNAVAILABLE;
+				SetRemoteLabel(parent, directory.warning, directory.warningLabel);
+			}
+			directory.replacement.reset();
+			remoteTree->refreshing = 0;
+			UpdateOverlayScrollbar();
+			QueueNextRemoteChange();
+			return;
+		}
+		if (page.epoch != remoteTree->epoch || !page.Succeeded()) {
+			remoteTree->CancelIfWaitingOn(id);
+			directory.statusLabel = page.errorCode == L"permission_denied"
+				? STR_WORKBENCH_EXPLORER_REMOTE_PERMISSION : STR_WORKBENCH_EXPLORER_REMOTE_UNAVAILABLE;
+			SetRemoteLabel(parent, directory.status, directory.statusLabel);
+			UpdateOverlayScrollbar();
+			QueueNextRemoteChange();
+			return;
+		}
+
+		std::map<std::wstring, HTREEITEM> previous;
+		RemoteReconciliation reconciliation;
+		if (replacing) {
+			auto& staged = *directory.replacement;
+			++staged.pages;
+			staged.unsupported |= page.unsupportedNames != 0;
+			for (auto& entry : page.entries) staged.entries.push_back(std::move(entry));
+			// Never walk a whole remote directory in response to one hint.
+			// Recreate the disclosed prefix, capped at eight pages, retaining
+			// the new continuation for the explicit "more" action.
+			if (page.nextCursor && staged.pages < directory.pages && staged.pages < RemoteDirectory::kAutomaticPages) {
+				QueueRemotePage(*node, false, std::move(page.nextCursor));
+				return;
+			}
+			page.entries = std::move(staged.entries);
+			page.unsupportedNames = staged.unsupported ? 1 : 0;
+			directory.pages = staged.pages;
+			reconciliation = std::move(staged.reconciliation);
+			directory.replacement.reset();
+			directory.names.clear();
+			for (auto child = parent ? TreeView_GetChild(tree, parent) : TreeView_GetRoot(tree);
+				child; child = TreeView_GetNextSibling(tree, child)) {
+				if (const auto* existing = FindNodeByItem(child)) previous.emplace(existing->name, child);
+			}
+			// Keep an empty directory disclosed while replacing its last row.
+			SetRemoteLabel(parent, directory.status, STR_WORKBENCH_EXPLORER_REMOTE_LOADING);
+			SetRemoteLabel(parent, directory.warning, 0);
+		}
+		else ++directory.pages;
+		const std::wstring prefix = node->path.empty() ? std::wstring{} : node->path + L"/";
+		bool unsupported = page.unsupportedNames != 0;
+		const auto insertParent = parent ? parent : TVI_ROOT;
+		for (auto& entry : page.entries) {
+			const bool isDirectory = entry.type == L"directory";
+			if ((!isDirectory && (entry.type != L"file" || entry.links != 1))
+				|| entry.name.empty() || entry.name.find(L'/') != std::wstring::npos
+				|| entry.path != prefix + entry.name || !remote::RemoteFiles::ValidPath(entry.path)
+				|| !directory.names.insert(entry.name).second) {
+				unsupported = true;
+				continue;
+			}
+			const bool select = remoteTree->Restoring(entry.path);
+			const auto old = previous.find(entry.name);
+			if (old != previous.end()) {
+				auto* existing = FindNodeByItem(old->second);
+				if (existing && existing->isDirectory == isDirectory) {
+					existing->remoteVersion = std::make_unique<remote::RemoteVersion>(std::move(entry.version));
+					// A watch notification can publish the row before the
+					// creation acknowledgement schedules its reconciliation.
+					if (select) {
+						(void)TreeView_SelectItem(tree, old->second);
+						remoteTree->RequestSelection({});
+					}
+					previous.erase(old);
+					continue;
+				}
+			}
+			const auto child = InsertNode(insertParent, { std::move(entry.name), std::move(entry.path), isDirectory });
+			if (auto* added = FindNodeByItem(child)) {
+				added->remoteVersion = std::make_unique<remote::RemoteVersion>(std::move(entry.version));
+			}
+			if (select && child) {
+				(void)TreeView_SelectItem(tree, child);
+				remoteTree->RequestSelection({});
+			}
+		}
+		for (const auto& item : previous) DeleteNode(item.second);
+		if (afterMutation) {
+			remoteTree->reconciling = 0;
+			if (directory.names.contains(reconciliation.name) == reconciliation.removed) {
+				SetRemoteMutationNotice(reconciliation.refreshNotice);
+			}
+		}
+		directory.next = std::move(page.nextCursor);
+		if (unsupported) {
+			directory.warningLabel = STR_WORKBENCH_EXPLORER_REMOTE_UNSUPPORTED;
+			SetRemoteLabel(parent, directory.warning, directory.warningLabel);
+		}
+		directory.statusLabel = directory.next ? STR_WORKBENCH_EXPLORER_REMOTE_MORE
+			: directory.names.empty() && !directory.warning ? STR_WORKBENCH_EXPLORER_REMOTE_EMPTY : 0;
+		SetRemoteLabel(parent, directory.status, directory.statusLabel);
+		TVSORTCB order{ insertParent, CompareRemoteRows, reinterpret_cast<LPARAM>(this) };
+		(void)TreeView_SortChildrenCB(tree, &order, FALSE);
+		UpdateOverlayScrollbar();
+		if (replacing) remoteTree->refreshing = 0;
+		if (remoteTree->WaitingOn(id)
+			&& !::PostMessageW(window, kRevealRemoteMessage, 0, 0)) remoteTree->CancelReveal();
+		SyncRemoteWatch();
+		QueueNextRemoteChange();
+	}
+
+	void QueueRemotePage(Node& node, bool more, std::optional<remote::RemoteCursor> cursor = {})
+	{
+		if (closed || !remoteTree || node.queued || !node.isDirectory) return;
+		auto& directory = remoteTree->directories[node.id];
+		if (!directory.replacement && (more ? !directory.next : node.requestGeneration != 0)) return;
+		const auto id = node.id;
+		const auto request = node.requestGeneration = nextRequestGeneration++;
+		node.queued = true;
+		// Reuse the disclosure placeholder while loading. Deleting the last
+		// child here can collapse the directory inside TVN_ITEMEXPANDING.
+		if (!directory.replacement) {
+			if (!more && node.item) directory.status = TreeView_GetChild(tree, node.item);
+			directory.statusLabel = STR_WORKBENCH_EXPLORER_REMOTE_LOADING;
+			SetRemoteLabel(node.item, directory.status, directory.statusLabel);
+			cursor = std::exchange(directory.next, std::nullopt);
+		}
+		auto callback = [weak = std::weak_ptr<RemoteTree>(remoteTree), id, request](remote::RemotePage page) {
+			if (auto projection = weak.lock(); projection && projection->owner) {
+				projection->owner->ApplyRemotePage(id, request, std::move(page));
+			}
+		};
+		const auto projection = remoteTree;
+		const auto operation = projection->epoch && projection->operations.list
+			? projection->operations.list(node.path, std::move(cursor), callback) : 0;
+		// List can reject and complete inline. Never leave a rejected operation
+		// displayed as loading or retain the id after a synchronous completion.
+		if (auto* current = projection->owner ? projection->owner->FindNode(id) : nullptr;
+			current && current->queued && current->requestGeneration == request) {
+			if (operation) projection->directories.at(id).operation = operation;
+			else callback({});
+		}
+	}
+
+	void ReleaseRemoteTree()
+	{
+		if (auto old = std::move(remoteTree)) {
+			old->owner = nullptr;
+			if (old->operations.watch && !old->watched.empty()) old->operations.watch({}, {});
+			if (old->operations.cancel) {
+				if (old->mutationOperation) old->operations.cancel(old->mutationOperation);
+				for (const auto& [id, directory] : old->directories) {
+					if (directory.operation) old->operations.cancel(directory.operation);
+				}
+			}
+		}
+	}
+
+	static int CALLBACK CompareRootOrder(LPARAM first, LPARAM second, LPARAM context)
+	{
+		auto& self = *reinterpret_cast<Impl*>(context);
+		const auto* a = self.FindNode(static_cast<std::uint64_t>(first));
+		const auto* b = self.FindNode(static_cast<std::uint64_t>(second));
+		if (a == nullptr || b == nullptr || a->rootOrder == b->rootOrder) return 0;
+		return a->rootOrder < b->rootOrder ? -1 : 1;
+	}
+
+	// Keep the native subtree and its selection when the workspace merely
+	// reorders folders or changes their display names. Labels are never keys.
+	void ReconcileWorkspaceFolders(bool retainTree)
+	{
+		std::map<std::wstring, HTREEITEM, ExplorerPathLess> previous;
+		for (auto item = TreeView_GetRoot(tree); item; item = TreeView_GetNextSibling(tree, item)) {
+			if (const auto* node = FindNodeByItem(item)) previous.emplace(node->path, item);
+		}
+		// The previous generation's in-flight results will be rejected. Resubmit
+		// disclosed descendants that survive, including a pending initial read.
+		for (auto& [id, node] : nodes) {
+			if (node.queued) {
+				node.requestGeneration = 0;
+				node.queued = false;
+				node.refreshAfterQueued = false;
+			}
+		}
+		std::vector<HTREEITEM> expand;
+		for (std::size_t index = 0; index < folders.size(); ++index) {
+			const auto& folder = folders[index];
+			auto old = previous.find(folder.path);
+			if (old == previous.end()) {
+				const auto item = InsertNode(TVI_ROOT, { folder.displayName, folder.path, true }, TVI_LAST, true);
+				auto* node = FindNodeByItem(item);
+				if (!node) continue;
+				node->rootOrder = index;
+				// VS Code's doSetTreeInput expands the first five initial roots,
+				// and any root added to an already displayed workspace.
+				if (retainTree || index < 5) expand.push_back(item);
+			} else {
+				auto* node = FindNodeByItem(old->second);
+				if (!node) continue;
+				node->rootOrder = index;
+				if (node->name != folder.displayName) {
+					node->name = folder.displayName;
+					TVITEMW label{};
+					label.mask = TVIF_TEXT;
+					label.hItem = node->item;
+					label.pszText = node->name.data();
+					(void)TreeView_SetItem(tree, &label);
+				}
+				previous.erase(old);
+			}
+		}
+		auto selected = TreeView_GetSelection(tree);
+		while (selected != nullptr) {
+			const auto parent = TreeView_GetParent(tree, selected);
+			if (!parent) break;
+			selected = parent;
+		}
+		for (const auto& [path, item] : previous) {
+			if (selected == item) (void)TreeView_SelectItem(tree, nullptr);
+			DeleteNode(item);
+		}
+		TVSORTCB order{ TVI_ROOT, CompareRootOrder, reinterpret_cast<LPARAM>(this) };
+		(void)TreeView_SortChildrenCB(tree, &order, FALSE);
+		if (retainTree) QueueExpandedNodes();
+		for (const auto item : expand) (void)TreeView_Expand(tree, item, TVE_EXPAND);
+	}
+
+	void PopulateRoot(bool retainTree)
 	{
 		if (tree == nullptr) return;
 		hoveredHeaderAction = -1;
 		hoveredWelcomeBlock = 0;
-		TreeView_DeleteAllItems(tree);
-		nodes.clear();
-		workspaceRootNodeId = 0;
-		if (root.empty()) {
-			::ShowWindow(tree, SW_HIDE);
-			LayoutChildren();
-			if (window != nullptr) ::InvalidateRect(window, nullptr, FALSE);
-			return;
+		if (!retainTree) {
+			TreeView_DeleteAllItems(tree);
+			nodes.clear();
+			expandedPaths.clear();
 		}
-		::ShowWindow(tree, SW_SHOWNOACTIVATE);
-		// The tree starts at the root folder's children.  In VS Code the file view's
-		// pane header names the open folder and the tree below it lists that folder's
-		// contents; a row for the folder itself appears only in a multi-root
-		// workspace, one row per root.  So the root here is a node with no item, and
-		// its enumeration inserts directly under TVI_ROOT.
-		Node rootNode;
-		rootNode.id = nextNodeId++;
-		rootNode.name = CExplorerTool::WorkspaceDisplayName(root);
-		rootNode.path = root;
-		rootNode.isDirectory = true;
-		rootNode.isWorkspaceRoot = true;
-		workspaceRootNodeId = rootNode.id;
-		const auto [it, inserted] = nodes.emplace(rootNode.id, std::move(rootNode));
-		if (inserted) QueueEnumeration(it->second, false);
+		workspaceRootNodeId = 0;
+		if (!remoteTree && folders.size() > 1) {
+			ReconcileWorkspaceFolders(retainTree);
+		} else if (HasRoot()) {
+			// A single folder is represented by its header. Its direct children
+			// are the first visible rows and share an item-less parent.
+			Node rootNode;
+			rootNode.id = nextNodeId++;
+			rootNode.name = remoteTree ? remoteTree->displayName : folders.front().displayName;
+			if (!remoteTree) rootNode.path = folders.front().path;
+			rootNode.isDirectory = true;
+			rootNode.isWorkspaceRoot = true;
+			workspaceRootNodeId = rootNode.id;
+			const auto [it, inserted] = nodes.emplace(rootNode.id, std::move(rootNode));
+			if (inserted) QueueEnumeration(it->second, false);
+		}
 		LayoutChildren();
 		if (window != nullptr) ::InvalidateRect(window, nullptr, FALSE);
 	}
@@ -1860,6 +2751,10 @@ struct CExplorerTool::Impl {
 	void QueueEnumeration(Node& node, bool refresh)
 	{
 		if (closed || !node.isDirectory || node.isReparsePoint) return;
+		if (remoteTree) {
+			QueueRemotePage(node, false);
+			return;
+		}
 		if (node.queued) {
 			node.refreshAfterQueued = node.refreshAfterQueued || refresh;
 			return;
@@ -1881,7 +2776,7 @@ struct CExplorerTool::Impl {
 
 	void QueueExpandedNodes()
 	{
-		if (tree == nullptr || labelEditActive) return;
+		if (tree == nullptr || labelEditActive || remoteTree) return;
 		for (auto& [id, node] : nodes) {
 			(void)id;
 			// The item-less workspace root is always disclosed: its children are the
@@ -1890,7 +2785,13 @@ struct CExplorerTool::Impl {
 				if (node.isWorkspaceRoot) QueueEnumeration(node, true);
 				continue;
 			}
-			if (TreeView_GetItemState(tree, node.item, TVIS_EXPANDED) & TVIS_EXPANDED) QueueEnumeration(node, true);
+			// A TreeView can clear TVIS_EXPANDED when its last child (including
+			// the initial placeholder) is removed. An empty workspace folder
+			// must still pick up its first file from the directory watcher.
+			if ((TreeView_GetItemState(tree, node.item, TVIS_EXPANDED) & TVIS_EXPANDED)
+				|| (node.isWorkspaceRoot && TreeView_GetChild(tree, node.item) == nullptr)) {
+				QueueEnumeration(node, true);
+			}
 		}
 	}
 
@@ -1907,11 +2808,41 @@ struct CExplorerTool::Impl {
 	{
 		if (closed || tree == nullptr) return;
 		expandedPaths.clear();
-		// Every top-level row is a root-folder child now, so all of them collapse.
+		if (remoteTree) {
+			remoteTree->CancelReveal();
+			remoteTree->expanded.clear();
+		}
+		// Explicit workspace root rows collapse together with their descendants.
 		for (auto item = TreeView_GetRoot(tree); item != nullptr; item = TreeView_GetNextSibling(tree, item)) {
 			CollapseTreeItem(item);
 		}
 		UpdateOverlayScrollbar();
+	}
+
+	void ForgetTreeNode(std::uint64_t id)
+	{
+		if (!remoteTree) {
+			nodes.erase(id);
+			return;
+		}
+		if (const auto* node = FindNode(id)) {
+			remoteTree->expanded.erase(node->path);
+			if (pendingActivationPath == node->path) pendingActivationPath.clear();
+		}
+		remoteTree->CancelIfWaitingOn(id);
+		if (pendingMoreNodeId == id) pendingMoreNodeId = 0;
+		if (remoteTree->refreshing == id) remoteTree->refreshing = 0;
+		if (remoteTree->reconciling == id) {
+			remoteTree->reconciling = 0;
+			remoteTree->needsRefresh = true;
+			SetRemoteMutationNotice(STR_WORKBENCH_EXPLORER_REMOTE_CHANGED);
+		}
+		remoteTree->changed.erase(id);
+		auto removed = remoteTree->directories.extract(id);
+		nodes.erase(id);
+		if (!removed.empty() && removed.mapped().operation && remoteTree->operations.cancel) {
+			remoteTree->operations.cancel(removed.mapped().operation);
+		}
 	}
 
 	void DeleteChildNodes(HTREEITEM parent)
@@ -1921,7 +2852,7 @@ struct CExplorerTool::Impl {
 			TVITEMW info{};
 			info.mask = TVIF_PARAM;
 			info.hItem = child;
-			if (TreeView_GetItem(tree, &info) && info.lParam != 0) nodes.erase(static_cast<std::uint64_t>(info.lParam));
+			if (TreeView_GetItem(tree, &info) && info.lParam != 0) ForgetTreeNode(static_cast<std::uint64_t>(info.lParam));
 			(void)TreeView_DeleteItem(tree, child);
 		}
 	}
@@ -1933,13 +2864,13 @@ struct CExplorerTool::Impl {
 		TVITEMW info{};
 		info.mask = TVIF_PARAM;
 		info.hItem = item;
-		if (TreeView_GetItem(tree, &info) && info.lParam != 0) nodes.erase(static_cast<std::uint64_t>(info.lParam));
+		if (TreeView_GetItem(tree, &info) && info.lParam != 0) ForgetTreeNode(static_cast<std::uint64_t>(info.lParam));
 		(void)TreeView_DeleteItem(tree, item);
 	}
 
 	void ApplyResult(std::unique_ptr<WorkerResult> result)
 	{
-		if (!result || !CExplorerTool::IsCurrentGeneration(currentRootGeneration, result->rootGeneration)) return;
+		if (remoteTree || !result || !CExplorerTool::IsCurrentGeneration(currentRootGeneration, result->rootGeneration)) return;
 		auto* node = FindNode(result->nodeId);
 		if (node == nullptr || !CExplorerTool::IsCurrentGeneration(node->requestGeneration, result->requestGeneration)) return;
 		node->queued = false;
@@ -1971,7 +2902,9 @@ struct CExplorerTool::Impl {
 
 		std::set<std::uint64_t> retained;
 		bool changed = !placeholders.empty();
-		(void)::SendMessageW(tree, WM_SETREDRAW, FALSE, 0);
+		// WM_SETREDRAW(TRUE) sets WS_VISIBLE. Do not reveal a collapsed Files
+		// pane when an outstanding enumeration completes in the background.
+		if (filesPaneExpanded) (void)::SendMessageW(tree, WM_SETREDRAW, FALSE, 0);
 		HTREEITEM insertAfter = TVI_FIRST;
 		for (auto& entry : result->entries) {
 			const auto found = existing.find(entry.path);
@@ -2004,7 +2937,7 @@ struct CExplorerTool::Impl {
 				changed = true;
 			}
 		}
-		(void)::SendMessageW(tree, WM_SETREDRAW, TRUE, 0);
+		if (filesPaneExpanded) (void)::SendMessageW(tree, WM_SETREDRAW, TRUE, 0);
 		if (changed) {
 			(void)::RedrawWindow(tree, nullptr, nullptr,
 				RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME | RDW_ALLCHILDREN);
@@ -2032,19 +2965,41 @@ struct CExplorerTool::Impl {
 			ExplorerFileActivationKind::Pinned);
 	}
 
-	void UpdateRoot(std::wstring newRoot)
+	void UpdateRoots(std::vector<ExplorerWorkspaceFolder> next, std::wstring name)
 	{
-		root = std::move(newRoot);
-		expandedPaths.clear();
-		currentRootGeneration = shared->rootGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
-		if (currentRootGeneration == 0) currentRootGeneration = shared->rootGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+		const bool retainTree = folders.size() > 1 && next.size() > 1;
+		folders = std::move(next);
+		workspaceName = std::move(name);
+		ResetProjection(retainTree);
+	}
+
+	void ResetProjection(bool retainTree = false)
+	{
+		if (!tree) return;
+		::KillTimer(window, kRefreshTimer);
+		pendingMoreNodeId = 0;
+		pendingActivationPath.clear();
+		pointerDownItem = pointerHoverItem = clickNotificationItem = nullptr;
+		clickNotificationItemReady = false;
+		if (headerClickArmed && ::GetCapture() == window) (void)::ReleaseCapture();
+		headerClickArmed = false;
+		armedHeaderAction = -1;
+		deferredResults.clear();
+		if (labelEditActive) (void)TreeView_EndEditLabelNow(tree, TRUE);
+		std::vector<std::wstring> paths;
+		if (!remoteTree) {
+			paths.reserve(folders.size());
+			for (const auto& folder : folders) paths.push_back(folder.path);
+		}
 		{
 			const std::lock_guard lock(shared->mutex);
-			shared->root = root;
+			currentRootGeneration = shared->rootGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+			if (currentRootGeneration == 0) currentRootGeneration = shared->rootGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+			shared->roots = std::move(paths);
 			shared->jobs.clear();
 		}
+		PopulateRoot(retainTree);
 		::SetEvent(shared->wakeEvent);
-		PopulateRoot();
 	}
 };
 
@@ -2098,7 +3053,7 @@ bool CExplorerTool::Create(HWND parent)
 	m_impl->RebuildIconImages();
 	m_impl->SetNotificationWindow(m_impl->window, true);
 	m_impl->StartWorker();
-	m_impl->UpdateRoot(m_impl->root);
+	m_impl->ResetProjection();
 	m_impl->UpdateOverlayScrollbar();
 	return true;
 }
@@ -2127,12 +3082,14 @@ void CExplorerTool::Activate()
 {
 	if (m_impl->closed) return;
 	m_impl->active = true;
+	m_impl->SyncRemoteWatch();
 	if (m_impl->tree != nullptr) ::SetFocus(m_impl->tree);
 }
 
 void CExplorerTool::Deactivate()
 {
 	m_impl->active = false;
+	m_impl->SyncRemoteWatch();
 }
 
 bool CExplorerTool::PreTranslateMessage(MSG& message)
@@ -2151,6 +3108,10 @@ bool CExplorerTool::PreTranslateMessage(MSG& message)
 	}
 	if (!m_impl->active) return false;
 	if (message.hwnd != m_impl->tree) return false;
+	if (m_impl->remoteTree && message.message == WM_KEYDOWN && (message.wParam == VK_F2 || message.wParam == VK_DELETE)) {
+		m_impl->RemoteSelectionKey(message.wParam, message.lParam);
+		return true;
+	}
 	if (message.message == WM_KEYDOWN && message.wParam == VK_RETURN) {
 		m_impl->ActivateSelectedFile();
 		return true;
@@ -2162,6 +3123,7 @@ void CExplorerTool::Close()
 {
 	if (m_impl == nullptr || m_impl->closed) return;
 	m_impl->closed = true;
+	m_impl->ReleaseRemoteTree();
 	if (m_impl->window != nullptr) ::KillTimer(m_impl->window, kRefreshTimer);
 	m_impl->SetNotificationWindow(nullptr, false);
 	m_impl->StopWorker();
@@ -2175,21 +3137,100 @@ void CExplorerTool::Close()
 
 void CExplorerTool::SetRoot(std::wstring root)
 {
-	if (m_impl->closed) return;
-	if (m_impl->window == nullptr) {
-		m_impl->root = std::move(root);
-		return;
-	}
-	if (CompareNoCase(m_impl->root, root) == 0) return;
-	m_impl->UpdateRoot(std::move(root));
+	if (m_impl->closed || IsRemote()) return;
+	if (m_impl->folders.size() == 1 && CompareNoCase(GetRoot(), root) == 0) return;
+	std::vector<ExplorerWorkspaceFolder> folders;
+	if (!root.empty()) folders.push_back({ std::move(root), {} });
+	SetWorkspaceFolders(std::move(folders));
 }
 
-const std::wstring& CExplorerTool::GetRoot() const noexcept { return m_impl->root; }
+void CExplorerTool::SetWorkspaceFolders(std::vector<ExplorerWorkspaceFolder> folders, std::wstring workspaceName)
+{
+	if (m_impl->closed || IsRemote()) return;
+	std::set<std::wstring, ExplorerPathLess> seen;
+	for (auto& folder : folders) {
+		// The caller projects one complete local workspace snapshot. Never
+		// discard only the unavailable root and promote a different default.
+		if (folder.path.empty() || !seen.insert(folder.path).second) {
+			m_impl->UpdateRoots({}, {});
+			return;
+		}
+		if (folder.displayName.empty()) folder.displayName = WorkspaceDisplayName(folder.path);
+	}
+	if (m_impl->folders == folders && m_impl->workspaceName == workspaceName) return;
+	m_impl->UpdateRoots(std::move(folders), std::move(workspaceName));
+}
+
+void CExplorerTool::SetRemoteRoot(std::wstring displayName, std::uint64_t epoch,
+	ExplorerRemoteOperations operations, FileActivationCallback activate)
+{
+	if (m_impl->closed) return;
+	const bool lostMutation = !epoch && m_impl->remoteTree && m_impl->remoteTree->mutationRequest;
+	const bool creating = lostMutation && m_impl->remoteTree->mutationLabel == STR_WORKBENCH_EXPLORER_REMOTE_CREATE_PENDING;
+	m_impl->ReleaseRemoteTree();
+	auto projection = std::make_shared<Impl::RemoteTree>();
+	projection->owner = m_impl.get();
+	projection->displayName = std::move(displayName);
+	projection->epoch = epoch;
+	projection->operations = std::move(operations);
+	projection->activate = std::move(activate);
+	m_impl->remoteTree = std::move(projection);
+	m_impl->ResetProjection();
+	if (lostMutation && m_impl->tree) m_impl->SetRemoteMutationNotice(
+		creating ? STR_WORKBENCH_EXPLORER_REMOTE_CREATE_UNKNOWN : STR_WORKBENCH_EXPLORER_REMOTE_CHANGE_UNKNOWN);
+}
+
+void CExplorerTool::ClearRemoteRoot()
+{
+	if (m_impl->closed || !IsRemote()) return;
+	m_impl->ReleaseRemoteTree();
+	m_impl->ResetProjection();
+}
+
+bool CExplorerTool::IsRemote() const noexcept { return m_impl->remoteTree != nullptr; }
+
+void CExplorerTool::RevealRemoteFile(std::uint64_t epoch, std::wstring_view path)
+{
+	const auto projection = m_impl->remoteTree;
+	if (!projection || !epoch || epoch != projection->epoch || !remote::RemoteFiles::ValidPath(path)) return;
+	if (!m_impl->workspaceRootNodeId) return;
+	projection->RequestSelection(std::wstring(path), m_impl->workspaceRootNodeId);
+	m_impl->ContinueRemoteReveal();
+}
+
+const std::wstring& CExplorerTool::GetRoot() const noexcept
+{
+	static const std::wstring empty;
+	return !IsRemote() && m_impl->folders.size() == 1 ? m_impl->folders.front().path : empty;
+}
+
+bool CExplorerTool::IsWorkspaceFolder(std::wstring_view path) const
+{
+	return m_impl->IsWorkspaceFolder(path);
+}
+
+std::wstring CExplorerTool::RelativePathLabel(std::wstring_view path) const
+{
+	if (IsRemote()) return std::wstring(path);
+	if (m_impl->folders.size() <= 1) return BuildExplorerRelativePathLabel(GetRoot(), path);
+	const ExplorerWorkspaceFolder* owner = nullptr;
+	std::wstring relative;
+	for (const auto& folder : m_impl->folders) {
+		if (owner && owner->path.size() >= folder.path.size()) continue;
+		auto candidate = BuildExplorerRelativePathLabel(folder.path, path);
+		if (candidate == path) continue;
+		owner = &folder;
+		relative = std::move(candidate);
+	}
+	if (!owner) return std::wstring(path);
+	return relative.empty() ? owner->displayName : owner->displayName + L" \u2022 " + relative;
+}
 
 void CExplorerTool::SetFilesPaneExpanded(const bool expanded)
 {
 	if (m_impl->closed || m_impl->filesPaneExpanded == expanded) return;
 	m_impl->filesPaneExpanded = expanded;
+	m_impl->SyncRemoteWatch();
 	m_impl->LayoutChildren();
 	if (m_impl->window != nullptr) ::InvalidateRect(m_impl->window, nullptr, FALSE);
 }
@@ -2256,12 +3297,61 @@ bool CExplorerTool::CreateEntryFromSelection(bool directory)
 
 void CExplorerTool::Refresh()
 {
-	if (!m_impl->closed) m_impl->QueueExpandedNodes();
+	if (m_impl->closed) return;
+	if (!IsRemote()) {
+		m_impl->QueueExpandedNodes();
+		return;
+	}
+	// Refresh must not cancel an in-flight publication. Its acknowledgement
+	// schedules a bounded reconciliation of the affected directory.
+	if (m_impl->remoteTree->mutationRequest) return;
+	// Cursors are single-use and bound to a particular snapshot. Refresh
+	// restarts at its first page, keeping exact-case expansion and selection
+	// where the corresponding rows reappear.
+	auto next = std::make_shared<Impl::RemoteTree>();
+	const auto& previous = m_impl->remoteTree;
+	next->owner = m_impl.get();
+	next->displayName = previous->displayName;
+	next->epoch = previous->epoch;
+	next->operations = previous->operations;
+	next->activate = previous->activate;
+	next->expanded = previous->expanded;
+	if (m_impl->tree) {
+		if (auto* selected = m_impl->FindNodeByItem(TreeView_GetSelection(m_impl->tree))) {
+			next->RequestSelection(selected->path);
+		}
+	}
+	m_impl->ReleaseRemoteTree();
+	m_impl->remoteTree = std::move(next);
+	m_impl->ResetProjection();
+	const auto projection = m_impl->remoteTree;
+	if (projection && projection->epoch && projection->operations.inspectUnconfirmed) {
+		projection->operations.inspectUnconfirmed([weak = std::weak_ptr(projection)](remote::RemoteFileResult reply) {
+			const auto current = weak.lock();
+			if (current && current->owner && !reply.Succeeded()) {
+				current->owner->SetRemoteMutationNotice(STR_WORKBENCH_EXPLORER_REMOTE_CHANGE_UNKNOWN);
+			}
+		});
+	}
 }
 
 void CExplorerTool::RefreshStrings()
 {
 	if (m_impl->closed) return;
+	if (IsRemote()) {
+		if (m_impl->remoteTree->mutationNotice) {
+			m_impl->SetRemoteLabel(nullptr, m_impl->remoteTree->mutationNotice, m_impl->remoteTree->mutationLabel);
+		}
+		if (m_impl->remoteTree->watchWarning) {
+			m_impl->SetRemoteLabel(nullptr, m_impl->remoteTree->watchWarning, STR_WORKBENCH_EXPLORER_REMOTE_WATCH_UNAVAILABLE);
+		}
+		for (auto& [id, directory] : m_impl->remoteTree->directories) {
+			const auto* parent = m_impl->FindNode(id);
+			if (!parent) continue;
+			if (directory.status) m_impl->SetRemoteLabel(parent->item, directory.status, directory.statusLabel);
+			if (directory.warning) m_impl->SetRemoteLabel(parent->item, directory.warning, directory.warningLabel);
+		}
+	}
 	m_impl->LayoutChildren();
 	if (m_impl->window != nullptr) ::InvalidateRect(m_impl->window, nullptr, FALSE);
 }
@@ -2379,6 +3469,10 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 	if (tool == nullptr || tool->m_impl == nullptr) return ::DefWindowProcW(window, message, wParam, lParam);
 	auto& impl = *tool->m_impl;
 	switch (message) {
+	case WM_SHOWWINDOW:
+		impl.viewVisible = wParam != FALSE;
+		impl.SyncRemoteWatch();
+		break;
 	case WM_SIZE:
 		impl.LayoutChildren();
 		(void)::RedrawWindow(window, nullptr, nullptr,
@@ -2392,7 +3486,7 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 			impl.hoveredHeaderAction = -1;
 			::InvalidateRect(window, nullptr, FALSE);
 		}
-		if (impl.root.empty() && impl.filesPaneExpanded) {
+		if (!impl.HasRoot() && impl.filesPaneExpanded) {
 			impl.UpdateEmptyStateHover(point);
 			if (impl.hoveredWelcomeBlock != 0 && !impl.trackingHeaderMouseLeave) {
 				TRACKMOUSEEVENT tracking{ sizeof(tracking), TME_LEAVE, window, 0 };
@@ -2435,7 +3529,7 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 			}
 			return 0;
 		}
-		if (impl.root.empty() && impl.filesPaneExpanded) {
+		if (!impl.HasRoot() && impl.filesPaneExpanded) {
 			for (std::size_t index = 0; index < impl.welcomeBlocks.size(); ++index) {
 				if (impl.welcomeBlocks[index].kind != ExplorerWelcomeBlockKind::Action
 					|| !::PtInRect(&impl.welcomeBlockRects[index], point)) continue;
@@ -2462,7 +3556,7 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 		POINT point{};
 		if (::GetCursorPos(&point) && ::ScreenToClient(window, &point)
 			&& (impl.HeaderActionAt(point) >= 0
-			|| (impl.root.empty() && impl.WelcomeActionAt(point) != 0))) {
+			|| (!impl.HasRoot() && impl.WelcomeActionAt(point) != 0))) {
 			::SetCursor(::LoadCursor(nullptr, IDC_HAND));
 			return TRUE;
 		}
@@ -2511,6 +3605,9 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 			return 0;
 		}
 		break;
+	case kRevealRemoteMessage:
+		impl.ContinueRemoteReveal();
+		return 0;
 	case kActivateFileMessage:
 		impl.DispatchQueuedFileActivation();
 		return 0;
@@ -2547,7 +3644,14 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 			const bool expanded = (expanding->action & TVE_EXPAND) != 0;
 			auto* node = impl.FindNode(static_cast<std::uint64_t>(expanding->itemNew.lParam));
 			if (node != nullptr) {
-				if (expanded) {
+				if (impl.remoteTree) {
+					if (expanded) impl.remoteTree->expanded.insert(node->path);
+					else {
+						impl.remoteTree->CancelReveal();
+						impl.remoteTree->expanded.erase(node->path);
+					}
+					impl.SyncRemoteWatch();
+				} else if (expanded) {
 					impl.expandedPaths.insert(node->path);
 				} else {
 					impl.expandedPaths.erase(node->path);
@@ -2560,8 +3664,9 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 		}
 		if (notification->code == TVN_SELCHANGEDW) {
 			const auto* changed = reinterpret_cast<const NMTREEVIEWW*>(lParam);
+			if (impl.remoteTree && changed->action != TVC_UNKNOWN) impl.remoteTree->RequestSelection({});
 			if (changed->action == TVC_BYKEYBOARD) {
-				impl.QueueFileActivation(changed->itemNew.hItem, ExplorerFileActivationKind::Preview);
+				impl.QueueFileActivation(changed->itemNew.hItem, ExplorerFileActivationKind::Preview, false);
 			}
 			return 0;
 		}

@@ -78,10 +78,10 @@ NormalizedText ExtractRow( const TerminalRow& row, bool preserveTrailingSpaces )
 	// Under joinWrappedLines a wrapped row contributes up to its last
 	// written cell (R5): the unwritten gap it leaves does not join.
 	const auto end = preserveTrailingSpaces && row.wrapped
-		? TerminalRowWrittenEnd(row) : row.cells.size();
+		? TerminalRowWrittenEnd(row) : row.Columns();
 	result.value.reserve(end);
 	for( std::size_t column = 0; column < end; ++column ) {
-		const auto& cell = row.cells[column];
+		const auto& cell = row.CellAt(column);
 		if( cell.continuation ) continue;
 		if( cell.length == 0 ) {
 			result.value.push_back(u' ');

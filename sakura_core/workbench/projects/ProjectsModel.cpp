@@ -6,6 +6,7 @@
 #include "StdAfx.h"
 
 #include "workbench/projects/ProjectsModel.h"
+#include "workbench/projects/RemoteProjectCatalogIdentity.h"
 
 #include <algorithm>
 #include <cwctype>
@@ -94,6 +95,14 @@ std::wstring WorktreeDescription(const agent::AgentWorktreeRow& worktree,
 
 std::wstring ProjectDisplayName(const ProjectEntry& project)
 {
+	if (project.remoteIdentity) {
+		const auto& path = project.uri.Path();
+		auto name = path == L"/" ? path : path.substr(path.rfind(L'/') + 1);
+		constexpr std::wstring_view extension = L".code-workspace";
+		if (project.kind == EProjectKind::Workspace && name.size() > extension.size()
+			&& name.ends_with(extension)) name.resize(name.size() - extension.size());
+		return project_catalog::RemoteLabel(project.label.value_or(name), *project.remoteIdentity);
+	}
 	if (project.label) return *project.label;
 	if (const auto path = project.uri.ToWindowsPath(); path.value) {
 		std::filesystem::path native(*path.value);
@@ -255,6 +264,19 @@ ProjectBranchDiscoveryPlan PlanProjectBranchDiscovery(
 	return result;
 }
 
+std::optional<std::size_t> CurrentProjectIndex(const std::span<const ProjectEntry> projects,
+	const config::WorkspaceContextSnapshot& workspace,
+	const std::optional<remote::RemoteProjectIdentity>& connectedRemote)
+{
+	for (std::size_t index = 0; index < projects.size(); ++index) {
+		const auto& project = projects[index];
+		if (connectedRemote || project.remoteIdentity) {
+			if (connectedRemote == project.remoteIdentity) return index;
+		} else if (IsCurrentProject(project, workspace)) return index;
+	}
+	return std::nullopt;
+}
+
 ProjectsProjection ProjectProjects(
 	const std::span<const ProjectEntry> projects,
 	const config::WorkspaceContextSnapshot& workspace,
@@ -266,31 +288,32 @@ ProjectsProjection ProjectProjects(
 	const ProjectsTexts& texts,
 	const std::span<const ProjectAgentEntry> agents,
 	const std::wstring_view preferredAgentIdentity,
-	const std::optional<std::size_t> preferredProjectIndex)
+	const std::optional<std::size_t> preferredProjectIndex,
+	const std::optional<remote::RemoteProjectIdentity>& connectedRemote)
 {
 	ProjectsProjection result;
-	for (std::size_t index = 0; index < projects.size(); ++index) {
-		if (IsCurrentProject(projects[index], workspace)) {
-			result.currentProjectIndex = index;
-			break;
-		}
-	}
+	result.currentProjectIndex = CurrentProjectIndex(projects, workspace, connectedRemote);
 	result.rows.reserve(projects.size() + (worktrees ? worktrees->rows.size() + 1U : 0U)
 		+ (result.currentProjectIndex ? agents.size() : 0U));
 	for (std::size_t projectIndex = 0; projectIndex < projects.size(); ++projectIndex) {
 		const bool current = result.currentProjectIndex
 			&& *result.currentProjectIndex == projectIndex;
+		const bool isRemote = projects[projectIndex].remoteIdentity.has_value();
 		const auto projectName = ProjectDisplayName(projects[projectIndex]);
+		std::wstring trailing;
+		if (isRemote) {
+			if (!current) trailing = texts.disconnected;
+		} else if (projectIndex < branchSummaries.size()) trailing = branchSummaries[projectIndex].label;
 		result.rows.push_back({
 			.kind = EProjectsRowKind::Project,
 			.projectIndex = projectIndex,
 			.label = projectName,
 			.description = ProjectDescription(projects[projectIndex], current, texts),
-			.trailing = projectIndex < branchSummaries.size()
-				? branchSummaries[projectIndex].label : std::wstring{},
+			.trailing = std::move(trailing),
 			.currentProject = current,
 		});
-		if (!current) continue;
+		// The worktrees and agents supplied by this provider are local.
+		if (!current || isRemote) continue;
 
 		bool currentWorktreeEmitted = false;
 		std::size_t currentWorktree = 0;

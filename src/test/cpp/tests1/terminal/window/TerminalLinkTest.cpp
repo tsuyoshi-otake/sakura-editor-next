@@ -31,6 +31,34 @@ TEST(TerminalLink, DetectsExactHttpTargetsAndExcludesSurroundingPunctuation)
 	EXPECT_FALSE(terminal::DetectTerminalWebLink(model, { 0, 1 }));
 }
 
+TEST(TerminalLink, RemoteLocalhostRequiresAnExplicitLiveForwardingLease)
+{
+	const terminal::TerminalRemotePortResolver resolve = [](std::uint16_t port) {
+		return port == 3000 ? std::optional<std::uint16_t>(47001) : std::nullopt;
+	};
+	using terminal::ResolveRemoteTerminalWebLink;
+	EXPECT_EQ(ResolveRemoteTerminalWebLink(L"http://localhost:3000/path?q=1#key", resolve),
+		L"http://127.0.0.1:47001/path?q=1#key");
+	EXPECT_EQ(ResolveRemoteTerminalWebLink(L"HTTPS://LOCALHOST.:3000", resolve), L"HTTPS://127.0.0.1:47001");
+	EXPECT_EQ(ResolveRemoteTerminalWebLink(L"http://127.0.0.1:3000", resolve), L"http://127.0.0.1:47001");
+	EXPECT_FALSE(ResolveRemoteTerminalWebLink(L"http://localhost:3000", {}));
+	EXPECT_FALSE(ResolveRemoteTerminalWebLink(L"http://localhost:3001", resolve));
+	EXPECT_EQ(ResolveRemoteTerminalWebLink(L"https://example.com/a?x=1", {}), L"https://example.com/a?x=1");
+	EXPECT_EQ(ResolveRemoteTerminalWebLink(L"http://192.0.2.3:80", {}), L"http://192.0.2.3:80");
+}
+
+TEST(TerminalLink, RemoteAmbiguousHostsNeverReachTheWindowsBrowser)
+{
+	for( const auto* uri : {
+		L"http://127.1", L"http://127.0.0.2", L"http://2130706433", L"http://0x7f000001",
+		L"http://0177.0.0.1", L"http://0.0.0.0", L"http://[::1]:3000", L"http://[::ffff:7f00:1]",
+		L"http://test.localhost", L"http://name@localhost", L"http://%6cocalhost", L"http://localhost:0",
+		L"http://localhost:65536", L"http://localhost:3000:3000", L"file:///tmp/test",
+	}) {
+		EXPECT_FALSE(terminal::ResolveRemoteTerminalWebLink(uri, [](std::uint16_t) { return std::uint16_t{ 42001 }; }));
+	}
+}
+
 TEST(TerminalLink, JoinsSoftWrapsIncludingScrollback)
 {
 	terminal::TerminalModel model(12, 2);

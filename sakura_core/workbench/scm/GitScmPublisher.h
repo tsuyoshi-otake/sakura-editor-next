@@ -14,6 +14,7 @@
 #include "workbench/scm/SourceControlService.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -198,9 +199,14 @@ struct GitPublication final {
 };
 
 //!
+//! A read-only provider resolves the empty string to its root, and each
+//! relative Git path to its native resource URI. It has no local commands,
+//! stage operands or commit input. An unresolved path rejects the publication.
+using GitReadOnlyUriResolver = std::function<std::optional<platform::uri::Uri>(std::wstring_view)>;
+
 //! @brief Build the provider snapshot for one repository. Pure; touches no service.
 //!
-//! `repositoryRoot` must be an absolute Windows path. The provider `label` is
+//! Without a resolver, `repositoryRoot` must be an absolute Windows path. The provider `label` is
 //! the source-control system's own name, `Git`; the repository's directory name
 //! is the provider `name`, which is what the repository row renders.
 //!
@@ -209,7 +215,8 @@ struct GitPublication final {
 	std::wstring_view repositoryRoot,
 	const GitScmState& state,
 	EUntrackedChangesPolicy policy = EUntrackedChangesPolicy::Mixed,
-	const GitDiffTextResolver& text = {});
+	const GitDiffTextResolver& text = {},
+	const GitReadOnlyUriResolver& readOnly = {});
 
 //!
 //! @brief Every row of the publication above, as a stage/discard command operand.
@@ -285,7 +292,7 @@ public:
 	//! Create or refresh the provider. `NotApplicable` when there is no service.
 	[[nodiscard]] EScmOperationStatus Publish(std::wstring_view repositoryRoot, const GitScmState& state,
 		EUntrackedChangesPolicy policy = EUntrackedChangesPolicy::Mixed,
-		const GitDiffTextResolver& text = {});
+		const GitDiffTextResolver& text = {}, const GitReadOnlyUriResolver& readOnly = {});
 
 	//! Remove the provider. Idempotent, and safe when nothing was ever published.
 	[[nodiscard]] EScmOperationStatus Retract();

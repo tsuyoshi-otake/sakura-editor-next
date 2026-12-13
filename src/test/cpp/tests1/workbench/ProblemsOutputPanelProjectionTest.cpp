@@ -238,6 +238,25 @@ TEST(ProblemsOutputPanelProjection, AppliesSeverityActiveFileAndTextFiltersLikeU
 	EXPECT_EQ(L"two.txt", patternFiltered.resources[0].name);
 }
 
+TEST(ProblemsOutputPanelProjection, RemoteResourceKeepsExactAuthorityAndPosixBasename)
+{
+	const auto resource = Uri(L"vscode-remote://ssh-remote+Build/Proj/a%5Cb%23c.cpp");
+	workbench::problems::ProblemsSnapshot snapshot;
+	snapshot.resources = {
+		{ resource, {}, { Marker(2, 4, 2, 5, workbench::problems::EMarkerSeverity::Error, "missing", "gcc") } },
+	};
+	const auto panel = workbench::win32::ProjectProblemsPanel(snapshot);
+	workbench::win32::ProblemsViewFilterState active;
+	active.activeFileOnly = true;
+	const auto tree = workbench::win32::ProjectProblemsViewTree(panel, active, resource.ToString());
+	ASSERT_EQ(1U, tree.resources.size());
+	EXPECT_EQ(resource.ToString(), tree.resources.front().resourceUri);
+	EXPECT_EQ(L"a\\b#c.cpp", tree.resources.front().name);
+	EXPECT_EQ(L"/Proj", tree.resources.front().description);
+	const auto other = Uri(L"vscode-remote://ssh-remote+build/Proj/a%5Cb%23c.cpp");
+	EXPECT_EQ(0U, workbench::win32::ProjectProblemsViewTree(panel, active, other.ToString()).visibleMarkers);
+}
+
 TEST(ProblemsOutputPanelProjection, SelectsTheUpstreamEmptyState)
 {
 	workbench::problems::ProblemsSnapshot empty;

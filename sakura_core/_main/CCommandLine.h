@@ -78,6 +78,7 @@ public:
 	bool IsSetWorkspaceFolder() const noexcept { return m_bSetWorkspaceFolder; }
 	bool IsSetWorkspaceConfig() const noexcept { return m_bSetWorkspaceConfig; }
 	bool IsExplorerPreview() const noexcept { return m_bExplorerPreview; }
+	bool IsNewUntitled() const noexcept { return m_bNewUntitled; }
 	bool IsParsed() const noexcept { return m_bParsed; }
 	void SetProfileName(LPCWSTR s){
 		m_bSetProfile = true;
@@ -108,6 +109,7 @@ private:
 	bool		m_bSetWorkspaceFolder;
 	bool		m_bSetWorkspaceConfig;
 	bool		m_bExplorerPreview;
+	bool		m_bNewUntitled = false;
 	bool		m_bParsed;
 	EditInfo	m_fi;				//!
 	GrepInfo	m_gi;				//!

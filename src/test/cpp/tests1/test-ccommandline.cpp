@@ -252,6 +252,19 @@ TEST(CCommandLine, ParseWorkspaceConfig)
 #undef TESTLOCAL_WORKSPACE_CONFIG
 }
 
+TEST(CCommandLine, ExplicitNewTextFileIsDistinctFromOrdinaryEmptyStartup)
+{
+	{
+		CCommandLine empty;
+		empty.ParseCommandLine(L"-GROUP=7", false);
+		EXPECT_FALSE(empty.IsNewUntitled());
+	}
+	CCommandLine requested;
+	requested.ParseCommandLine(L"-GROUP=7 -NEWUNTITLED", false);
+	EXPECT_TRUE(requested.IsNewUntitled());
+	EXPECT_EQ(7, requested.GetGroupId());
+}
+
 TEST(CCommandLine, ParseExplorerPreview)
 {
 	CCommandLine cCommandLine;

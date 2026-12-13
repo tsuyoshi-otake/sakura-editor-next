@@ -130,6 +130,7 @@ bool CDocFileOperation::DoLoadFlow(SLoadInfo* pLoadInfo)
 
 bool CDocFileOperation::DoLoadFlow(SLoadInfo* pLoadInfo, bool checkAlreadyCompleted)
 {
+	if (m_pcDocRef->IsRemoteDocument()) return false;
 	ELoadResult eLoadResult = LOADED_FAILURE;
 
 	try{
@@ -194,52 +195,27 @@ bool CDocFileOperation::FileLoadWithoutAutoMacro(
 }
 
 //! 同一ファイルの再オープン
-void CDocFileOperation::ReloadCurrentFile(
-	ECodeType	nCharCode		//!< [in] 文字コード種別
-)
+bool CDocFileOperation::ReloadCurrentFile(ECodeType encoding)
 {
-	//プラグイン：DocumentCloseイベント実行
-	CJackManager::getInstance()->InvokePlugins( PP_DOCUMENT_CLOSE, &GetEditWnd().GetActiveView() );
-
-	if( !fexist(m_pcDocRef->m_cDocFile.GetFilePath()) ){
-		/* ファイルが存在しない */
-		//	Jul. 26, 2003 ryoji BOMを標準設定に	// IsBomDefOn使用 2013/5/17	Uchi
-		m_pcDocRef->m_cDocFile.SetCodeSet( nCharCode,  CCodeTypeName( nCharCode ).IsBomDefOn() );
-		// カーソル位置表示を更新する	// 2008.07.22 ryoji
+	auto& file = m_pcDocRef->m_cDocFile;
+	// An unsaved new file has no bytes to reload. Preserve the legacy
+	// encoding selection, but never treat a vanished saved file as new.
+	if (file.IsFileTimeZero() && !fexist(file.GetFilePath())) {
+		file.SetCodeSet(encoding, CCodeTypeName(encoding).IsBomDefOn());
 		GetEditWnd().GetActiveView().GetCaret().ShowCaretPosInfo();
-		return;
+		return true;
 	}
 
-	//カーソル位置保存
-	CLayoutPoint	ptCaretPosXY = GetEditWnd().GetActiveView().GetCaret().GetCaretLayoutPos();
+	const auto revision = m_pcDocRef->m_cDocLineMgr.GetTextRevision();
+	const std::wstring path = file.GetFilePath();
+	auto& window = GetEditWnd();
+	CJackManager::getInstance()->InvokePlugins(PP_DOCUMENT_CLOSE, &window.GetActiveView());
+	if (revision != m_pcDocRef->m_cDocLineMgr.GetTextRevision() || path != file.GetFilePath() ||
+		!window.ReopenWorkingCopy(encoding)) return false;
 
-	//ロード
-	SLoadInfo sLoadInfo;
-	sLoadInfo.cFilePath=m_pcDocRef->m_cDocFile.GetFilePath();
-	sLoadInfo.eCharCode=nCharCode;
-	sLoadInfo.bViewMode=CAppMode::getInstance()->IsViewMode(); // 2014.06.13 IsEditable->IsViewModeに戻す。かわりに bForceNoMsgを追加
-	sLoadInfo.bWritableNoMsg = !m_pcDocRef->IsEditable(); // すでに編集できない状態ならファイルロックのメッセージを表示しない
-	sLoadInfo.bRequestReload=true;
-	bool bRet = this->DoLoadFlow(&sLoadInfo);
-
-	// カーソル位置復元 (※ここではオプションのカーソル位置復元（＝改行単位）が指定されていない場合でも復元する)
-	// 2007.08.23 ryoji 表示領域復元
-	if( ptCaretPosXY.GetY2() < m_pcDocRef->m_cLayoutMgr.GetLineCount() ){
-		CLayoutInt nViewTopLine = GetEditWnd().GetActiveView().GetTextArea().GetViewTopLine();	/* 表示域の一番上の行(0開始) */
-		CLayoutInt nViewLeftCol = GetEditWnd().GetActiveView().GetTextArea().GetViewLeftCol();	/* 表示域の一番左の桁(0開始) */
-		GetEditWnd().GetActiveView().GetTextArea().SetViewTopLine(nViewTopLine);
-		GetEditWnd().GetActiveView().GetTextArea().SetViewLeftCol(nViewLeftCol);
-	}
-	GetEditWnd().GetActiveView().GetCaret().MoveCursorProperly( ptCaretPosXY, true );	// 2007.08.23 ryoji MoveCursor()->MoveCursorProperly()
-	GetEditWnd().GetActiveView().GetCaret().m_nCaretPosX_Prev = GetEditWnd().GetActiveView().GetCaret().GetCaretLayoutPos().GetX2();
-
-	// 2006.09.01 ryoji オープン後自動実行マクロを実行する
-	if( bRet ){
-		m_pcDocRef->RunAutoMacro( GetDllShareData().m_Common.m_sMacro.m_nMacroOnOpened );
-
-		//プラグイン：DocumentOpenイベント実行
-		CJackManager::getInstance()->InvokePlugins( PP_DOCUMENT_OPEN, &GetEditWnd().GetActiveView() );
-	}
+	m_pcDocRef->RunAutoMacro( GetDllShareData().m_Common.m_sMacro.m_nMacroOnOpened );
+	CJackManager::getInstance()->InvokePlugins(PP_DOCUMENT_OPEN, &window.GetActiveView());
+	return true;
 }
 
 // -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- //
@@ -345,6 +321,7 @@ bool CDocFileOperation::DoSaveFlow(SSaveInfo* pSaveInfo)
 {
 	ESaveResult eSaveResult = SAVED_FAILURE;
 	m_lastSaveResult = EDocFileOperationResult::Failed;
+	if (m_pcDocRef->IsRemoteDocument()) return false;
 
 	try{
 		//オプション：無変更でも上書きするか
@@ -445,6 +422,7 @@ bool CDocFileOperation::FileSave()
 bool CDocFileOperation::FileSaveAs( const WCHAR* filename,ECodeType eCodeType, EEolType eEolType, bool bDialog )
 {
 	m_lastSaveResult = EDocFileOperationResult::Failed;
+	if (m_pcDocRef->IsRemoteDocument()) return false;
 	//セーブ情報
 	SSaveInfo sSaveInfo;
 	m_pcDocRef->GetSaveInfo(&sSaveInfo);

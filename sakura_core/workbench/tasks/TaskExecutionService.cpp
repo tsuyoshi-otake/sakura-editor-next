@@ -9,10 +9,13 @@
 
 #include "workbench/tasks/TaskExecutionService.h"
 
+#include "remote/identity/RemoteIdentity.h"
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -47,6 +50,7 @@ bool IsValidStartDefinition(const TaskExecutionStartRequest& request) noexcept
 	const auto& definition = request.definition;
 	if (!definition.IsRunnable() || !IsBoundedText(definition.label, kMaximumTaskLabelCharacters)
 		|| !IsBoundedText(definition.command) || definition.arguments.size() > kMaximumTaskArguments
+		|| definition.environment.size() > 64
 		|| (definition.workingDirectory && !IsBoundedText(*definition.workingDirectory))
 		|| request.initialSize.columns == 0 || request.initialSize.rows == 0
 		|| request.initialSize.columns > kMaximumTerminalColumns || request.initialSize.rows > kMaximumTerminalRows) return false;
@@ -58,7 +62,125 @@ bool IsValidStartDefinition(const TaskExecutionStartRequest& request) noexcept
 		if (!IsBoundedArgument(argument) || argument.size() > kMaximumTaskPayloadCharacters - total) return false;
 		total += argument.size();
 	}
+	for (const auto& [name, value] : definition.environment) {
+		if (!IsBoundedText(name, 128) || name.find(L'=') != std::wstring::npos
+			|| value.size() > 16 * 1024 || value.find(L'\0') != std::wstring::npos) return false;
+		total += name.size() + value.size();
+	}
 	return total <= kMaximumTaskPayloadCharacters;
+}
+
+bool IsLinuxPath(std::wstring_view path) noexcept
+{
+	return remote::IsRemoteWorkspaceValid(path) && path.find(L'\\') == path.npos &&
+		std::none_of(path.begin(), path.end(), [](wchar_t c) { return c >= 0x80 && c <= 0x9f; });
+}
+
+bool ResolveLinuxDirectory(const std::wstring& folder, std::wstring& directory)
+{
+	// Lexical POSIX operations only. The Linux backend validates traversal
+	// and symlinks again at execution time.
+	if (!directory.starts_with(L'/')) {
+		std::wstring_view relative = directory;
+		while (relative.starts_with(L"./")) relative.remove_prefix(2);
+		if (relative == L"." || relative.empty()) directory = folder;
+		else directory = folder + (folder == L"/" ? L"" : L"/") + std::wstring(relative);
+	}
+	return IsLinuxPath(directory) && directory.starts_with(folder) &&
+		(folder == L"/" || directory.size() == folder.size() || directory[folder.size()] == L'/');
+}
+
+// Resolve exactly once, against the artifact's own folder. Text inserted from
+// the filesystem must never be reparsed as a template or executable script.
+bool PrepareTaskLaunch(const TaskExecutionStartRequest& request, TaskTerminalLaunchRequest& launch)
+{
+	const auto& definition = request.definition;
+	std::wstring folder;
+	const bool linuxSource = definition.sourceUri && definition.sourceUri->Scheme() == L"vscode-remote";
+	const bool linuxFolder = definition.folderUri && definition.folderUri->Scheme() == L"vscode-remote";
+	if (linuxSource || linuxFolder) {
+		if (!linuxSource || !linuxFolder) return false;
+		const auto& source = *definition.sourceUri;
+		const auto& root = *definition.folderUri;
+		launch.remoteScope = TaskRemoteScope{ root, definition.generation };
+		if (!launch.remoteScope->IsValid() || !source.HasAuthority() || source.Query() || source.Fragment() ||
+			source.Authority() != root.Authority()) return false;
+		folder = root.Path();
+		const auto expected = folder + (folder == L"/" ? L".vscode/tasks.json" : L"/.vscode/tasks.json");
+		if (source.Path() != expected) return false;
+	}
+	else if (definition.folderUri) {
+		auto path = definition.folderUri->ToWindowsPath();
+		if (!path || !IsBoundedText(*path.value) || !std::filesystem::path(*path.value).is_absolute()) return false;
+		folder = std::move(*path.value);
+	}
+	constexpr std::wstring_view placeholder = L"${workspaceFolder}";
+	std::size_t total = definition.label.size();
+	const auto expand = [&](std::wstring_view input, std::wstring& result, std::size_t maximum = 4096) {
+		while (true) {
+			const auto pos = input.find(L"${");
+			if (pos == std::wstring_view::npos) break;
+			if (folder.empty() || !input.substr(pos).starts_with(placeholder)
+				|| result.size() + pos + folder.size() > maximum) return false;
+			result.append(input.substr(0, pos)).append(folder);
+			input.remove_prefix(pos + placeholder.size());
+			if (linuxFolder && folder == L"/" && input.starts_with(L'/')) input.remove_prefix(1);
+		}
+		if (result.size() + input.size() > maximum) return false;
+		result.append(input);
+		total += result.size();
+		return total <= kMaximumTaskPayloadCharacters;
+	};
+	launch.executionKind = definition.executionKind;
+	auto& options = launch.terminalLaunchOptions;
+	options.initialSize = request.initialSize;
+	if (definition.workingDirectory) {
+		if (!expand(*definition.workingDirectory, options.workingDirectory)) return false;
+		if (linuxFolder) {
+			total -= options.workingDirectory.size();
+			if (!ResolveLinuxDirectory(folder, options.workingDirectory)) return false;
+			total += options.workingDirectory.size();
+		}
+		else {
+			const std::filesystem::path directory(options.workingDirectory);
+			if (directory.is_relative()) {
+				if (folder.empty() || directory.has_root_path()) return false;
+				total -= options.workingDirectory.size();
+				options.workingDirectory = (std::filesystem::path(folder) / directory).lexically_normal().native();
+				if (!IsBoundedText(options.workingDirectory)) return false;
+				total += options.workingDirectory.size();
+			}
+		}
+	}
+	else {
+		options.workingDirectory = folder;
+		total += folder.size();
+	}
+	const bool shell = launch.executionKind == ETaskExecutionKind::Shell;
+	if (shell && definition.command.find(placeholder) != std::wstring::npos) {
+		// Only support the executable form. Substituting user-controlled paths
+		// into arbitrary shell source would require a shell-specific parser.
+		if (!definition.command.starts_with(placeholder) || definition.command.size() <= placeholder.size()
+			|| (definition.command[placeholder.size()] != L'/' &&
+				(linuxFolder || definition.command[placeholder.size()] != L'\\'))) return false;
+		launch.shellCommandIsPath = true;
+	}
+	if (!expand(definition.command, shell ? launch.shellCommand : options.executablePath)) return false;
+	if (linuxFolder && launch.shellCommandIsPath && !IsLinuxPath(launch.shellCommand)) return false;
+	auto& arguments = shell ? launch.shellArguments : options.arguments;
+	arguments.reserve(definition.arguments.size());
+	for (const auto& argument : definition.arguments) {
+		if (!expand(argument, arguments.emplace_back())) return false;
+	}
+	options.environmentOverrides.reserve(definition.environment.size());
+	for (const auto& [name, value] : definition.environment) {
+		if (linuxFolder && name.find(L"${") != name.npos) return false;
+		total += name.size();
+		std::wstring resolved;
+		if (!expand(value, resolved, 16 * 1024)) return false;
+		options.environmentOverrides.push_back({ name, std::move(resolved) });
+	}
+	return true;
 }
 
 std::wstring BoundedDiagnostic(std::wstring value)
@@ -93,8 +215,20 @@ std::string StartFingerprint(const TaskExecutionStartRequest& request)
 	AppendWideToken(result, request.definition.label);
 	AppendToken(result, std::to_string(static_cast<unsigned int>(request.definition.executionKind)));
 	AppendWideToken(result, request.definition.command);
+	AppendToken(result, std::to_string(request.definition.arguments.size()));
 	for (const auto& argument : request.definition.arguments) AppendWideToken(result, argument);
 	AppendWideToken(result, request.definition.workingDirectory.value_or(L""));
+	AppendWideToken(result, request.definition.folderUri ? request.definition.folderUri->ToString() : L"");
+	if (request.definition.folderUri && request.definition.folderUri->Scheme() == L"vscode-remote") {
+		AppendWideToken(result, request.definition.sourceUri->ToString());
+		AppendToken(result, std::to_string(request.definition.generation));
+		AppendToken(result, std::to_string(request.definition.revision));
+	}
+	AppendToken(result, std::to_string(request.definition.environment.size()));
+	for (const auto& [name, value] : request.definition.environment) {
+		AppendWideToken(result, name);
+		AppendWideToken(result, value);
+	}
 	AppendToken(result, std::to_string(request.initialSize.columns));
 	AppendToken(result, std::to_string(request.initialSize.rows));
 	return result;
@@ -126,11 +260,29 @@ ETaskExecutionChangeKind ChangeForState(const ETaskExecutionRunState state) noex
 
 } // namespace
 
+bool TaskRemoteScope::IsValid() const noexcept
+{
+	if (!generation || folderUri.Scheme() != L"vscode-remote" || !folderUri.HasAuthority() ||
+		folderUri.Query() || folderUri.Fragment() || !IsLinuxPath(folderUri.Path())) return false;
+	const std::wstring_view authority = folderUri.Authority();
+	constexpr std::wstring_view wsl = L"wsl+";
+	constexpr std::wstring_view ssh = L"ssh-remote+";
+	return (authority.starts_with(wsl) && remote::IsValidRemoteTarget(remote::RemoteKind::Wsl, authority.substr(wsl.size()))) ||
+		(authority.starts_with(ssh) && remote::IsValidRemoteTarget(remote::RemoteKind::Ssh, authority.substr(ssh.size())));
+}
+
+bool TaskRemoteScope::Matches(const TaskRemoteScope& other) const noexcept
+{
+	return IsValid() && other.IsValid() && generation == other.generation &&
+		folderUri.Authority() == other.folderUri.Authority() && folderUri.Path() == other.folderUri.Path();
+}
+
 struct TaskExecutionService::Impl final : std::enable_shared_from_this<Impl> {
 	enum class EStopLifecycle : std::uint8_t { Active, Stopping, Stopped };
 	struct Run final {
 		std::uint64_t id{};
-		TaskConfigurationDefinition definition;
+		std::wstring label;
+		ETaskExecutionKind executionKind{};
 		ETaskExecutionRunState state{ ETaskExecutionRunState::Starting };
 		std::uint32_t exitCode{};
 		std::wstring diagnostic;
@@ -563,6 +715,11 @@ TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStar
 		return { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::UnsupportedTask };
 	}
 	if (!IsValidStartDefinition(request)) return { ETaskExecutionOperationStatus::Rejected, ETaskExecutionOperationReason::InvalidTask };
+	TaskTerminalLaunchRequest launch;
+	if (!PrepareTaskLaunch(request, launch)) {
+		return { .status = ETaskExecutionOperationStatus::Rejected, .reason = ETaskExecutionOperationReason::UnsupportedTask,
+			.diagnostic = L"The task's folder, variables or expanded launch options could not be resolved." };
+	}
 	const auto fingerprint = StartFingerprint(request);
 	std::uint64_t runId{};
 	std::shared_ptr<ITaskExecutionSessionFactory> factory;
@@ -583,7 +740,8 @@ TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStar
 		runId = m_impl->nextRunId++;
 		Impl::Run reservedRun;
 		reservedRun.id = runId;
-		reservedRun.definition = request.definition;
+		reservedRun.label = request.definition.label;
+		reservedRun.executionKind = request.definition.executionKind;
 		reservedRun.startupInFlight = true;
 		m_impl->runs.emplace(runId, std::move(reservedRun));
 		++m_impl->activeRunCount;
@@ -748,18 +906,6 @@ TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStar
 		return startResult;
 	}
 
-	TaskTerminalLaunchRequest launch;
-	launch.executionKind = request.definition.executionKind;
-	launch.terminalLaunchOptions.workingDirectory = request.definition.workingDirectory.value_or(L"");
-	launch.terminalLaunchOptions.initialSize = request.initialSize;
-	if (request.definition.executionKind == ETaskExecutionKind::Process) {
-		launch.terminalLaunchOptions.executablePath = request.definition.command;
-		launch.terminalLaunchOptions.arguments = request.definition.arguments;
-	}
-	else {
-		launch.shellCommand = request.definition.command;
-		launch.shellArguments = request.definition.arguments;
-	}
 	TaskExecutionSessionStartResult startResult;
 	try { startResult = session->Start(launch); }
 	catch (...) { startResult = TaskExecutionSessionStartResult::Failure(0, L"task session start threw an exception"); }
@@ -784,7 +930,8 @@ TaskExecutionOperationResult TaskExecutionService::Start(const TaskExecutionStar
 		std::lock_guard lock(m_impl->mutex);
 		result = { startResult.succeeded ? ETaskExecutionOperationStatus::Started : ETaskExecutionOperationStatus::Rejected,
 			startResult.succeeded ? ETaskExecutionOperationReason::None : ETaskExecutionOperationReason::SessionStartFailed,
-			m_impl->revision, runId, startResult.errorCode, BoundedDiagnostic(startResult.diagnostic) };
+			m_impl->revision, runId, startResult.errorCode, BoundedDiagnostic(startResult.diagnostic),
+			startResult.terminalInstanceId };
 		m_impl->RememberLocked(request.operation.operationId, fingerprint, result);
 		if (const auto found = m_impl->runs.find(runId); found != m_impl->runs.end()
 			&& found->second.state == ETaskExecutionRunState::Failed && !found->second.closingOperationId.empty()) {
@@ -1019,7 +1166,7 @@ TaskExecutionServiceSnapshot TaskExecutionService::Snapshot() const
 	std::lock_guard lock(m_impl->mutex);
 	TaskExecutionServiceSnapshot snapshot { m_impl->revision, m_impl->stopped, m_impl->droppedNotificationCount, {} };
 	snapshot.runs.reserve(m_impl->runs.size());
-	for (const auto& [id, run] : m_impl->runs) snapshot.runs.push_back({ id, run.definition.label, run.definition.executionKind, run.state, run.exitCode, run.diagnostic });
+	for (const auto& [id, run] : m_impl->runs) snapshot.runs.push_back({ id, run.label, run.executionKind, run.state, run.exitCode, run.diagnostic });
 	return snapshot;
 }
 

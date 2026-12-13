@@ -3,6 +3,8 @@
 #include "StdAfx.h"
 #include "workbench/editor/SenpReadonlyEditorController.h"
 #include "workbench/editor/EditorCommandIds.h"
+#include "workbench/editor/CDiffSurface.h"
+#include "workbench/editor/SenpTextResourceView.h"
 
 #include <algorithm>
 #include <utility>
@@ -66,23 +68,100 @@ SenpReadonlyOpenResult SenpReadonlyEditorController::Open(SenpReadonlyScope scop
 	SenpReadonlySurfaceCommands commands)
 {
 	if (m_closed || m_callbackActive) return { SenpReadonlyStatus::Closed };
-	auto result = m_workbench.Open(std::move(scope), std::move(resourceId), std::move(title));
+	return BindInput(m_workbench.Open(std::move(scope), std::move(resourceId), std::move(title)),
+		Surface(surface, std::move(commands)), focus);
+}
+
+SenpReadonlyOpenResult SenpReadonlyEditorController::BindInput(SenpReadonlyOpenResult result, Surface surface, HWND focus)
+{
 	if (result.status != SenpReadonlyStatus::Succeeded && result.status != SenpReadonlyStatus::Reused)
 		return result;
-	if (const auto existing = m_surfaces.find(result.inputId); existing != m_surfaces.end())
+	if (const auto existing = m_surfaces.find(result.inputId); existing != m_surfaces.end()) {
+		// Reopening an index or HEAD URI may resolve different content. Stage
+		// the replacement first so a failed read cannot empty the active tab.
+		if (surface.m_snapshot || surface.m_diff) {
+			if (static_cast<bool>(surface.m_snapshot) != static_cast<bool>(existing->second.m_snapshot)
+				|| static_cast<bool>(surface.m_diff) != static_cast<bool>(existing->second.m_diff)
+				|| !m_switcher.Replace(result.inputId, surface.m_window, focus))
+				return { SenpReadonlyStatus::Failed };
+			existing->second = std::move(surface);
+		}
 		return result;
-	if (!m_switcher.Bind(result.inputId, surface, focus)) {
-		if (result.status == SenpReadonlyStatus::Succeeded) (void)m_workbench.Close(result.inputId);
-		return { SenpReadonlyStatus::Failed };
 	}
 	try {
-		m_surfaces.emplace(result.inputId, Surface(surface, std::move(commands)));
+		if (!m_switcher.Bind(result.inputId, surface.m_window, focus)) {
+			if (result.status == SenpReadonlyStatus::Succeeded) (void)m_workbench.Close(result.inputId);
+			return { SenpReadonlyStatus::Failed };
+		}
+		m_surfaces.emplace(result.inputId, std::move(surface));
 	} catch (...) {
 		(void)m_switcher.Unbind(result.inputId);
 		if (result.status == SenpReadonlyStatus::Succeeded) (void)m_workbench.Close(result.inputId);
 		throw;
 	}
 	return result;
+}
+
+SenpReadonlyStatus SenpReadonlyEditorController::OpenGit(HWND parent, std::wstring resourceUri, std::wstring title,
+	std::wstring_view text, const theme::ThemePalette& palette, unsigned int dpi,
+	std::function<bool(std::wstring_view)> copy)
+{
+	if (m_closed || m_callbackActive) return SenpReadonlyStatus::Closed;
+	if (title.empty() || title.size() > 512) return SenpReadonlyStatus::Invalid;
+	auto view = std::make_shared<SenpTextResourceView>(title, std::move(copy));
+	if (!view->Create(parent)) return SenpReadonlyStatus::Failed;
+	view->SetStyle(palette, dpi);
+	if (!view->LoadSnapshot(text)) return SenpReadonlyStatus::Failed;
+	Surface surface(view->Window(), {
+		.copy = [view] { return view->Copy(); },
+		.selectAll = [view] { view->SelectAll(); },
+		.showFind = [view] { view->ShowFind(true); },
+		.find = [view](bool previous) {
+			const auto status = view->FindCurrent(previous);
+			return status == SenpTextFindResult::Found || status == SenpTextFindResult::Wrapped;
+		},
+		.refreshStrings = [view] { view->RefreshStrings(); },
+	}, view);
+	return PresentGitInput(BindInput(m_workbench.OpenGit(std::move(resourceUri), std::move(title)),
+		std::move(surface), view->FocusWindow()));
+}
+
+bool SenpReadonlyEditorController::HandleGitDiffKey(std::string_view inputId, std::uint32_t key, bool extend, bool control)
+{
+	const auto found = m_surfaces.find(inputId);
+	if (found == m_surfaces.end()) return false;
+	const auto& view = found->second.m_diff;
+	return view && view->GetHwnd() == ::GetFocus() && view->HandleSelectionKey(key, extend, control);
+}
+
+SenpReadonlyStatus SenpReadonlyEditorController::OpenGitDiff(std::wstring resourceUri,
+	std::shared_ptr<CDiffSurface> view)
+{
+	if (m_closed || m_callbackActive) return SenpReadonlyStatus::Closed;
+	if (!view || !view->HasDiff() || !::IsWindow(view->GetHwnd()) || view->Title().empty()
+		|| view->Title().size() > 256) return SenpReadonlyStatus::Invalid;
+	Surface surface(view->GetHwnd(), {});
+	surface.m_diff = view;
+	return PresentGitInput(BindInput(m_workbench.OpenGit(std::move(resourceUri), view->Title()),
+		std::move(surface), view->GetHwnd()));
+}
+
+SenpReadonlyStatus SenpReadonlyEditorController::PresentGitInput(SenpReadonlyOpenResult registration)
+{
+	if (registration.status != SenpReadonlyStatus::Succeeded && registration.status != SenpReadonlyStatus::Reused)
+		return registration.status;
+	const auto shown = Show(registration.inputId);
+	if (shown != SenpReadonlyStatus::Succeeded && registration.status == SenpReadonlyStatus::Succeeded)
+		(void)Close(registration.inputId);
+	return shown;
+}
+
+void SenpReadonlyEditorController::SetGitStyle(const theme::ThemePalette& palette, unsigned int dpi)
+{
+	for (const auto& [id, surface] : m_surfaces) {
+		if (surface.m_snapshot) surface.m_snapshot->SetStyle(palette, dpi);
+		if (surface.m_diff) surface.m_diff->SetPalette(palette);
+	}
 }
 
 SenpReadonlyStatus SenpReadonlyEditorController::Show(const std::string_view inputId, const bool focus)
@@ -109,7 +188,7 @@ SenpReadonlyStatus SenpReadonlyEditorController::Revoke(const SenpReadonlyScope&
 {
 	if (m_closed || m_callbackActive) return SenpReadonlyStatus::Closed;
 	std::vector<std::string> retiring;
-	for (const auto& input : m_workbench.Inputs()) if (input.scope == scope) retiring.push_back(input.inputId);
+	for (const auto& input : m_workbench.Inputs()) if (!input.IsGit() && input.scope == scope) retiring.push_back(input.inputId);
 	auto terminal = SenpReadonlyStatus::Succeeded;
 	for (const auto& inputId : retiring) {
 		const auto status = Close(inputId);

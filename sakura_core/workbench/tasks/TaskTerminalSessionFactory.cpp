@@ -83,6 +83,10 @@ public:
 
 	TaskExecutionSessionStartResult Start(const TaskTerminalLaunchRequest& request) override
 	{
+		if (request.remoteScope) {
+			return TaskExecutionSessionStartResult::Failure(kErrorInvalidParameter,
+				L"A Linux task cannot run in a local terminal.");
+		}
 		auto shared = m_shared;
 		if (!shared) return TaskExecutionSessionStartResult::Failure(kErrorOperationAborted, L"Task terminal session is unavailable.");
 		{
@@ -99,7 +103,7 @@ public:
 
 		terminal::TerminalLaunchOptions options;
 		if (request.executionKind == ETaskExecutionKind::Process) {
-			if (!request.shellCommand.empty() || !request.shellArguments.empty() || !IsValidProcessRequest(request))
+			if (!request.shellCommand.empty() || !request.shellArguments.empty() || request.shellCommandIsPath || !IsValidProcessRequest(request))
 				return fail(kErrorInvalidParameter, L"Process task contains shell fields or invalid launch data.");
 			options = request.terminalLaunchOptions;
 		} else if (request.executionKind == ETaskExecutionKind::Shell) {
@@ -109,9 +113,11 @@ public:
 				return fail(kErrorInvalidParameter, L"Shell task contains process fields or invalid launch data.");
 			if (!shared->shellPolicy) return fail(kErrorFileNotFound, L"No task shell launch policy is available.");
 			auto resolved = shared->shellPolicy->Resolve(request.shellCommand, request.shellArguments,
-				request.terminalLaunchOptions.workingDirectory, request.terminalLaunchOptions.initialSize);
+				request.terminalLaunchOptions.workingDirectory, request.terminalLaunchOptions.initialSize, request.shellCommandIsPath);
 			if (!resolved.succeeded) return fail(resolved.errorCode, std::move(resolved.diagnostic));
 			options = std::move(resolved.options);
+			options.environmentOverrides.insert(options.environmentOverrides.end(),
+				request.terminalLaunchOptions.environmentOverrides.begin(), request.terminalLaunchOptions.environmentOverrides.end());
 		} else {
 			return fail(kErrorInvalidParameter, L"Unsupported task execution kind.");
 		}
@@ -340,7 +346,7 @@ PowerShellTaskShellLaunchPolicy::PowerShellTaskShellLaunchPolicy(terminal::ITerm
 }
 
 TaskShellLaunchResult PowerShellTaskShellLaunchPolicy::Resolve(const std::wstring_view command, const std::span<const std::wstring> arguments,
-	const std::wstring_view workingDirectory, const terminal::TerminalSize initialSize)
+	const std::wstring_view workingDirectory, const terminal::TerminalSize initialSize, const bool commandIsPath)
 {
 	if (!IsValidShellRequest(command, arguments, workingDirectory, initialSize))
 		return TaskShellLaunchResult::Failure(kErrorInvalidParameter, L"Shell task contains invalid command, argument, working-directory, or terminal-size data.");
@@ -354,7 +360,7 @@ TaskShellLaunchResult PowerShellTaskShellLaunchPolicy::Resolve(const std::wstrin
 	if (!profile || profile->path.empty() || !IsBounded(profile->path, kMaximumCommandCharacters))
 		return TaskShellLaunchResult::Failure(kErrorFileNotFound, L"No valid default PowerShell terminal profile is available.");
 
-	std::wstring script(command);
+	std::wstring script = commandIsPath ? L"& " + QuoteArgument(command) : std::wstring(command);
 	for (const auto& argument : arguments) {
 		if (script.size() >= kMaximumSerializedCommandCharacters - 1) return TaskShellLaunchResult::Failure(kErrorInvalidParameter, L"Serialized shell command is too large.");
 		script.push_back(L' ');

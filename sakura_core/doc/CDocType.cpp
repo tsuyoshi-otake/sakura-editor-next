@@ -8,6 +8,7 @@
 
 #include "StdAfx.h"
 #include "CDocType.h"
+#include <sakura/uri/UriIdentity.h>
 #include "CEditDoc.h"
 #include "CEditApp.h"
 #include "window/CEditWnd.h"
@@ -15,6 +16,45 @@
 #include "view/colors/CColorStrategy.h"
 #include "view/figures/CFigureManager.h"
 #include "env/DLLSHAREDATA.h"
+
+std::wstring CDocType::LanguageFileName() const
+{
+	if (!m_pcDocRef->IsRemoteDocument()) return m_pcDocRef->m_cDocFile.GetFilePath();
+	const auto uri = platform::uri::Uri::Parse(m_pcDocRef->GetRemoteResourceUri());
+	if (!uri || uri.value->Scheme() != L"vscode-remote") return {};
+	const auto& path = uri.value->Path();
+	return std::wstring(path.substr(path.rfind(L'/') + 1));
+}
+
+CTypeConfig CDocType::InferDocumentType() const
+{
+	const auto name = LanguageFileName();
+	if (name.empty() && m_pcDocRef->IsRemoteDocument()) return CTypeConfig(0);
+	return CDocTypeManager().GetDocumentTypeOfPath(name.c_str());
+}
+
+std::optional<EOutlineType> CDocType::ResolveOutlineType(EOutlineType requested) const
+{
+	const bool remote = m_pcDocRef->IsRemoteDocument();
+	if (requested == OUTLINE_DEFAULT) {
+		requested = m_typeConfig.m_eDefaultOutline;
+		if (requested == OUTLINE_C_CPP) return GetCLangOutlineType(LanguageFileName().c_str());
+	}
+	if (!remote) return requested;
+
+	// Only these parsers operate directly on the current document or its
+	// immutable snapshot. Unknown IDs must not fall through to a local plugin.
+	switch (requested) {
+	case OUTLINE_C_CPP: return GetCLangOutlineType(LanguageFileName().c_str());
+	case OUTLINE_C: case OUTLINE_CPP: case OUTLINE_JAVA: case OUTLINE_TEXT:
+	case OUTLINE_PLSQL: case OUTLINE_COBOL: case OUTLINE_ASM: case OUTLINE_PERL:
+	case OUTLINE_VB: case OUTLINE_WZTXT: case OUTLINE_HTML: case OUTLINE_TEX:
+	case OUTLINE_PYTHON: case OUTLINE_ERLANG: case OUTLINE_XML: case OUTLINE_BOOKMARK:
+		return requested;
+	default:
+		return std::nullopt;
+	}
+}
 
 CDocType::CDocType(CEditDoc* pcDoc)
 : m_pcDocRef(pcDoc)
@@ -31,7 +71,7 @@ void CDocType::SetDocumentType(CTypeConfig type, bool force, bool bTypeOnly )
 		m_nSettingType = type;
 		if( false == CDocTypeManager().GetTypeConfig( m_nSettingType, m_typeConfig ) ){
 			// 削除されてる/不正
-			m_nSettingType = CDocTypeManager().GetDocumentTypeOfPath(m_pcDocRef->m_cDocFile.GetFilePath());
+			m_nSettingType = InferDocumentType();
 			CDocTypeManager().GetTypeConfig( m_nSettingType, m_typeConfig );
 		}
 		if( bTypeOnly ) return;	// bTypeOnly == true は特殊ケース（一時利用）に限定
@@ -45,7 +85,7 @@ void CDocType::SetDocumentType(CTypeConfig type, bool force, bool bTypeOnly )
 		}else{
 			m_nSettingType = type;
 			if( false == CDocTypeManager().GetTypeConfig( m_nSettingType, m_typeConfig ) ){
-				m_nSettingType = CDocTypeManager().GetDocumentTypeOfPath(m_pcDocRef->m_cDocFile.GetFilePath());
+				m_nSettingType = InferDocumentType();
 				CDocTypeManager().GetTypeConfig( m_nSettingType, m_typeConfig );
 			}
 		}

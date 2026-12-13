@@ -14,6 +14,7 @@
 #include "terminal/model/TerminalReflow.h"
 #include "terminal/window/TerminalBuiltinGlyphRenderer.h"
 #include "terminal/window/TerminalClipboardPaste.h"
+#include "terminal/window/RemotePasteCapture.h"
 #include "terminal/window/TerminalColorResolver.h"
 #include "terminal/window/TerminalDWriteRenderer.h"
 #include "terminal/window/TerminalDragDrop.h"
@@ -56,7 +57,13 @@ constexpr wchar_t kTerminalWindowClass[] = L"SakuraNativeTerminalWindow";
 constexpr unsigned int kDefaultDpi = 96;
 constexpr UINT_PTR kInputRetryTimer = 0x5345;
 constexpr UINT kInputRetryMilliseconds = 30;
-constexpr UINT kNativeFrameReadyMessage = WM_APP + 0x5346;
+constexpr UINT_PTR kRemoteCaptureTimer = 0x5348;
+constexpr UINT kRemoteCaptureMilliseconds = 30;
+// Keep private wakes in the application message range. Registered messages
+// (0xC000 and above) can be claimed by other window components.
+constexpr UINT kNativeFrameReadyMessage = WM_APP + 0x1346;
+constexpr UINT kCommitTerminalPaintMessage = WM_APP + 0x1348;
+static_assert(kCommitTerminalPaintMessage < 0xC000);
 constexpr std::size_t kPendingInteractiveInputLimit = CTerminalSession::kInputLimitBytes;
 constexpr std::size_t kTerminalFallbackFontCount = 5;
 constexpr WORD kMissingGlyph = 0xffff;
@@ -446,6 +453,14 @@ private:
 	ResizeSink resizeSink;
 	FocusSink focusSink;
 	LinkOpener linkOpener;
+	std::function<bool(TerminalRemotePaste)> remoteFilePaste;
+	std::function<void()> remoteInputFence;
+	RemotePasteCapture remoteCapture;
+	std::uint64_t bindingRevision{};
+	std::uint64_t inputRevision{};
+	std::uint64_t nextCaptureId{};
+	std::uint64_t captureId{};
+	std::uint64_t captureRevision{};
 	std::optional<TerminalWebLink> pressedLink;
 	POINT linkPressPoint{};
 	// Ownership survives cancellation until release, so a consumed down never
@@ -509,7 +524,7 @@ public:
 	int scrollbarThumbGrabOffset{};
 	unsigned int scrollbarSuppressedButtons{};
 	bool selecting{};
-	bool selectionMoved{};
+	std::uint64_t selectionGeneration{};
 	bool caretShown{};
 	TerminalSelectionPoint selectionOrigin{};
 	TerminalSelectionPoint selectionAnchor{};
@@ -523,6 +538,11 @@ public:
 	bool closed{};
 	bool nativeFullDirty{ true };
 	RECT nativeDirtyRect{};
+	bool paintCommitPosted{};
+	// The CPU publisher is latest-only. Keep damage not yet collected by the
+	// UI bridge in subsequent compact captures so a replaced row isn't lost.
+	std::uint64_t unpublishedRequest{};
+	RECT unpublishedDamage{};
 	// SetWindowPos normally delivers WM_SIZE synchronously. Layout resets this
 	// marker so one public layout call advances the logical epoch once even
 	// though the native message path also observes the resize.
@@ -604,7 +624,12 @@ public:
 
 	[[nodiscard]] std::shared_ptr<const NativeFrame> TakeNativeFrame() noexcept
 	{
-		return nativeSurfacePublisher.TakeReady();
+		auto frame = nativeSurfacePublisher.TakeReady();
+		if (frame && frame->requestId == unpublishedRequest) {
+			unpublishedRequest = 0;
+			unpublishedDamage = {};
+		}
+		return frame;
 	}
 
 	void CaptureNativeFrame(const FrameSnapshot& committed) noexcept
@@ -612,6 +637,9 @@ public:
 		if (!nativeSurfacePublisher.Started() || !HasUsableBackBufferState()) return;
 		RECT dirty = nativeFullDirty ? RECT{} : nativeDirtyRect;
 		if (!nativeFullDirty && (dirty.right <= dirty.left || dirty.bottom <= dirty.top)) return;
+		if (!nativeFullDirty && unpublishedRequest != 0) {
+			::UnionRect(&dirty, &nativeDirtyRect, &unpublishedDamage);
+		}
 		try {
 			const auto width = static_cast<std::uint32_t>(backBufferSize.cx);
 			const auto height = static_cast<std::uint32_t>(backBufferSize.cy);
@@ -652,6 +680,8 @@ public:
 				.pixels = std::move(raw),
 			});
 			if (submitted) {
+				unpublishedRequest = committed.committedRequestId;
+				unpublishedDamage = dirty;
 				nativeFullDirty = false;
 				nativeDirtyRect = {};
 			}
@@ -708,6 +738,7 @@ public:
 	bool Send( std::string_view bytes )
 	{
 		if( bytes.empty() ) return true;
+		++inputRevision;
 		const auto input = std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size());
 		if( !inputSink ) {
 			inputRejected = true;
@@ -1301,9 +1332,8 @@ public:
 
 	void ApplyScrollbackChange( const TerminalScrollbackChange& change, bool invalidate )
 	{
-		if( model == nullptr || !change.Changed() ) return;
+		if( model == nullptr || change.Steps().empty() ) return;
 		CancelLinkGesture();
-		const auto totalRows = model->ScrollbackSize() + model->RowCount();
 		bool needsFullDirty = false;
 
 		// D1: the change is an ordered step list.  Each counts step moves the
@@ -1321,7 +1351,7 @@ public:
 				postHistory[index] = history;
 				const auto& step = steps[index];
 				if( step.IsReflow() ) {
-					history = step.reflow->oldHistoryRowCount;
+					history = step.reflow->history.oldRowCount;
 				} else if( !step.cleared ) {
 					history = history - step.appended + step.evicted;
 				}
@@ -1340,56 +1370,22 @@ public:
 				// D7: the top row is scrollback-count minus offset; the layout's
 				// own old count is the pre-resize count regardless of when the
 				// new measurement arrived.
-				if( scrollOffset == 0 ) {
-					scrollOffset = 0;
-				} else {
-					const auto oldTop = reflow->oldHistoryRowCount
-						- std::min(scrollOffset, reflow->oldHistoryRowCount);
-					const auto oldTotal = reflow->oldHistoryRowCount + reflow->screen.oldRowCount;
+				if( scrollOffset != 0 ) {
+					const auto oldTop = reflow->history.oldRowCount
+						- std::min(scrollOffset, reflow->history.oldRowCount);
 					std::size_t newTop = 0, mappedColumn = 0;
-					bool mapped = false;
-					for( auto source = oldTop; source < oldTotal; ++source ) {
-						if( reflow->MapPoint(source, 0, model->Columns(), newTop, mappedColumn) ) {
-							mapped = true;
-							break;
-						}
-					}
-					// Everything visible was evicted or lands past the scroll
-					// range: hold the oldest retained row at the top, the same
-					// clamp UpdateTerminalViewportAnchor uses.
-					scrollOffset = !mapped || newTop > maximumOffset ? maximumOffset : maximumOffset - newTop;
+					const bool kept = reflow->MapPoint(oldTop, 0, newTop, mappedColumn);
+					scrollOffset = !kept || newTop > maximumOffset ? maximumOffset : maximumOffset - newTop;
 				}
-				if( HasSelection() ) {
-					if( model->IsAlternateScreen() ) {
-						// D9: the reflow described the saved main screen, so a
-						// selection's pre-reflow rows are stale; R6 allows a
-						// reset rather than a stale offset.
-						ClearSelection();
-					} else {
-						bool anyKept = false;
-						// D12: an endpoint whose content is gone clamps to the
-						// end of the retained content; {0,0} stays only for
-						// rows evicted from the front (the counts path's rule).
-						const auto retainedEnd = TerminalSelectionPoint{
-							totalRows == 0 ? 0 : totalRows - 1, model->Columns() };
-						const auto remap = [&]( TerminalSelectionPoint& point ) {
-							std::size_t row = 0, column = 0;
-							if( reflow->MapPoint(point.row, point.column, model->Columns(), row, column, true) ) {
-								point.row = row;
-								point.column = column;
-								anyKept = true;
-							} else if( point.row < reflow->oldHistoryRowCount ) {
-								point = {};
-							} else {
-								point = retainedEnd;
-								anyKept = true;
-							}
-						};
-						remap(selectionOrigin);
-						remap(selectionAnchor);
-						remap(selectionActive);
-						if( !anyKept ) ClearSelection();
-					}
+				if( SelectionIsCurrent() && (selecting || selectionAnchor != selectionActive) ) {
+					// The map also clips discarded endpoints to the correct edge.
+					// A fully discarded range collapses to a single point.
+					const auto remap = [&]( TerminalSelectionPoint& point ) {
+						static_cast<void>(reflow->MapPoint(point.row, point.column, point.row, point.column, true));
+					};
+					remap(selectionOrigin);
+					remap(selectionAnchor);
+					remap(selectionActive);
 				}
 				needsFullDirty = true;
 				continue;
@@ -1401,23 +1397,21 @@ public:
 
 			if( step.cleared && step.evicted == 0 ) {
 				ClearSelection();
-			} else if( step.evicted != 0 ) {
-				const auto discarded = step.evicted;
-				if( HasSelection() && std::max(selectionAnchor.row, selectionActive.row) < discarded ) {
-					ClearSelection();
-				} else {
-					const auto adjust = [discarded]( TerminalSelectionPoint& point ) noexcept {
-						if( point.row < discarded ) {
-							point.row = 0;
-							point.column = 0;
-						} else {
-							point.row -= discarded;
+			} else if( step.evicted || step.retainedRows ) {
+				const auto discarded = step.evicted + step.droppedFromScreenTop;
+				const auto adjust = [&]( TerminalSelectionPoint& point ) noexcept {
+					if( point.row < discarded ) {
+						point = {};
+					} else {
+						point.row -= discarded;
+						if( step.retainedRows && point.row >= step.retainedRows ) {
+							point = { step.retainedRows - 1, step.columns };
 						}
-					};
-					adjust(selectionOrigin);
-					adjust(selectionAnchor);
-					adjust(selectionActive);
-				}
+					}
+				};
+				adjust(selectionOrigin);
+				adjust(selectionAnchor);
+				adjust(selectionActive);
 			}
 			if( offsetBefore != 0 || anchor.retainedContentDiscarded ) needsFullDirty = true;
 		}
@@ -1516,7 +1510,6 @@ public:
 		paneGrabPressReported = false;
 		if( selecting ) {
 			selecting = false;
-			selectionMoved = false;
 			selectionAnchor = selectionActive = selectionOrigin;
 			::InvalidateRect(window, nullptr, FALSE);
 		}
@@ -1544,8 +1537,8 @@ public:
 
 	void UpdateSelection( TerminalSelectionPoint point ) noexcept
 	{
-		selectionMoved = point != selectionOrigin;
-		if( !selectionMoved ) {
+		if( !SelectionIsCurrent() ) return;
+		if( point == selectionOrigin ) {
 			selectionAnchor = selectionActive = selectionOrigin;
 			return;
 		}
@@ -1554,16 +1547,22 @@ public:
 		selectionActive = range.active;
 	}
 
+	// The model can switch buffers twice between publications. A generation
+	// binds both a finished selection and an in-flight drag to its own screen.
+	bool SelectionIsCurrent() const noexcept
+	{
+		return model && selectionGeneration == model->SelectionGeneration();
+	}
+
 	bool HasSelection() const noexcept
 	{
-		return model != nullptr && selectionAnchor != selectionActive;
+		return SelectionIsCurrent() && selectionAnchor != selectionActive;
 	}
 
 	void ClearSelection()
 	{
 		selectionAnchor = selectionActive;
 		selectionOrigin = selectionActive;
-		selectionMoved = false;
 		::InvalidateRect(window, nullptr, FALSE);
 	}
 
@@ -1731,6 +1730,24 @@ public:
 		return dwriteRenderer.FinalizeFrame(frame) == TerminalDWriteFrameOutcome::Rendered;
 	}
 
+	[[nodiscard]] std::optional<FrameSnapshot> CommitGdiFrame() noexcept
+	{
+		const auto committed = frameSurface.CommitGdiFrame();
+		if (committed) CaptureNativeFrame(*committed);
+		return committed;
+	}
+
+	void CommitTerminalPaint() noexcept
+	{
+		paintCommitPosted = false;
+		// The host may have already committed a complete layout transaction.
+		// If another row was invalidated after this paint, the next WM_PAINT
+		// owns the combined damage. Never capture unpainted DIB pixels.
+		if (!nativeFrameBridge || !frameSurface.HasPendingFrame()
+			|| ::GetUpdateRect(window, nullptr, FALSE)) return;
+		if (::GdiFlush()) static_cast<void>(CommitGdiFrame());
+	}
+
 	void Paint()
 	{
 		PAINTSTRUCT paint{};
@@ -1821,12 +1838,22 @@ public:
 		if( buffered ) ::BitBlt(dc, paint.rcPaint.left, paint.rcPaint.top, width, height, memory,
 			paint.rcPaint.left, paint.rcPaint.top, SRCCOPY);
 		::EndPaint(window, &paint);
+		// Streaming output paints the terminal HWND alone. No parent layout
+		// transaction follows those rows to publish them to DirectComposition.
+		// Defer until the paint stack unwinds so a synchronous parent redraw
+		// retains first ownership of its usual post-flush commit.
+		if (buffered && nativeFrameBridge && frameSurface.HasPendingFrame() && !paintCommitPosted) {
+			paintCommitPosted = ::PostMessageW(window, kCommitTerminalPaintMessage, 0, 0) != FALSE;
+			if (!paintCommitPosted) CommitTerminalPaint();
+		}
 	}
 
 	void HandleChar( wchar_t value, bool alt )
 	{
 		std::wstring text;
 		if( value >= 0xd800 && value <= 0xdbff ) {
+			++inputRevision;
+			if( remoteInputFence ) remoteInputFence();
 			if( pendingHighSurrogate ) text.push_back(pendingHighSurrogate);
 			pendingHighSurrogate = value;
 			if( !text.empty() ) Send(EncodeTerminalText(text));
@@ -1860,6 +1887,9 @@ public:
 
 	void ResetSessionInputState() noexcept
 	{
+		++bindingRevision;
+		++inputRevision;
+		CancelRemoteFilePaste();
 		CancelLinkGesture();
 		DisarmPaneGrab();
 		if( window ) {
@@ -1910,6 +1940,10 @@ public:
 			if( wParam != FALSE ) ::InvalidateRect(window, nullptr, FALSE);
 			return ::DefWindowProcW(window, message, wParam, lParam);
 		case WM_TIMER:
+			if( wParam == kRemoteCaptureTimer ) {
+				if( auto result = remoteCapture.Take() ) FinishRemoteFilePaste(std::move(*result));
+				return 0;
+			}
 			if( wParam == kInputRetryTimer ) {
 				RetryPendingInteractiveInput();
 				return 0;
@@ -1944,11 +1978,18 @@ public:
 			return 0;
 		case WM_IME_STARTCOMPOSITION: {
 			imeComposing = true;
+			++inputRevision;
+			if( remoteInputFence ) remoteInputFence();
 			const auto result = ::DefWindowProcW(window, message, wParam, lParam);
 			UpdateImeWindowPosition();
 			return result;
 		}
 		case WM_IME_COMPOSITION:
+			if( !imeComposing && (lParam & GCS_COMPSTR) != 0 ) {
+				imeComposing = true;
+				++inputRevision;
+				if( remoteInputFence ) remoteInputFence();
+			}
 			// Some IMEs deliver committed text only through GCS_RESULTSTR. Relying
 			// on DefWindowProc to synthesize WM_CHAR makes input depend on the IME
 			// and on whether the child is hosting a full-screen terminal program.
@@ -1975,6 +2016,14 @@ public:
 			// second message whose behavior varies between Unicode IMEs.
 			HandleChar(static_cast<wchar_t>(wParam), false);
 			return 0;
+		case WM_DROPFILES: {
+			const auto drop = reinterpret_cast<HDROP>(wParam);
+			if( drop ) {
+				if( remoteFilePaste && model && !closed ) (void)CaptureRemotePaste(drop);
+				::DragFinish(drop);
+			}
+			return 0;
+		}
 		case WM_LBUTTONDOWN:
 		case WM_MBUTTONDOWN:
 		case WM_RBUTTONDOWN:
@@ -2014,13 +2063,13 @@ public:
 				// VS Code/xterm.js double-click selects the word under the pointer.
 				const auto word = SelectTerminalWord(*model, PointToCell(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)));
 				selecting = false;
-				selectionMoved = word.anchor != word.active;
+				selectionGeneration = model->SelectionGeneration();
 				selectionOrigin = selectionAnchor = word.anchor;
 				selectionActive = word.active;
 				::InvalidateRect(window, nullptr, FALSE);
 			} else if( message == WM_LBUTTONDOWN ) {
 				selecting = true;
-				selectionMoved = false;
+				selectionGeneration = model ? model->SelectionGeneration() : 0;
 				selectionOrigin = PointToCell(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
 				selectionAnchor = selectionActive = selectionOrigin;
 				::SetCapture(window);
@@ -2041,6 +2090,7 @@ public:
 				return 0;
 			}
 			if( UpdateScrollbarHover(point) ) return 0;
+			if( selecting && !SelectionIsCurrent() ) return 0;
 			if( MouseReporting() && (wParam & MK_SHIFT) == 0 ) {
 				SendMouse(TerminalMouseAction::Move, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), pressedMouseButton, wParam);
 			} else if( selecting ) {
@@ -2088,7 +2138,9 @@ public:
 					break;
 				}
 			}
-			if( MouseReporting() && (wParam & MK_SHIFT) == 0 ) SendMouse(TerminalMouseAction::Release, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), button, wParam);
+			if( (!selecting || SelectionIsCurrent()) && MouseReporting() && (wParam & MK_SHIFT) == 0 ) {
+				SendMouse(TerminalMouseAction::Release, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), button, wParam);
+			}
 			if( selecting ) {
 				UpdateSelection(PointToCell(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)));
 				selecting = false;
@@ -2117,7 +2169,6 @@ public:
 			EndScrollbarButtonPress(false);
 			if( selecting ) {
 				selecting = false;
-				selectionMoved = false;
 				::InvalidateRect(window, nullptr, FALSE);
 			}
 			pressedMouseButton = 3;
@@ -2170,6 +2221,9 @@ public:
 		case kNativeFrameReadyMessage:
 			DrainNativeFrame();
 			return 0;
+		case kCommitTerminalPaintMessage:
+			CommitTerminalPaint();
+			return 0;
 		default:
 			return ::DefWindowProcW(window, message, wParam, lParam);
 		}
@@ -2181,9 +2235,79 @@ public:
 		return WriteTerminalClipboardText(window, ExtractTerminalSelection(*model, selectionAnchor, selectionActive));
 	}
 
+	void FinishRemoteFilePaste( TerminalRemotePaste result ) noexcept
+	{
+		if( !captureId ) return;
+		if( window ) ::KillTimer(window, kRemoteCaptureTimer);
+		result.captureId = std::exchange(captureId, 0);
+		result.inputRevision = captureRevision;
+		try {
+			const auto notify = remoteFilePaste;
+			if( notify ) (void)notify(std::move(result));
+		} catch( ... ) {
+			// A retiring viewport must not retain or retry a paste.
+		}
+	}
+
+	void CancelRemoteFilePaste() noexcept
+	{
+		remoteCapture.Cancel();
+		FinishRemoteFilePaste({ .status = TerminalRemotePasteStatus::Cancelled });
+	}
+
+	bool CaptureRemotePaste( HDROP drop ) noexcept
+	{
+		using Status = TerminalRemotePasteStatus;
+		const auto binding = bindingRevision;
+		const auto revision = inputRevision;
+		std::uint64_t id{};
+		try {
+			auto snapshot = drop ? SnapshotRemoteDrop(drop) : SnapshotRemoteClipboard(window);
+			// Delayed clipboard rendering may pump messages. Never deliver
+			// data to a renderer rebound during the clipboard read.
+			if( bindingRevision != binding || !remoteFilePaste || closed || !model ) return false;
+			if( snapshot.format == RemotePasteFormat::Text && snapshot.status == Status::Ready ) {
+				return Send(EncodeTerminalClipboardPaste(snapshot.text, model->Modes().bracketedPaste));
+			}
+			const auto notify = remoteFilePaste;
+			if( snapshot.status != Status::Capturing ) {
+				(void)notify({ .status = snapshot.status, .inputRevision = revision });
+				return false;
+			}
+			id = ++nextCaptureId;
+			if( !id ) id = ++nextCaptureId;
+			if( !notify({ .status = Status::Capturing, .captureId = id, .inputRevision = revision }) ) return false;
+			if( bindingRevision != binding || closed || captureId ) {
+				(void)notify({ .status = captureId ? Status::Busy : Status::Cancelled,
+					.captureId = id, .inputRevision = revision });
+				return false;
+			}
+			captureId = id;
+			captureRevision = revision;
+			const auto status = remoteCapture.Start(std::move(snapshot));
+			if( status != Status::Capturing ) {
+				FinishRemoteFilePaste({ .status = status });
+				return false;
+			}
+			if( !::SetTimer(window, kRemoteCaptureTimer, kRemoteCaptureMilliseconds, nullptr) ) {
+				remoteCapture.Cancel();
+				FinishRemoteFilePaste({ .status = Status::Failed });
+				return false;
+			}
+			return true;
+		} catch( ... ) {
+			if( id && id == captureId ) {
+				remoteCapture.Cancel();
+				FinishRemoteFilePaste({ .status = Status::Failed });
+			}
+			return false;
+		}
+	}
+
 	bool PasteFromClipboard()
 	{
 		if( !model ) return false;
+		if( remoteFilePaste ) return CaptureRemotePaste(nullptr);
 
 		// Prefer Unicode text when the clipboard carries a real string. Screenshots
 		// typically leave CF_UNICODETEXT empty, so image / file-drop paths follow.
@@ -2244,6 +2368,8 @@ public:
 		auto* impl = reinterpret_cast<Impl*>(::GetWindowLongPtrW(window, GWLP_USERDATA));
 		if( impl ) {
 			if( message == WM_NCDESTROY ) {
+				++impl->bindingRevision;
+				impl->CancelRemoteFilePaste();
 				// Fence the logical lifetime even when the parent destroys the native
 				// child directly. Close() normally performs this first, but this branch
 				// is the final ownership boundary for late frame work.
@@ -2291,6 +2417,7 @@ bool CTerminalWnd::Create( HWND parent, HINSTANCE instance )
 	m_impl->window = ::CreateWindowExW(0, kTerminalWindowClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
 		0, 0, 0, 0, parent, nullptr, instance, m_impl.get());
 	if( !m_impl->window ) return false;
+	if( m_impl->remoteFilePaste ) ::DragAcceptFiles(m_impl->window, TRUE);
 		const auto opened = m_impl->frameSurface.Open(kTerminalDefaultFrameHostId, true);
 	if( !opened.Accepted() ) {
 		::DestroyWindow(m_impl->window);
@@ -2342,12 +2469,13 @@ void CTerminalWnd::SetModel( TerminalModel* model )
 {
 	m_impl->CancelLinkGesture();
 	const bool changed = m_impl->model != model;
+	if( changed && m_impl->model && m_impl->remoteFilePaste ) m_impl->ResetSessionInputState();
 	m_impl->model = model;
 	m_impl->MarkNativeFullDirty();
 	m_impl->scrollOffset = 0;
 	m_impl->wheelAccumulator = {};
-	m_impl->selectionAnchor = {};
-	m_impl->selectionActive = {};
+	m_impl->selectionOrigin = m_impl->selectionAnchor = m_impl->selectionActive = {};
+	m_impl->selectionGeneration = 0;
 	m_impl->UpdateScrollbar();
 	m_impl->UpdateCaret();
 	if( changed && model != nullptr && m_impl->frameSurface.IsOpen() ) {
@@ -2391,6 +2519,30 @@ void CTerminalWnd::SetLinkOpener( LinkOpener opener )
 	m_impl->CancelLinkGesture();
 	m_impl->linkOpener = std::move(opener);
 }
+
+void CTerminalWnd::SetRemoteFilePasteSink( std::function<bool(TerminalRemotePaste)> sink )
+{
+	++m_impl->bindingRevision;
+	m_impl->CancelRemoteFilePaste();
+	m_impl->remoteFilePaste = std::move(sink);
+	if( m_impl->window ) ::DragAcceptFiles(m_impl->window, m_impl->remoteFilePaste ? TRUE : FALSE);
+}
+
+void CTerminalWnd::SetRemoteInputFence( std::function<void()> sink )
+{
+	m_impl->remoteInputFence = std::move(sink);
+}
+
+void CTerminalWnd::CancelRemoteFilePaste() noexcept { m_impl->CancelRemoteFilePaste(); }
+
+bool CTerminalWnd::CanPasteRemoteFiles() const noexcept
+{
+	return !m_impl->closed && m_impl->window && m_impl->model && m_impl->remoteFilePaste
+		&& !m_impl->imeComposing && !m_impl->pendingHighSurrogate
+		&& m_impl->pendingInteractiveInput.empty() && !m_impl->inputBackpressured;
+}
+
+std::uint64_t CTerminalWnd::RemoteInputRevision() const noexcept { return m_impl->inputRevision; }
 
 void CTerminalWnd::SetPaneGrabHandler( PaneGrabHandler handler )
 {
@@ -2496,9 +2648,7 @@ CTerminalWnd::FrameSurfaceResult CTerminalWnd::NotifyFrameDeviceEpoch(
 
 std::optional<CTerminalWnd::FrameSurfaceSnapshotType> CTerminalWnd::CommitGdiFrame() noexcept
 {
-	const auto committed = m_impl->frameSurface.CommitGdiFrame();
-	if (committed) m_impl->CaptureNativeFrame(*committed);
-	return committed;
+	return m_impl->CommitGdiFrame();
 }
 
 CTerminalWnd::FrameSurfaceSnapshotType CTerminalWnd::FrameSurfaceSnapshot() const noexcept
@@ -2615,6 +2765,9 @@ void CTerminalWnd::Close() noexcept
 	m_impl->CancelLinkGesture();
 	m_impl->SetPaneGrabHandler({});
 	m_impl->closed = true;
+	m_impl->CancelRemoteFilePaste();
+	m_impl->remoteFilePaste = {};
+	m_impl->remoteInputFence = {};
 	m_impl->nativeFrameReadySink = {};
 	if (m_impl->nativeFrameBridge) {
 		const auto snapshot = m_impl->frameSurface.Snapshot();

@@ -14,11 +14,15 @@ struct SenpReadonlyScope final {
 	std::int64_t ownerGeneration{}, workspaceRevision{}, accountGeneration{};
 	bool operator==(const SenpReadonlyScope&) const = default;
 };
+enum class ReadonlyInputSource : std::uint8_t { Senp, Git };
 struct SenpReadonlyInput final {
 	std::string inputId;
 	SenpReadonlyScope scope;
 	std::wstring resourceId;
 	std::wstring title;
+	//! Git snapshots use their actual git: URI. They have no extension authority.
+	ReadonlyInputSource source{ ReadonlyInputSource::Senp };
+	[[nodiscard]] bool IsGit() const noexcept { return source == ReadonlyInputSource::Git; }
 };
 enum class SenpReadonlyStatus : std::uint8_t {
 	Succeeded, Reused, NotFound, Invalid, LimitReached, Conflict, Closed, Failed
@@ -44,6 +48,8 @@ public:
 	SenpReadonlyWorkbench& operator=(const SenpReadonlyWorkbench&) = delete;
 	[[nodiscard]] SenpReadonlyOpenResult Open(SenpReadonlyScope scope,
 		std::wstring resourceId, std::wstring title);
+	//! Only composition can supply the already resolved, canonical URI of a Git blob.
+	[[nodiscard]] SenpReadonlyOpenResult OpenGit(std::wstring resourceUri, std::wstring title);
 	[[nodiscard]] SenpReadonlyStatus Show(std::string_view inputId);
 	[[nodiscard]] SenpReadonlyStatus Close(std::string_view inputId);
 	//! Revoke only the exact cohort. A failed close retains ownership for an explicit retry.
@@ -52,9 +58,11 @@ public:
 	[[nodiscard]] const SenpReadonlyInput* Find(std::string_view inputId) const noexcept;
 	[[nodiscard]] std::vector<SenpReadonlyInput> Inputs() const;
 	[[nodiscard]] EditorCoreSnapshot Snapshot() const;
+	[[nodiscard]] bool IsGitActive() const;
 	//! Unknown editor commands fail closed while a readonly input is active.
 	[[nodiscard]] SenpEditorCommandRoute Route(std::string_view commandId) const;
 private:
+	[[nodiscard]] SenpReadonlyOpenResult Register(SenpReadonlyInput input, EditorDocumentIdentity identity);
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;
 };

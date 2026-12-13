@@ -37,6 +37,13 @@ struct WorkbenchEditorCommandContext {
 	//! selected-range commands on it: the question it answers is what kind of
 	//! editor is active, which only the editor layer can know.
 	bool inDiffEditor = false;
+	//! A saved file can reload external changes even when the editor is clean.
+	bool activeEditorCanRevert = false;
+	//! VS Code's debugState of the focused session, sampled for this projection.
+	std::string_view debugState = "inactive";
+	//! VS Code's remoteName (wsl or ssh-remote). Keep the authority type
+	//! during disconnect. Only an explicitly local window has an empty name.
+	std::string_view remoteName;
 };
 
 //! Source-control state the command surfaces gate on. Upstream's Git extension

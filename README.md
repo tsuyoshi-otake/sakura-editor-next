@@ -43,12 +43,14 @@
 - **必要なときだけ起動する Terminal** — Terminal は初めて使うまで起動しません。
 - **コマンドパレット** — <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> で開きます。
 - **言語の自動判定** — ファイル名、ファイル名パターン、拡張子の順に判定し、どれにも一致しないときだけ先頭行を使います。VS Code の言語関連付けと同じ優先順位です。
+- **[TeX 文書と Markdown 数式](docs/tex.md)** — TeX の見出しをたどり、同名の PDF や Tectonic でビルドした結果を表示できます。Markdown の数式はエディター内で組版します。
 - **複数ウィンドウ** — エディターウィンドウは同時に 16 個まで開けます。17 個目は起動に失敗します。
 - **サクラエディタ由来の編集基盤** — 実績ある編集機能を引き継ぎながら、Windows 11 向けの x64 ネイティブアプリとして発展させています。
 - **起動時の CPU 最適化** — x64 Release 版は単一の `sakura.exe` で、起動時に AVX、AVX2、AVX-512F/BW のうち使える最上位の実装を一度だけ選びます。
 
 > [!NOTE]
-> Run and Debug、Ports、Debug Console、Remote Development は未対応です。
+> ローカルの Python デバッグとデバッグ コンソールに対応しています。
+> [WSL・SSH とポート転送の操作・制限](docs/remote-development.md)を確認してから、リモート開発の試験機能をお使いください。
 
 ## 基本操作
 
@@ -71,6 +73,30 @@
 
 - <kbd>Ctrl</kbd>+<kbd>K</kbd> を押したあと、5 秒以内に次のキーを押してください。
 - Terminal にフォーカスがあるときは、<kbd>Ctrl</kbd>+<kbd>B</kbd>、<kbd>Ctrl</kbd>+<kbd>J</kbd>、<kbd>Ctrl</kbd>+<kbd>R</kbd>、<kbd>Ctrl</kbd>+<kbd>W</kbd>、<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd> など一部のショートカットはワークベンチではなくシェルに送られます。先にエディターや Explorer へフォーカスを戻してから押してください。一方、<kbd>Ctrl</kbd>+<kbd>K</kbd> で始まる連続キー、<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>、表示の拡大／縮小／リセットは、Terminal にフォーカスがあってもワークベンチが処理します。
+
+## ローカルの Python デバッグ
+
+1. `PATH` の Python で `python -I -m debugpy --version` が実行できることを確認します。
+2. 信頼できるフォルダーを開き、`.vscode/launch.json` に次の構成を保存します。
+3. Python ファイルを開き、停止したい行で <kbd>F9</kbd> を押します。
+4. 「実行とデバッグ」で構成を選び、<kbd>F5</kbd> を押します。
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Python",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${file}",
+      "console": "internalConsole"
+    }
+  ]
+}
+```
+
+停止中は変数・呼び出し履歴を確認できます。<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Y</kbd> でデバッグ コンソールを開き、式を入力します。式は実際に対象プロセスで実行されます。続行は <kbd>F5</kbd>、停止は <kbd>Shift</kbd>+<kbd>F5</kbd> です。ほかの言語のアダプター、実行済みプロセスへの接続、外部端末は対象外です。
 
 ## Terminal
 

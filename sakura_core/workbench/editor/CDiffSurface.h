@@ -8,7 +8,9 @@
 
 #include "theme/CThemeService.h"
 #include "window/CWnd.h"
+#include "workbench/rendering/CGdiBackBuffer.h"
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -54,16 +56,18 @@ struct SDiffSurfaceContent final {
 //! line numbers on either side belongs to the composition root, which is the
 //! only place allowed to know what a line means to git.
 //!
-//! This is a native composition-layer projection in exactly the same sense as
-//! other composition-layer surfaces: it is not an `EditorInput`, it owns no document
-//! model, and `CEditWnd` may show it only while the native editor has no active
-//! document. It renders content handed to it and never reads files or runs git.
+//! This view only renders supplied content. It never reads files or runs Git.
+//! The window-owned local staging projection needs an empty group. A retained
+//! comparison instead gets its own instance and lifetime from the readonly
+//! editor controller, with no access to the local staging command state.
 class CDiffSurface final : public CWnd
 {
 public:
 	using CloseRequestedCallback = std::function<void()>;
 
-	explicit CDiffSurface();
+	//! An Editor Core tab supplies its own title and close command.
+	enum class Host { Standalone, EditorTab };
+	explicit CDiffSurface(Host host = Host::Standalone);
 	~CDiffSurface() override;
 
 	CDiffSurface(const CDiffSurface&) = delete;
@@ -75,9 +79,7 @@ public:
 	void Show() noexcept;
 	void Hide() noexcept;
 	void Focus() noexcept;
-	[[nodiscard]] bool IsVisible() const noexcept;
 	void SetPalette(const theme::ThemePalette& palette) noexcept;
-	[[nodiscard]] HWND GetHwnd() const noexcept { return CWnd::GetHwnd(); }
 
 	void ShowDiff(SDiffSurfaceContent content);
 	void ClearDiff();
@@ -91,6 +93,8 @@ public:
 	//!
 	[[nodiscard]] bool SelectedRowRange(int& firstRow, int& lastRow) const noexcept;
 	void ClearSelection() noexcept;
+	//! Let the active tab consume its own selection keys before legacy accelerators.
+	[[nodiscard]] bool HandleSelectionKey(std::uint32_t key, bool extend, bool control);
 	//!
 	//! @brief The comparison currently rendered.
 	//!
@@ -103,11 +107,6 @@ public:
 	[[nodiscard]] const SDiffSurfaceContent& Content() const noexcept { return m_content; }
 	[[nodiscard]] const std::wstring& Title() const noexcept { return m_content.title; }
 	void SetOnCloseRequested(CloseRequestedCallback callback);
-	//! Returns true when hwndControl is this surface's close-affordance button.
-	[[nodiscard]] bool IsCloseButton(HWND hwndControl) const noexcept
-	{
-		return hwndControl != nullptr && hwndControl == m_hwndClose;
-	}
 
 	LRESULT DispatchEvent(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) override;
 
@@ -123,10 +122,12 @@ private:
 	void ReleaseCodiconFont() noexcept;
 	void DrawCloseButton(const DRAWITEMSTRUCT& draw) noexcept;
 	void Paint();
+	void PaintContent(HDC dc, const RECT& client);
 	void PaintText(HDC dc, const wchar_t* text, RECT bounds, COLORREF color, UINT format, bool bold = false);
 	//! Paints one side of the comparison inside `column`, clipped to the viewport.
 	void PaintSide(HDC dc, const RECT& column, int headerBottom, bool original);
 	[[nodiscard]] int RowHeight() const noexcept;
+	[[nodiscard]] int HeaderHeight() const noexcept;
 	[[nodiscard]] int ContentTop() const noexcept;
 	[[nodiscard]] int GutterWidth(HDC dc) const;
 	void UpdateScrollRange();
@@ -139,6 +140,8 @@ private:
 	void MoveSelectionTo(int row, bool extend);
 	void EnsureRowVisible(int row);
 
+	const Host m_host;
+	workbench::rendering::CGdiBackBuffer m_buffer;
 	SDiffSurfaceContent m_content;
 	CloseRequestedCallback m_onCloseRequested;
 	HWND m_hwndClose = nullptr;

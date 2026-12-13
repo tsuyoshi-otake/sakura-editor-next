@@ -7,12 +7,14 @@
 #include "StdAfx.h"
 #include "workbench/tasks/RuntimeTaskTerminalSessionFactory.h"
 
+#include "remote/terminal/RemoteTerminalBackend.h"
 #include "terminal/DefaultTerminalLaunchProfileService.h"
 #include "terminal/runtime/TerminalRuntimeService.h"
 #include "workbench/tasks/TaskTerminalSessionFactory.h"
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <limits>
@@ -30,10 +32,10 @@ constexpr std::size_t kMaximumSerializedCommandCharacters = 64u * 1024u;
 constexpr std::uint16_t kMaximumTerminalDimension = 1000;
 std::atomic<std::uint64_t> g_nextTaskRuntimeOperation{ 1 };
 
-terminal::HarnessOperationId AllocateOperationId() noexcept
+terminal::HarnessOperationId AllocateOperationId(std::uint64_t& value) noexcept
 {
 	terminal::HarnessOperationId result;
-	const auto value = g_nextTaskRuntimeOperation.fetch_add(1, std::memory_order_relaxed);
+	value = g_nextTaskRuntimeOperation.fetch_add(1, std::memory_order_relaxed);
 	if (value == 0 || value == (std::numeric_limits<std::uint64_t>::max)()) return {};
 	for (std::size_t index = 0; index < sizeof(value); ++index) {
 		result.value[index] = static_cast<std::uint8_t>(value >> (index * 8));
@@ -58,10 +60,10 @@ std::optional<terminal::TerminalLaunchOptions> ResolveLaunch(
 	std::uint32_t& errorCode)
 {
 	errorCode = ERROR_INVALID_PARAMETER;
-	if (!ValidSize(request.terminalLaunchOptions.initialSize)
+	if (request.remoteScope || !ValidSize(request.terminalLaunchOptions.initialSize)
 		|| !Bounded(request.terminalLaunchOptions.workingDirectory, kMaximumCommandCharacters)) return std::nullopt;
 	if (request.executionKind == ETaskExecutionKind::Process) {
-		if (!request.shellCommand.empty() || !request.shellArguments.empty()
+		if (!request.shellCommand.empty() || !request.shellArguments.empty() || request.shellCommandIsPath
 			|| request.terminalLaunchOptions.executablePath.empty()
 			|| !Bounded(request.terminalLaunchOptions.executablePath, kMaximumCommandCharacters)
 			|| request.terminalLaunchOptions.arguments.size() > kMaximumArguments) return std::nullopt;
@@ -83,7 +85,11 @@ std::optional<terminal::TerminalLaunchOptions> ResolveLaunch(
 		errorCode = ERROR_FILE_NOT_FOUND;
 		return std::nullopt;
 	}
-	std::wstring script(request.shellCommand);
+	options->environmentOverrides.insert(options->environmentOverrides.end(),
+		request.terminalLaunchOptions.environmentOverrides.begin(), request.terminalLaunchOptions.environmentOverrides.end());
+	std::wstring script = request.shellCommandIsPath
+		? L"& " + PowerShellTaskShellLaunchPolicy::QuoteArgument(request.shellCommand)
+		: request.shellCommand;
 	for (const auto& argument : request.shellArguments) {
 		if (!Bounded(argument, kMaximumArgumentCharacters)) return std::nullopt;
 		const auto quoted = PowerShellTaskShellLaunchPolicy::QuoteArgument(argument);
@@ -96,19 +102,89 @@ std::optional<terminal::TerminalLaunchOptions> ResolveLaunch(
 	return options;
 }
 
+bool AppendBashWord(std::wstring& script, std::wstring_view value)
+{
+	if (!Bounded(value, kMaximumArgumentCharacters)) return false;
+	// A literal apostrophe closes the quoted word, escapes the apostrophe,
+	// and resumes single quoting. Empty words must survive as two quotes.
+	const auto extra = static_cast<std::size_t>(std::count(value.begin(), value.end(), L'\'')) * 3;
+	const auto size = (script.empty() ? 0u : 1u) + 2 + value.size() + extra;
+	if (size > kMaximumSerializedCommandCharacters - script.size()) return false;
+	if (!script.empty()) script.push_back(L' ');
+	script.push_back(L'\'');
+	for (const auto c : value) {
+		if (c == L'\'') script += L"'\\''";
+		else script.push_back(c);
+	}
+	script.push_back(L'\'');
+	return true;
+}
+
+std::optional<terminal::TerminalLaunchOptions> ResolveLinuxLaunch(
+	const TaskTerminalLaunchRequest& request, const TaskRemoteScope& scope, std::uint32_t& errorCode)
+{
+	errorCode = ERROR_INVALID_PARAMETER;
+	if (!request.remoteScope || !scope.Matches(*request.remoteScope)) return std::nullopt;
+	const auto& original = request.terminalLaunchOptions;
+	if (!ValidSize(original.initialSize) || !original.prependPathDirectories.empty() ||
+		original.environmentOverrides.size() > 64 || original.arguments.size() > kMaximumArguments ||
+		request.shellArguments.size() > kMaximumArguments) return std::nullopt;
+
+	terminal::TerminalLaunchOptions options;
+	options.initialSize = original.initialSize;
+	options.workingDirectory = original.workingDirectory;
+	options.environmentOverrides = original.environmentOverrides;
+	if (request.executionKind == ETaskExecutionKind::Process) {
+		if (!request.shellCommand.empty() || !request.shellArguments.empty() || request.shellCommandIsPath ||
+			!Bounded(original.executablePath, kMaximumCommandCharacters)) return std::nullopt;
+		for (const auto& argument : original.arguments) {
+			if (!Bounded(argument, kMaximumArgumentCharacters)) return std::nullopt;
+		}
+		options.executablePath = original.executablePath;
+		options.arguments = original.arguments;
+	}
+	else if (request.executionKind == ETaskExecutionKind::Shell) {
+		if (!original.executablePath.empty() || !original.arguments.empty() ||
+			request.shellCommand.empty() || !Bounded(request.shellCommand, kMaximumCommandCharacters)) return std::nullopt;
+		std::wstring script;
+		if (!request.shellCommandIsPath && request.shellArguments.empty()) {
+			// A standalone configured shell command is source. No filesystem
+			// token may be interpolated into it by this adapter.
+			if (request.shellCommand.find(L"${") != request.shellCommand.npos) return std::nullopt;
+			script = request.shellCommand;
+		}
+		else {
+			if (!AppendBashWord(script, request.shellCommand)) return std::nullopt;
+			for (const auto& argument : request.shellArguments) {
+				if (!AppendBashWord(script, argument)) return std::nullopt;
+			}
+		}
+		options.executablePath = L"/bin/bash";
+		options.arguments = { L"-c", std::move(script) };
+	}
+	else return std::nullopt;
+
+	if (!remote::IsValidRemoteTaskLaunch(options, scope.folderUri.Path())) return std::nullopt;
+	errorCode = ERROR_SUCCESS;
+	return options;
+}
+
 class CRuntimeTaskExecutionSession final : public ITaskExecutionSession {
 public:
 	CRuntimeTaskExecutionSession(std::shared_ptr<terminal::CTerminalRuntimeService> runtime,
 		std::shared_ptr<terminal::CDefaultTerminalLaunchProfileService> profiles,
+		std::optional<TaskRemoteScope> remoteScope,
 		TaskExecutionSessionCallbacks callbacks)
-		: m_shared(std::make_shared<Shared>(std::move(runtime), std::move(profiles), std::move(callbacks)))
+		: m_shared(std::make_shared<Shared>(std::move(runtime), std::move(profiles),
+			std::move(remoteScope), std::move(callbacks)))
 	{
 	}
 
 	TaskExecutionSessionStartResult Start(const TaskTerminalLaunchRequest& request) override
 	{
 		const auto shared = m_shared;
-		if (!shared || !shared->runtime || !shared->profiles) {
+		if (!shared || !shared->runtime || (!shared->profiles && !shared->remoteScope) ||
+			shared->runtime->HasDedicatedTaskSessionFactory() != shared->remoteScope.has_value()) {
 			return TaskExecutionSessionStartResult::Failure(ERROR_INVALID_STATE,
 				L"The process terminal runtime is unavailable.");
 		}
@@ -122,14 +198,17 @@ public:
 			shared->starting = true;
 		}
 		std::uint32_t errorCode{};
-		auto launch = ResolveLaunch(request, *shared->profiles, errorCode);
+		auto launch = shared->remoteScope
+			? ResolveLinuxLaunch(request, *shared->remoteScope, errorCode)
+			: ResolveLaunch(request, *shared->profiles, errorCode);
 		if (!launch) {
 			const std::lock_guard lock(shared->mutex);
 			shared->starting = false;
 			return TaskExecutionSessionStartResult::Failure(errorCode,
 				L"The Task terminal launch request is invalid or no shell profile is available.");
 		}
-		const auto operationId = AllocateOperationId();
+		std::uint64_t taskNumber{};
+		const auto operationId = AllocateOperationId(taskNumber);
 		if (!operationId.IsValid()) {
 			const std::lock_guard lock(shared->mutex);
 			shared->starting = false;
@@ -145,7 +224,14 @@ public:
 		create.origin = terminal::TerminalInstanceOrigin::Task;
 		create.environmentPolicy = terminal::TerminalChildEnvironmentPolicy::TaskWithoutHarnessShim;
 		create.launch = std::move(*launch);
-		create.taskRunId = "task-" + std::to_string(operationId.value[0]);
+		create.taskRunId = "task-" + std::to_string(taskNumber);
+		// Install before CreateInstance starts the reader. A short task can emit
+		// its entire output and exit before the instance ID is returned.
+		create.taskOutput = [weak](std::span<const std::uint8_t> bytes) {
+			if (const auto current = weak.lock(); current && current->callbacks.output) {
+				current->callbacks.output(bytes);
+			}
+		};
 		const auto created = shared->runtime->CreateInstance(create);
 		{
 			const std::lock_guard lock(shared->mutex);
@@ -165,7 +251,9 @@ public:
 			const auto snapshot = instance->Snapshot();
 			if (snapshot.outcome) shared->Complete(*snapshot.outcome);
 		}
-		return TaskExecutionSessionStartResult::Success();
+		auto result = TaskExecutionSessionStartResult::Success();
+		result.terminalInstanceId = created.instanceId;
+		return result;
 	}
 
 	void RequestCancel() noexcept override
@@ -230,9 +318,10 @@ private:
 	struct Shared final {
 		Shared(std::shared_ptr<terminal::CTerminalRuntimeService> runtimeValue,
 			std::shared_ptr<terminal::CDefaultTerminalLaunchProfileService> profilesValue,
+			std::optional<TaskRemoteScope> scope,
 			TaskExecutionSessionCallbacks callbackValue)
 			: runtime(std::move(runtimeValue)), profiles(std::move(profilesValue)),
-			  callbacks(std::move(callbackValue)) {}
+			  remoteScope(std::move(scope)), callbacks(std::move(callbackValue)) {}
 
 		void OnEvent(const terminal::TerminalInstanceEvent& event) noexcept
 		{
@@ -242,39 +331,15 @@ private:
 				current = instanceId;
 			}
 			if (!current.IsValid() || event.coordinate.instanceId != current) return;
-			if (event.kind == terminal::TerminalInstanceEventKind::OutputAvailable && runtime) {
-				ForwardDrainedOutput(runtime->DrainOutput(current));
-			}
 			if (event.kind == terminal::TerminalInstanceEventKind::Completed && event.outcome) {
 				Complete(*event.outcome);
 			}
 		}
 
-		void ForwardDrainedOutput(const terminal::TerminalInstanceDrainResult& drained) noexcept
-		{
-			if (drained.drainedOutput.empty()) return;
-			TaskExecutionSessionCallbacks callbackCopy;
-			{
-				const std::lock_guard lock(mutex);
-				callbackCopy = callbacks;
-			}
-			if (callbackCopy.output) {
-				try { callbackCopy.output(drained.drainedOutput); } catch (...) {}
-			}
-		}
-
 		void Complete(const terminal::TerminalInstanceOutcome& outcome) noexcept
 		{
-			// Flush trailing output before the terminal state is published so a
-			// consumer sees the complete stream the terminal parser consumed.
-			terminal::TerminalInstanceId current;
-			{
-				const std::lock_guard lock(mutex);
-				current = instanceId;
-			}
-			if (current.IsValid() && runtime) {
-				ForwardDrainedOutput(runtime->DrainOutput(current));
-			}
+			// Completion follows reader quiescence, including its last observer
+			// callback. The panel can still have one or more frames to paint.
 			TaskExecutionSessionCallbacks callbackCopy;
 			TaskSessionExit exit;
 			{
@@ -304,6 +369,7 @@ private:
 		std::mutex mutex;
 		std::shared_ptr<terminal::CTerminalRuntimeService> runtime;
 		std::shared_ptr<terminal::CDefaultTerminalLaunchProfileService> profiles;
+		std::optional<TaskRemoteScope> remoteScope;
 		TaskExecutionSessionCallbacks callbacks;
 		terminal::TerminalSubscription subscription;
 		terminal::TerminalInstanceId instanceId;
@@ -320,18 +386,20 @@ private:
 class CRuntimeTaskTerminalSessionFactory final : public ITaskExecutionSessionFactory {
 public:
 	CRuntimeTaskTerminalSessionFactory(std::shared_ptr<terminal::CTerminalRuntimeService> runtime,
-		std::shared_ptr<terminal::CDefaultTerminalLaunchProfileService> profiles)
-		: m_runtime(std::move(runtime)), m_profiles(std::move(profiles)) {}
+		std::shared_ptr<terminal::CDefaultTerminalLaunchProfileService> profiles,
+		std::optional<TaskRemoteScope> remoteScope = {})
+		: m_runtime(std::move(runtime)), m_profiles(std::move(profiles)), m_remoteScope(std::move(remoteScope)) {}
 
 	std::unique_ptr<ITaskExecutionSession> Create(
 		const TaskExecutionSessionCallbacks& callbacks) override
 	{
-		return std::make_unique<CRuntimeTaskExecutionSession>(m_runtime, m_profiles, callbacks);
+		return std::make_unique<CRuntimeTaskExecutionSession>(m_runtime, m_profiles, m_remoteScope, callbacks);
 	}
 
 private:
 	std::shared_ptr<terminal::CTerminalRuntimeService> m_runtime;
 	std::shared_ptr<terminal::CDefaultTerminalLaunchProfileService> m_profiles;
+	std::optional<TaskRemoteScope> m_remoteScope;
 };
 
 } // namespace
@@ -340,9 +408,18 @@ std::shared_ptr<ITaskExecutionSessionFactory> CreateRuntimeTaskTerminalSessionFa
 	std::shared_ptr<terminal::CTerminalRuntimeService> runtime,
 	std::shared_ptr<terminal::CDefaultTerminalLaunchProfileService> profiles)
 {
-	if (!runtime || !profiles) return {};
+	if (!runtime || !profiles || runtime->HasDedicatedTaskSessionFactory()) return {};
 	return std::make_shared<CRuntimeTaskTerminalSessionFactory>(
 		std::move(runtime), std::move(profiles));
+}
+
+std::shared_ptr<ITaskExecutionSessionFactory> CreateRemoteRuntimeTaskTerminalSessionFactory(
+	std::shared_ptr<terminal::CTerminalRuntimeService> runtime,
+	const platform::uri::Uri& folder, std::uint64_t epoch)
+{
+	TaskRemoteScope scope{ folder, epoch };
+	if (!runtime || !runtime->HasDedicatedTaskSessionFactory() || !scope.IsValid()) return {};
+	return std::make_shared<CRuntimeTaskTerminalSessionFactory>(std::move(runtime), nullptr, std::move(scope));
 }
 
 } // namespace workbench::tasks

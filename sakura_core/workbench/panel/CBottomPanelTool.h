@@ -1,5 +1,5 @@
 ﻿/*! @file
-	@brief Bottom panel tabs for Terminal, Problems, and Output projections
+	@brief Bottom panel view containers and native page projections
 */
 /*
 	Copyright (C) 2026, Sakura Editor Organization
@@ -22,6 +22,8 @@
 #include <string>
 #include <string_view>
 
+namespace debug::window { class DebugWorkbenchTool; }
+namespace workbench::ports { class CPortsTool; }
 namespace workbench::viewcontainer {
 class IViewContainerPageHostService;
 }
@@ -39,14 +41,14 @@ enum class EBottomPanelContainerSupport : std::uint8_t {
 	Invalid,
 };
 
-//! Ports and Debug Console are known upstream containers, but this fork has no
-//! production page authority for either one. Unknown IDs are invalid rather
-//! than aliases for Terminal.
+//! Optional pages require their native projection and, for Ports, a live
+//! remote authority. Unknown IDs must not be treated as Terminal.
 [[nodiscard]] constexpr EBottomPanelContainerSupport ClassifyBottomPanelContainer(
-	const std::string_view containerId) noexcept
+	const std::string_view containerId, bool hasConsole = false, bool hasPorts = false) noexcept
 {
 	if (containerId == containerIds::Problems || containerId == containerIds::Output
-		|| containerId == containerIds::Terminal) {
+		|| containerId == containerIds::Terminal || (hasConsole && containerId == containerIds::DebugConsole)
+		|| (hasPorts && containerId == containerIds::Ports)) {
 		return EBottomPanelContainerSupport::Supported;
 	}
 	if (containerId == containerIds::Ports || containerId == containerIds::DebugConsole) {
@@ -55,15 +57,8 @@ enum class EBottomPanelContainerSupport : std::uint8_t {
 	return EBottomPanelContainerSupport::Invalid;
 }
 
-//! Panel view containers follow VS Code's left-to-right order. VS Code also
-//! contributes Ports and Debug Console to this Part; both are omitted here.
-//! Neither has a native view projection, and neither the Remote Development
-//! authority that Ports forwards through nor the DAP adapter transport that a
-//! Debug Console reads exists in this fork. A tab that can never be selected is
-//! chrome that promises a surface, so the container is omitted rather than
-//! rendered inert. The divergence and its reason are recorded in
-//! workbench/CLAUDE.md; the pure Ports and Debug Console models are untouched.
-enum class BottomPanelTab { Problems, Output, Terminal };
+//! Compatibility values are independent of visual order.
+enum class BottomPanelTab { Problems, Output, Terminal, DebugConsole, Ports };
 
 //! Typed I06 seam for moving the selected page into or out of the physical
 //! Panel host. Neither transition owns the page model or TerminalInstance.
@@ -217,6 +212,11 @@ public:
 	void Close() override;
 
 	[[nodiscard]] terminal::CTerminalTool* Terminal() noexcept;
+	//! Borrowed until Close. Set before Create. The caller retains each
+	//! service and pumps it independently of the selected or visible page.
+	void SetAuxiliaryTools(debug::window::DebugWorkbenchTool* console, ports::CPortsTool* portsTool);
+	//! The layout owner commits any replacement selection on disconnect.
+	void SetPortsAvailable(bool available);
 	void SetPalette(const theme::ThemePalette& palette);
 	//! Applies an already-committed value projection without querying any producer or callback.
 	void SetProblemsSnapshot(win32::ProblemsPanelSnapshot snapshot);

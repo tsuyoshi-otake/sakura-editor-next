@@ -80,6 +80,16 @@ constexpr std::array kNativeSurfaceMappings{
 		kPanelLocations, BuiltinActiveSurface::Problems },
 	NativeSurfaceMapping{ layout::ids::viewContainer::Output, layout::ids::view::Output,
 		kPanelLocations, BuiltinActiveSurface::Output },
+	NativeSurfaceMapping{ layout::ids::viewContainer::RunAndDebug, layout::ids::view::DebugVariables,
+		kSideBarLocations, BuiltinActiveSurface::RunAndDebug },
+	NativeSurfaceMapping{ layout::ids::viewContainer::RunAndDebug, layout::ids::view::DebugCallStack,
+		kSideBarLocations, BuiltinActiveSurface::RunAndDebug },
+	NativeSurfaceMapping{ layout::ids::viewContainer::RunAndDebug, layout::ids::view::DebugBreakpoints,
+		kSideBarLocations, BuiltinActiveSurface::RunAndDebug },
+	NativeSurfaceMapping{ layout::ids::viewContainer::DebugConsole, layout::ids::view::DebugConsole,
+		kPanelLocations, BuiltinActiveSurface::DebugConsole },
+	NativeSurfaceMapping{ layout::ids::viewContainer::Ports, layout::ids::view::Ports,
+		kPanelLocations, BuiltinActiveSurface::Ports },
 };
 
 template<typename T>
@@ -110,9 +120,8 @@ template<typename T>
 
 //! Every ViewContainer VS Code itself declares, whether or not this shell can render it.
 //!
-//! Membership is deliberately wider than `kNativeSurfaceMappings`: Run and Debug, Ports,
-//! and Debug Console are real VS Code containers with no native surface here, and they
-//! must keep failing closed as `UnsupportedSurface` rather than being silently skipped.
+//! A known container may still name an unsupported child, for example Watch.
+//! A native mapping does not authorize a connection or make the Ports page available.
 constexpr std::array kBuiltinViewContainerIds{
 	layout::ids::viewContainer::Explorer,
 	layout::ids::viewContainer::Search,

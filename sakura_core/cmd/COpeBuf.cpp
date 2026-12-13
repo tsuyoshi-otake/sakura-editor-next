@@ -12,6 +12,7 @@
 	Please contact the copyright holder to use this code for other purpose.
 */
 #include "StdAfx.h"
+#include <utility>
 #include "cmd/COpeBuf.h"
 #include "cmd/COpeBlk.h"// 2002/2/10 aroka
 
@@ -72,6 +73,13 @@ bool COpeBuf::AppendOpeBlk( COpeBlk* pcOpeBlk )
 	m_vCOpeBlkArr.push_back(pcOpeBlk);
 	m_nCurrentPointer++;
 	return true;
+}
+
+void COpeBuf::SwapRevertHistory( COpeBuf& staged ) noexcept
+{
+	m_vCOpeBlkArr.swap( staged.m_vCOpeBlkArr );
+	std::swap( m_nCurrentPointer, staged.m_nCurrentPointer );
+	std::swap( m_nNoModifiedIndex, staged.m_nNoModifiedIndex );
 }
 
 /* 全要素のクリア */

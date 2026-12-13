@@ -8,6 +8,14 @@
 */
 #include "StdAfx.h"
 #include "CDocFile.h"
+#include "CEditDoc.h"
+
+bool CDocFile::IsChgCodeSet() const
+{
+	// Remote resources have a version token in the editor, no Win32 timestamp.
+	return (!IsFileTimeZero() || (m_pcDocRef && m_pcDocRef->IsRemoteDocument()))
+		&& (m_sFileInfo.eCharCode != m_sFileInfo.eCharCodeLoad || m_sFileInfo.bBomExist != m_sFileInfo.bBomExistLoad);
+}
 
 /*
 	保存時のファイルのパス（マクロ用）の取得

@@ -5,6 +5,8 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include "CSelectLang.h"
+#include "sakura_rc.h"
 #include "cxx/ResourceHolder.hpp"
 
 #include <gtest/gtest.h>
@@ -23,6 +25,8 @@
 #include <vector>
 
 #include "workbench/explorer/CExplorerTool.h"
+#include "workbench/explorer/ExplorerContextMenuModel.h"
+#include "../remote/RemoteFileFixture.h"
 
 namespace {
 
@@ -137,9 +141,8 @@ std::wstring ItemText(HWND tree, HTREEITEM item)
 	return TreeView_GetItem(tree, &value) ? std::wstring(text) : std::wstring{};
 }
 
-// The open folder has no row of its own: VS Code draws a root row only in a
-// multi-root workspace, so with one folder the tree's top level *is* that
-// folder's contents. Passing nullptr as the parent addresses that level.
+// A single folder contributes its children at this level. Multiple roots
+// contribute one named row per configured folder here.
 constexpr HTREEITEM kWorkspaceLevel = nullptr;
 
 HTREEITEM FindDirectChild(HWND tree, HTREEITEM parent, std::wstring_view text)
@@ -330,6 +333,982 @@ TEST(ExplorerTool, ExistingWelcomeVariantsKeepTheirActionSets)
 	const auto emptyWorkspace = BuildExplorerWelcomeBlocks(ExplorerWelcomeState::EmptyWorkspace);
 	ASSERT_EQ(2u, emptyWorkspace.size());
 	EXPECT_EQ(ExplorerWelcomeAction::AddFolder, emptyWorkspace[1].action);
+}
+
+class RemoteListings final {
+public:
+	struct Request {
+		std::wstring path;
+		bool continued{};
+		remote::RemoteFiles::PageCallback reply;
+	};
+	std::vector<Request> requests;
+	std::vector<std::uint64_t> cancelled;
+	struct Creation {
+		std::wstring path;
+		bool directory;
+		remote::RemoteFiles::MetadataCallback reply;
+	};
+	std::vector<Creation> creations;
+
+	workbench::explorer::ExplorerRemoteOperations Operations()
+	{
+		return {
+			.list = [this](std::wstring path, std::optional<remote::RemoteCursor> cursor,
+				remote::RemoteFiles::PageCallback reply) -> std::uint64_t {
+				requests.push_back({ std::move(path), cursor.has_value(), std::move(reply) });
+				return requests.size();
+			},
+			.cancel = [this](std::uint64_t id) { cancelled.push_back(id); },
+		};
+	}
+
+	void Complete(std::size_t index, remote::RemotePage page)
+	{
+		ASSERT_LT(index, requests.size());
+		auto reply = std::move(requests[index].reply);
+		ASSERT_TRUE(reply);
+		reply(std::move(page));
+	}
+
+	workbench::explorer::ExplorerRemoteOperations WritableOperations()
+	{
+		auto operations = Operations();
+		operations.create = [this](std::wstring path, bool directory,
+			remote::RemoteFiles::MetadataCallback reply) -> std::uint64_t {
+			creations.push_back({ std::move(path), directory, std::move(reply) });
+			return 100 + creations.size();
+		};
+		return operations;
+	}
+
+	void CompleteCreate(std::size_t index, std::wstring error = {})
+	{
+		ASSERT_LT(index, creations.size());
+		auto& creation = creations[index];
+		auto reply = std::move(creation.reply);
+		ASSERT_TRUE(reply);
+		remote::RemoteMetadata result;
+		result.epoch = 42;
+		result.errorCode = std::move(error);
+		result.entry.path = creation.path;
+		result.entry.type = creation.directory ? L"directory" : L"file";
+		result.entry.links = 1;
+		reply(std::move(result));
+	}
+};
+
+TEST(ExplorerTool, RemoteMenuOffersOnlyAvailableLinuxOperationsWithoutTrash)
+{
+	using namespace workbench::explorer;
+	using Row = ExplorerContextMenuRow;
+	using Kind = EExplorerResourceKind;
+	const auto create = Row::Command("explorer.newFile");
+	const auto folder = Row::Command("explorer.newFolder");
+	const auto rename = Row::Command("renameFile");
+	const auto remove = Row::Command("deleteFile");
+	EXPECT_EQ((std::vector{ create, folder }), BuildRemoteExplorerContextMenuRows(Kind::WorkspaceRoot, true, true, true));
+	EXPECT_EQ((std::vector{ rename, remove }), BuildRemoteExplorerContextMenuRows(Kind::File, true, true, true));
+	EXPECT_EQ((std::vector{ create, folder, Row::Separator(), rename, remove }),
+		BuildRemoteExplorerContextMenuRows(Kind::Folder, true, true, true));
+	EXPECT_EQ((std::vector{ remove }), BuildRemoteExplorerContextMenuRows(Kind::Folder, false, false, true));
+	EXPECT_TRUE(BuildRemoteExplorerContextMenuRows(Kind::File, true, false, false).empty());
+}
+
+// Use real, opaque RemoteFiles versions from a scripted session. Directory
+// replies stay under test control so they can arrive inside a modal prompt.
+class ExplorerToolRemoteMutation : public remote::test::RemoteFileFixture {
+protected:
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	RemoteListings listings;
+	remote::RemotePage page;
+	remote::RemoteFiles::WatchCallback listener;
+	std::function<void()> onConfirm;
+	bool approved{ true };
+	int confirmations{};
+	int submissions{};
+	std::wstring source, destination;
+	HWND tree{};
+	CExplorerTool tool;
+
+	void SetUp() override
+	{
+		using remote::test::Entry;
+		ASSERT_NE(nullptr, parent.get());
+		ASSERT_TRUE(Connect());
+		script->Expect("list", R"({"entries":[)" + Entry("Data", "directory") + "," +
+			Entry("a.txt") + "," + Entry("A.txt") + "," + Entry("link", "symlink") +
+			R"(],"nextCursor":null,"unsupportedNames":0})");
+		remote::test::Capture<remote::RemotePage> captured;
+		ASSERT_NE(0u, files.List(L"", {}, captured));
+		ASSERT_TRUE(Complete(captured));
+		page = captured.Get();
+		ASSERT_TRUE(page.Succeeded());
+		page.entries.push_back({ .path = L"unversioned", .name = L"unversioned", .type = L"file", .links = 1 });
+		auto operations = listings.WritableOperations();
+		operations.watch = [this](auto, auto receive) { listener = std::move(receive); };
+		operations.confirmRename = [this](std::wstring_view from, std::wstring_view to) {
+			++confirmations;
+			source = from;
+			destination = to;
+			if (onConfirm) onConfirm();
+			return approved;
+		};
+		operations.confirmRemove = [confirm = operations.confirmRename](auto from) { return confirm(from, {}); };
+		operations.rename = [this](auto from, auto to, auto version, auto receive) {
+			++submissions;
+			EXPECT_EQ(source, from);
+			EXPECT_EQ(destination, to);
+			EXPECT_TRUE(version.Matches(session.Snapshot(), from));
+			return files.Rename(std::move(from), std::move(to), std::move(version), std::move(receive));
+		};
+		operations.remove = [this](auto from, auto version, auto receive) {
+			++submissions;
+			EXPECT_EQ(source, from);
+			EXPECT_TRUE(destination.empty());
+			EXPECT_TRUE(version.Matches(session.Snapshot(), from));
+			return files.Delete(std::move(from), std::move(version), std::move(receive));
+		};
+		tool.SetCommandCallback([](auto, auto) { ADD_FAILURE() << "local command"; return false; });
+		tool.SetRenameCommitCallback([](auto, auto) { ADD_FAILURE() << "local rename"; });
+		tool.SetRemoteRoot(L"Linux", page.epoch, std::move(operations),
+			[](auto, auto) { ADD_FAILURE() << "unexpected file activation"; });
+		ASSERT_TRUE(tool.Create(parent.get()));
+		tool.Layout({ 0, 0, 400, 300 }, 96);
+		::ShowWindow(parent.get(), SW_SHOWNOACTIVATE);
+		tool.Activate();
+		tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+		ASSERT_NE(nullptr, tree);
+		listings.Complete(0, page);
+		ASSERT_TRUE(listener);
+	}
+
+	void TearDown() override
+	{
+		tool.Close();
+		RemoteFileFixture::TearDown();
+	}
+
+	void Key(UINT key, bool shift = false, LPARAM flags = 0)
+	{
+		// SetKeyboardState changes only this thread's message-queue state.
+		BYTE original[256]{};
+		ASSERT_TRUE(::GetKeyboardState(original));
+		BYTE state[256]{};
+		state[VK_SHIFT] = shift ? 0x80 : 0;
+		ASSERT_TRUE(::SetKeyboardState(state));
+		(void)::SendMessageW(tree, WM_KEYDOWN, key, flags);
+		ASSERT_TRUE(::SetKeyboardState(original));
+	}
+
+	void Rename(const wchar_t* input, bool cancel = false)
+	{
+		Key(VK_F2);
+		const auto edit = TreeView_GetEditControl(tree);
+		ASSERT_NE(nullptr, edit);
+		ASSERT_TRUE(::SetWindowTextW(edit, input));
+		(void)TreeView_EndEditLabelNow(tree, cancel ? TRUE : FALSE);
+	}
+
+	void InvalidateRoot()
+	{
+		remote::RemoteChanges hint;
+		hint.epoch = page.epoch;
+		hint.paths = { L"" };
+		auto callback = listener;
+		callback(std::move(hint));
+	}
+};
+
+TEST_F(ExplorerToolRemoteMutation, RenameRequiresApprovalAndReconcilesTheExactCase)
+{
+	const auto lower = FindDirectChild(tree, nullptr, L"a.txt");
+	const auto upper = FindDirectChild(tree, nullptr, L"A.txt");
+	ASSERT_NE(nullptr, lower);
+	ASSERT_NE(nullptr, upper);
+	ASSERT_TRUE(TreeView_SelectItem(tree, lower));
+	Rename(L"x", true);
+	Rename(L"a.txt");
+	Rename(L"../escape");
+	EXPECT_EQ(0, confirmations);
+	approved = false;
+	Rename(L"refused");
+	EXPECT_EQ(1, confirmations);
+	EXPECT_EQ(0, submissions);
+	approved = true;
+	onConfirm = [&] {
+		EXPECT_FALSE(tool.CreateEntryFromSelection(false));
+		EXPECT_FALSE(tool.BeginRenameEntry(L"a.txt"));
+		Key(VK_DELETE, true);
+	};
+	script->Expect("rename", remote::test::Entry("a.TXT"), R"("newPath":"a.TXT")");
+	Rename(L"a.TXT");
+	EXPECT_EQ(L"a.txt", source);
+	EXPECT_EQ(L"a.TXT", destination);
+	EXPECT_EQ(2, confirmations);
+	EXPECT_EQ(1, submissions);
+	tool.Refresh();
+	Key(VK_DELETE, true);
+	EXPECT_EQ(2, confirmations);
+	ASSERT_TRUE(Until([&] { return listings.requests.size() == 2; }));
+	EXPECT_TRUE(listings.requests[1].path.empty());
+	EXPECT_FALSE(tool.CreateEntryFromSelection(false));
+	page.entries[1].path = page.entries[1].name = L"a.TXT";
+	page.entries[1].version = {};
+	listings.Complete(1, page);
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"a.txt"));
+	EXPECT_EQ(upper, FindDirectChild(tree, nullptr, L"A.txt"));
+	const auto renamed = FindDirectChild(tree, nullptr, L"a.TXT");
+	ASSERT_NE(nullptr, renamed);
+	EXPECT_EQ(renamed, TreeView_GetSelection(tree));
+	EXPECT_TRUE(listings.cancelled.empty());
+}
+
+TEST_F(ExplorerToolRemoteMutation, PermanentRemovalRejectsNonemptyFoldersAndNeverFallsBackFromPlainDelete)
+{
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"link"));
+	ASSERT_TRUE(TreeView_SelectItem(tree, FindDirectChild(tree, nullptr, L"unversioned")));
+	Key(VK_F2);
+	EXPECT_EQ(nullptr, TreeView_GetEditControl(tree));
+	Key(VK_DELETE, true);
+	const auto folder = FindDirectChild(tree, nullptr, L"Data");
+	ASSERT_NE(nullptr, folder);
+	ASSERT_TRUE(TreeView_SelectItem(tree, folder));
+	Key(VK_DELETE);
+	Key(VK_DELETE, true, (1L << 30));
+	EXPECT_EQ(0, confirmations);
+	approved = false;
+	Key(VK_DELETE, true);
+	EXPECT_EQ(1, confirmations);
+	EXPECT_EQ(0, submissions);
+	approved = true;
+	script->Expect("delete", {}, R"("path":"Data")", "not_empty");
+	Key(VK_DELETE, true);
+	ASSERT_TRUE(Until([&] { return FindDirectChild(tree, nullptr, LS(STR_WORKBENCH_EXPLORER_REMOTE_NOT_EMPTY)) != nullptr; }));
+	EXPECT_EQ(folder, TreeView_GetSelection(tree));
+	EXPECT_EQ(1u, listings.requests.size());
+	ASSERT_TRUE(TreeView_SelectItem(tree, FindDirectChild(tree, nullptr, L"A.txt")));
+	script->Expect("delete", "{}", R"("path":"A.txt")");
+	Key(VK_DELETE, true);
+	ASSERT_TRUE(Until([&] { return listings.requests.size() == 2; }));
+	page.entries.erase(page.entries.begin() + 2);
+	listings.Complete(1, page);
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"A.txt"));
+	EXPECT_NE(nullptr, FindDirectChild(tree, nullptr, L"a.txt"));
+	EXPECT_EQ(2, submissions);
+}
+
+TEST_F(ExplorerToolRemoteMutation, StaleVersionsDuringEditOrPromptNeverAuthorizeAReplacement)
+{
+	const auto lower = FindDirectChild(tree, nullptr, L"a.txt");
+	ASSERT_NE(nullptr, lower);
+	ASSERT_TRUE(TreeView_SelectItem(tree, lower));
+	auto entry = remote::test::Entry("a.txt");
+	entry.replace(entry.find(remote::test::kVersion), 64, 64, 'd');
+	script->Expect("stat", entry);
+	remote::test::Capture<remote::RemoteMetadata> replacement;
+	ASSERT_NE(0u, files.Stat(L"a.txt", replacement));
+	ASSERT_TRUE(Complete(replacement));
+	ASSERT_TRUE(replacement.Get().Succeeded());
+	auto changed = page;
+	changed.entries[1] = replacement.Get().entry;
+	InvalidateRoot();
+	Key(VK_F2);
+	ASSERT_TRUE(::SetWindowTextW(TreeView_GetEditControl(tree), L"new.txt"));
+	listings.Complete(1, changed);
+	(void)TreeView_EndEditLabelNow(tree, FALSE);
+	EXPECT_EQ(0, confirmations);
+	EXPECT_NE(nullptr, FindDirectChild(tree, nullptr, LS(STR_WORKBENCH_EXPLORER_REMOTE_CHANGE_STALE)));
+	onConfirm = [&] {
+		InvalidateRoot();
+		listings.Complete(2, page);
+	};
+	Key(VK_DELETE, true);
+	EXPECT_EQ(1, confirmations);
+	EXPECT_EQ(0, submissions);
+	EXPECT_EQ(lower, TreeView_GetSelection(tree));
+	onConfirm = [&] { tool.SetRemoteRoot(L"Other", page.epoch, listings.Operations(), {}); };
+	Key(VK_DELETE, true);
+	EXPECT_EQ(2, confirmations);
+	EXPECT_EQ(0, submissions);
+}
+
+TEST_F(ExplorerToolRemoteMutation, LostAcknowledgementForbidsReplayUntilExplicitRefresh)
+{
+	const auto lower = FindDirectChild(tree, nullptr, L"a.txt");
+	ASSERT_NE(nullptr, lower);
+	ASSERT_TRUE(TreeView_SelectItem(tree, lower));
+	script->Expect("delete", {}, R"("path":"a.txt")", "lost_ack");
+	Key(VK_DELETE, true);
+	ASSERT_TRUE(Until([&] { return FindDirectChild(tree, nullptr, LS(STR_WORKBENCH_EXPLORER_REMOTE_CHANGE_UNKNOWN)) != nullptr; }));
+	Key(VK_DELETE, true);
+	EXPECT_FALSE(tool.BeginRenameEntry(L"a.txt"));
+	EXPECT_EQ(1, confirmations);
+	EXPECT_EQ(1, submissions);
+	EXPECT_EQ(1u, listings.requests.size());
+	EXPECT_EQ(lower, TreeView_GetSelection(tree));
+	tool.Refresh();
+	EXPECT_EQ(2u, listings.requests.size());
+}
+
+TEST(ExplorerTool, RemoteCreatesUseSelectedLinuxParentAndReconcileWithoutAWatcher)
+{
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
+	RemoteListings listings;
+	std::vector<std::wstring> opened;
+	CExplorerTool tool;
+	tool.SetRemoteRoot(L"Linux", 42, listings.WritableOperations(),
+		[&](std::wstring_view path, ExplorerFileActivationKind kind) {
+			EXPECT_EQ(ExplorerFileActivationKind::Pinned, kind);
+			opened.emplace_back(path);
+		});
+	ASSERT_TRUE(tool.Create(parent.get()));
+	tool.Layout({ 0, 0, 400, 300 }, 96);
+	::ShowWindow(parent.get(), SW_SHOWNOACTIVATE);
+	tool.Activate();
+	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	remote::RemotePage root;
+	root.epoch = 42;
+	root.entries = {
+		{ .path = L"Src", .name = L"Src", .type = L"directory" },
+		{ .path = L"src", .name = L"src", .type = L"directory" },
+	};
+	listings.Complete(0, root);
+	const auto src = FindDirectChild(tree, nullptr, L"src");
+	ASSERT_NE(nullptr, src);
+	ASSERT_TRUE(TreeView_SelectItem(tree, src));
+	ASSERT_TRUE(tool.CreateEntryFromSelection(false));
+	const auto edit = TreeView_GetEditControl(tree);
+	ASSERT_NE(nullptr, edit);
+	ASSERT_EQ(2u, listings.requests.size());
+	EXPECT_EQ(L"src", listings.requests[1].path);
+	remote::RemotePage folder;
+	folder.epoch = 42;
+	listings.Complete(1, folder); // the expansion reply cannot displace the input
+	EXPECT_EQ(edit, TreeView_GetEditControl(tree));
+	ASSERT_TRUE(::SetWindowTextW(edit, L"\u540d:?."));
+	(void)TreeView_EndEditLabelNow(tree, FALSE);
+	ASSERT_EQ(1u, listings.creations.size());
+	EXPECT_EQ(L"src/\u540d:?.", listings.creations[0].path);
+	EXPECT_FALSE(listings.creations[0].directory);
+	EXPECT_FALSE(tool.CreateEntryFromSelection(true)); // a publication is pending
+	tool.Refresh();
+	EXPECT_TRUE(listings.cancelled.empty());
+	EXPECT_TRUE(opened.empty());
+	listings.CompleteCreate(0);
+	EXPECT_EQ((std::vector<std::wstring>{ L"src/\u540d:?." }), opened);
+	ASSERT_EQ(3u, listings.requests.size());
+	EXPECT_EQ(L"src", listings.requests.back().path);
+	folder.entries = { { .path = L"src/\u540d:?.", .name = L"\u540d:?.", .type = L"file", .links = 1 } };
+	listings.Complete(2, folder);
+	const auto file = FindDirectChild(tree, src, L"\u540d:?.");
+	ASSERT_NE(nullptr, file);
+	EXPECT_EQ(file, TreeView_GetSelection(tree));
+	ASSERT_TRUE(tool.CreateEntryFromSelection(true));
+	ASSERT_TRUE(::SetWindowTextW(TreeView_GetEditControl(tree), L"Sub"));
+	(void)TreeView_EndEditLabelNow(tree, FALSE);
+	ASSERT_EQ(2u, listings.creations.size());
+	EXPECT_EQ(L"src/Sub", listings.creations[1].path);
+	EXPECT_TRUE(listings.creations[1].directory);
+	listings.CompleteCreate(1);
+	ASSERT_EQ(4u, listings.requests.size());
+	folder.entries.push_back({ .path = L"src/Sub", .name = L"Sub", .type = L"directory" });
+	listings.Complete(3, folder);
+	const auto sub = FindDirectChild(tree, src, L"Sub");
+	ASSERT_NE(nullptr, sub);
+	EXPECT_EQ(sub, TreeView_GetSelection(tree));
+	EXPECT_EQ(1u, opened.size());
+}
+
+TEST(ExplorerTool, RemoteCreateFailuresAndDisconnectNeverCommitToLocalStorageOrRetry)
+{
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
+	RemoteListings listings;
+	CExplorerTool tool;
+	tool.SetCreateCommitCallback([](auto, auto, bool) { ADD_FAILURE() << "local mutation"; });
+	tool.SetRemoteRoot(L"Linux", 42, listings.WritableOperations(),
+		[](auto, auto) { ADD_FAILURE() << "unexpected activation"; });
+	ASSERT_TRUE(tool.Create(parent.get()));
+	tool.Layout({ 0, 0, 400, 300 }, 96);
+	::ShowWindow(parent.get(), SW_SHOWNOACTIVATE);
+	tool.Activate();
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	remote::RemotePage root;
+	root.epoch = 42;
+	root.entries = { { .path = L"kept", .name = L"kept", .type = L"file", .links = 1 } };
+	listings.Complete(0, root);
+	const auto kept = TreeView_GetRoot(tree);
+	ASSERT_NE(nullptr, kept);
+	ASSERT_TRUE(TreeView_SelectItem(tree, kept));
+	const auto edit = [&](const wchar_t* name, bool cancel = false) {
+		ASSERT_TRUE(tool.CreateEntryFromSelection(false));
+		ASSERT_TRUE(::SetWindowTextW(TreeView_GetEditControl(tree), name));
+		(void)TreeView_EndEditLabelNow(tree, cancel ? TRUE : FALSE);
+	};
+	edit(L"cancelled", true);
+	edit(L"../outside");
+	EXPECT_TRUE(listings.creations.empty());
+	EXPECT_NE(nullptr, FindDirectChild(tree, nullptr, LS(STR_WORKBENCH_EXPLORER_REMOTE_CREATE_INVALID)));
+	edit(L"kept");
+	listings.CompleteCreate(0, L"exists");
+	EXPECT_NE(nullptr, FindDirectChild(tree, nullptr, LS(STR_WORKBENCH_EXPLORER_REMOTE_CREATE_EXISTS)));
+	edit(L"restricted");
+	listings.CompleteCreate(1, L"permission_denied");
+	EXPECT_NE(nullptr, FindDirectChild(tree, nullptr, LS(STR_WORKBENCH_EXPLORER_REMOTE_PERMISSION)));
+	edit(L"uncertain");
+	listings.CompleteCreate(2, L"outcome_unknown");
+	EXPECT_NE(nullptr, FindDirectChild(tree, nullptr, LS(STR_WORKBENCH_EXPLORER_REMOTE_CREATE_UNKNOWN)));
+	EXPECT_EQ(kept, TreeView_GetSelection(tree));
+	EXPECT_EQ(kept, FindDirectChild(tree, nullptr, L"kept"));
+	EXPECT_EQ(1u, listings.requests.size());
+	ASSERT_EQ(3u, listings.creations.size());
+	EXPECT_EQ(L"kept", listings.creations[0].path);
+	edit(L"pending");
+	tool.SetRemoteRoot(L"Disconnected", 0, {}, {});
+	EXPECT_EQ((std::vector<std::uint64_t>{104}), listings.cancelled);
+	listings.CompleteCreate(3);
+	EXPECT_EQ(4u, listings.creations.size());
+	EXPECT_FALSE(tool.CreateEntryFromSelection(false));
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"pending"));
+}
+
+TEST(ExplorerTool, RemotePagesPreserveCaseAndSelectOnlyRemoteRegularFiles)
+{
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
+	RemoteListings listings;
+	std::vector<std::wstring> opened;
+	CExplorerTool tool;
+	tool.SetFileActivationCallback([](std::wstring_view, ExplorerFileActivationKind) {
+		ADD_FAILURE() << "remote file reached local activation";
+	});
+	tool.SetRemoteRoot(L"Linux", 42, listings.Operations(), [&](std::wstring_view path, ExplorerFileActivationKind kind) {
+		EXPECT_EQ(ExplorerFileActivationKind::Pinned, kind);
+		opened.emplace_back(path);
+	});
+	ASSERT_TRUE(tool.Create(parent.get()));
+	tool.Layout({ 0, 0, 400, 300 }, 96);
+	tool.Activate();
+	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	ASSERT_TRUE(tool.IsRemote());
+	ASSERT_EQ(1u, listings.requests.size());
+	EXPECT_TRUE(listings.requests[0].path.empty());
+	EXPECT_FALSE(listings.requests[0].continued);
+	ASSERT_NE(nullptr, TreeView_GetRoot(tree)); // Loading
+	remote::RemotePage first;
+	first.epoch = 42;
+	first.entries = {
+		{ .path = L"A", .name = L"A", .type = L"file", .links = 1 },
+		{ .path = L"a", .name = L"a", .type = L"file", .links = 1 },
+	};
+	first.nextCursor.emplace();
+	listings.Complete(0, std::move(first));
+	const auto upper = FindDirectChild(tree, nullptr, L"A");
+	const auto lower = FindDirectChild(tree, nullptr, L"a");
+	ASSERT_NE(nullptr, upper);
+	ASSERT_NE(nullptr, lower);
+	const auto more = TreeView_GetNextSibling(tree, lower);
+	ASSERT_NE(nullptr, more);
+	MSG enter{ tree, WM_KEYDOWN, VK_RETURN };
+	ASSERT_TRUE(TreeView_SelectItem(tree, more));
+	ASSERT_TRUE(tool.PreTranslateMessage(enter));
+	ASSERT_TRUE(tool.PreTranslateMessage(enter));
+	ASSERT_TRUE(PumpMessagesUntil([&] { return listings.requests.size() == 2; }, std::chrono::seconds(1)));
+	EXPECT_TRUE(listings.requests[1].continued);
+	EXPECT_TRUE(opened.empty());
+	remote::RemotePage second;
+	second.epoch = 42;
+	second.entries = {
+		{ .path = L"src", .name = L"src", .type = L"directory" },
+		{ .path = L"link", .name = L"link", .type = L"symlink", .links = 1 },
+		{ .path = L"hard", .name = L"hard", .type = L"file", .links = 2 },
+		{ .path = L"../bad", .name = L"bad", .type = L"file", .links = 1 },
+	};
+	second.unsupportedNames = 1;
+	listings.Complete(1, std::move(second));
+	const auto src = TreeView_GetRoot(tree);
+	ASSERT_NE(nullptr, src);
+	EXPECT_EQ(L"src", ItemText(tree, src));
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"link"));
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"hard"));
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"bad"));
+	EXPECT_NE(nullptr, TreeView_GetNextSibling(tree, lower)); // Unsupported entries
+	ASSERT_TRUE(TreeView_Expand(tree, src, TVE_EXPAND));
+	ASSERT_EQ(3u, listings.requests.size());
+	EXPECT_EQ(L"src", listings.requests[2].path);
+	EXPECT_FALSE(listings.requests[2].continued);
+	remote::RemotePage content;
+	content.epoch = 42;
+	content.entries = {
+		{ .path = L"src/\u540d:?. ", .name = L"\u540d:?. ", .type = L"file", .links = 1 },
+	};
+	listings.Complete(2, std::move(content));
+	const auto child = FindDirectChild(tree, src, L"\u540d:?. ");
+	ASSERT_NE(nullptr, child);
+	for (auto item : { upper, lower, child }) {
+		const auto count = opened.size();
+		ASSERT_TRUE(TreeView_SelectItem(tree, item));
+		ASSERT_TRUE(tool.PreTranslateMessage(enter));
+		ASSERT_TRUE(PumpMessagesUntil([&] { return opened.size() == count + 1; }, std::chrono::seconds(1)));
+	}
+	EXPECT_EQ((std::vector<std::wstring>{ L"A", L"a", L"src/\u540d:?. " }), opened);
+	EXPECT_FALSE(tool.BeginRenameEntry(L"src"));
+	EXPECT_FALSE(tool.BeginCreateEntry(L"src", false));
+	EXPECT_FALSE(tool.CreateEntryFromSelection(true));
+	EXPECT_EQ(L"src/\u540d:?. ", tool.RelativePathLabel(L"src/\u540d:?. "));
+}
+
+TEST(ExplorerTool, RemoteRefreshDisconnectAndCloseFencePendingReadsAndActivations)
+{
+	TemporaryDirectory local;
+	CreateEmptyFile(local.Path() / L"local.txt");
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
+	RemoteListings listings;
+	CExplorerTool tool;
+	tool.SetRoot(local.Path().wstring());
+	ASSERT_TRUE(tool.Create(parent.get()));
+	tool.Layout({ 0, 0, 400, 300 }, 96);
+	tool.Activate();
+	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	tool.SetRemoteRoot(L"Linux", 1, listings.Operations(), [](std::wstring_view, ExplorerFileActivationKind) {
+		ADD_FAILURE() << "stale activation";
+	});
+	tool.SetRoot(L"C:\\unrelated");
+	EXPECT_TRUE(tool.GetRoot().empty());
+	tool.Refresh();
+	ASSERT_EQ(2u, listings.requests.size());
+	EXPECT_EQ((std::vector<std::uint64_t>{ 1 }), listings.cancelled);
+	remote::RemotePage stale;
+	stale.epoch = 1;
+	stale.entries = { { .path = L"stale", .name = L"stale", .type = L"file", .links = 1 } };
+	listings.Complete(0, stale);
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"stale"));
+	remote::RemotePage denied;
+	denied.epoch = 1;
+	denied.errorCode = L"permission_denied";
+	listings.Complete(1, std::move(denied));
+	EXPECT_EQ(1u, TreeView_GetCount(tree));
+	tool.Refresh();
+	remote::RemotePage empty;
+	empty.epoch = 1;
+	listings.Complete(2, std::move(empty));
+	EXPECT_EQ(1u, TreeView_GetCount(tree));
+	tool.Refresh();
+	listings.Complete(3, stale);
+	const auto item = FindDirectChild(tree, nullptr, L"stale");
+	ASSERT_NE(nullptr, item);
+	ASSERT_TRUE(TreeView_SelectItem(tree, item));
+	MSG enter{ tree, WM_KEYDOWN, VK_RETURN };
+	ASSERT_TRUE(tool.PreTranslateMessage(enter));
+	tool.SetRemoteRoot(L"Other", 2, listings.Operations(), {});
+	listings.Complete(4, stale); // wrong epoch
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"stale"));
+	tool.SetRemoteRoot(L"Offline", 0, {}, {});
+	EXPECT_TRUE(tool.IsRemote());
+	EXPECT_EQ(1u, TreeView_GetCount(tree)); // Explicit unavailable state
+	tool.ClearRemoteRoot();
+	EXPECT_FALSE(tool.IsRemote());
+	EXPECT_EQ(local.Path().wstring(), tool.GetRoot());
+	ASSERT_TRUE(PumpMessagesUntil([&] {
+		return FindDirectChild(tree, nullptr, L"local.txt") != nullptr;
+	}, std::chrono::seconds(10)));
+	tool.SetRemoteRoot(L"Linux", 1, listings.Operations(), {});
+	tool.Close();
+	EXPECT_EQ((std::vector<std::uint64_t>{ 1, 6 }), listings.cancelled);
+	listings.Complete(5, std::move(stale)); // A late completion owns no HWND.
+}
+
+TEST(ExplorerTool, RemoteRevealFollowsOnlyExactAncestorsWithoutReopeningOrTakingFocus)
+{
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
+	RemoteListings listings;
+	CExplorerTool tool;
+	tool.SetRemoteRoot(L"Linux", 41, listings.Operations(), [](auto, auto) { ADD_FAILURE() << "reopened"; });
+	ASSERT_TRUE(tool.Create(parent.get()));
+	tool.Layout({ 0, 0, 400, 300 }, 96);
+	tool.Activate();
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	const auto focus = ::GetFocus();
+	tool.RevealRemoteFile(41, L"dir/a");
+	tool.RevealRemoteFile(40, L"Dir/a");
+	EXPECT_EQ(1u, listings.requests.size());
+
+	remote::RemotePage page;
+	page.epoch = 41;
+	page.entries = { { .path = L"Dir", .name = L"Dir", .type = L"directory" } };
+	page.nextCursor.emplace();
+	listings.Complete(0, page);
+	ASSERT_TRUE(PumpMessagesUntil([&] { return listings.requests.size() == 2; }, std::chrono::seconds(1)));
+	EXPECT_TRUE(listings.requests[1].continued);
+	page.nextCursor.reset();
+	page.entries = { { .path = L"dir", .name = L"dir", .type = L"directory" } };
+	listings.Complete(1, page);
+	ASSERT_TRUE(PumpMessagesUntil([&] { return listings.requests.size() == 3; }, std::chrono::seconds(1)));
+	EXPECT_EQ(L"dir", listings.requests[2].path);
+	tool.RevealRemoteFile(41, L"dir/a");
+	EXPECT_EQ(3u, listings.requests.size());
+	page.entries = {
+		{ .path = L"dir/a", .name = L"a", .type = L"file", .links = 1 },
+		{ .path = L"dir/A", .name = L"A", .type = L"file", .links = 1 }
+	};
+	listings.Complete(2, page);
+	const auto dir = FindDirectChild(tree, nullptr, L"dir");
+	ASSERT_NE(nullptr, dir);
+	const auto lower = FindDirectChild(tree, dir, L"a");
+	ASSERT_NE(nullptr, lower);
+	ASSERT_TRUE(PumpMessagesUntil([&] { return TreeView_GetSelection(tree) == lower; }, std::chrono::seconds(1)));
+	EXPECT_NE(0u, TreeView_GetItemState(tree, dir, TVIS_EXPANDED));
+	tool.RevealRemoteFile(41, L"dir/A");
+	EXPECT_EQ(FindDirectChild(tree, dir, L"A"), TreeView_GetSelection(tree));
+	EXPECT_EQ(3u, listings.requests.size());
+	EXPECT_EQ(focus, ::GetFocus());
+}
+
+TEST(ExplorerTool, RemoteRevealYieldsToNavigationStopsAtPageLimitAndDropsOldSessions)
+{
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
+	RemoteListings listings;
+	CExplorerTool tool;
+	tool.SetRemoteRoot(L"Linux", 1, listings.Operations(), {});
+	ASSERT_TRUE(tool.Create(parent.get()));
+	tool.Layout({ 0, 0, 400, 300 }, 96);
+	tool.Activate();
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	remote::RemotePage page;
+	page.epoch = 1;
+	page.entries = {
+		{ .path = L"dir", .name = L"dir", .type = L"directory" },
+		{ .path = L"file", .name = L"file", .type = L"file", .links = 1 }
+	};
+	page.nextCursor.emplace();
+	listings.Complete(0, page);
+	tool.RevealRemoteFile(1, L"dir/child");
+	const auto file = FindDirectChild(tree, nullptr, L"file");
+	ASSERT_NE(nullptr, file);
+	ASSERT_EQ(2u, listings.requests.size());
+	ASSERT_TRUE(TreeView_SelectItem(tree, file));
+	::SendMessageW(tree, WM_KEYDOWN, VK_END, 0);
+	const auto chosen = TreeView_GetSelection(tree);
+	page.entries = { { .path = L"dir/child", .name = L"child", .type = L"file", .links = 1 } };
+	listings.Complete(1, page);
+	const auto drain = [] { (void)PumpMessagesUntil([] { return true; }, std::chrono::milliseconds(1)); };
+	drain();
+	EXPECT_EQ(chosen, TreeView_GetSelection(tree));
+
+	tool.RevealRemoteFile(1, L"unlisted");
+	page.entries.clear();
+	for (std::size_t i = 2; i < 9; ++i) {
+		ASSERT_EQ(i + 1, listings.requests.size());
+		ASSERT_TRUE(listings.requests[i].continued);
+		listings.Complete(i, page);
+		drain();
+	}
+	EXPECT_EQ(9u, listings.requests.size());
+	tool.SetRemoteRoot(L"Other", 2, listings.Operations(), {});
+	tool.RevealRemoteFile(2, L"dir/child");
+	tool.SetRemoteRoot(L"Third", 3, listings.Operations(), {});
+	listings.Complete(9, page);
+	page.epoch = 3;
+	page.entries = { { .path = L"dir", .name = L"dir", .type = L"directory" } };
+	listings.Complete(10, page);
+	drain();
+	EXPECT_EQ(11u, listings.requests.size());
+	EXPECT_EQ(0u, TreeView_GetItemState(tree, FindDirectChild(tree, nullptr, L"dir"), TVIS_EXPANDED));
+}
+
+TEST(ExplorerTool, RemoteWatchReconcilesOnlyExpandedListingsAndRetainsRowsOnFailure)
+{
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
+	RemoteListings listings;
+	std::vector<std::wstring> watched;
+	remote::RemoteFiles::WatchCallback listener;
+	auto operations = listings.Operations();
+	operations.watch = [&](auto paths, auto receive) {
+		watched = std::move(paths);
+		listener = std::move(receive);
+	};
+	CExplorerTool tool;
+	tool.SetRemoteRoot(L"Linux", 41, std::move(operations), [](auto, auto) { ADD_FAILURE() << "unexpected activation"; });
+	ASSERT_TRUE(tool.Create(parent.get()));
+	tool.Layout({ 0, 0, 400, 300 }, 96);
+	tool.Activate();
+	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	remote::RemotePage root;
+	root.epoch = 41;
+	root.entries = {
+		{ .path = L"dir", .name = L"dir", .type = L"directory" },
+		{ .path = L"file", .name = L"file", .type = L"file", .links = 1 },
+	};
+	listings.Complete(0, root);
+	EXPECT_EQ((std::vector<std::wstring>{ L"" }), watched);
+	const auto dir = FindDirectChild(tree, nullptr, L"dir");
+	const auto file = FindDirectChild(tree, nullptr, L"file");
+	ASSERT_NE(nullptr, file);
+	ASSERT_NE(nullptr, dir);
+	ASSERT_TRUE(TreeView_Expand(tree, dir, TVE_EXPAND));
+	remote::RemotePage nested;
+	nested.epoch = 41;
+	nested.entries = { { .path = L"dir/a", .name = L"a", .type = L"file", .links = 1 } };
+	listings.Complete(1, nested);
+	ASSERT_EQ((std::vector<std::wstring>{ L"", L"dir" }), watched);
+	ASSERT_TRUE(listener);
+	auto notify = [&](std::uint64_t epoch, std::vector<std::wstring> paths) {
+		remote::RemoteChanges hint;
+		hint.epoch = epoch;
+		hint.paths = std::move(paths);
+		auto callback = listener;
+		callback(std::move(hint));
+	};
+	notify(40, { L"dir" });
+	notify(41, { L"DIR", L"outside" });
+	EXPECT_EQ(2u, listings.requests.size());
+	notify(41, { L"dir", L"dir" });
+	ASSERT_EQ(3u, listings.requests.size());
+	EXPECT_EQ(L"dir", listings.requests.back().path);
+	remote::RemotePage denied;
+	denied.epoch = 41;
+	denied.errorCode = L"permission_denied";
+	listings.Complete(2, denied);
+	EXPECT_NE(nullptr, FindDirectChild(tree, dir, L"a"));
+	notify(41, { L"dir" });
+	nested.entries = { { .path = L"dir/A", .name = L"A", .type = L"file", .links = 1 } };
+	listings.Complete(3, nested);
+	EXPECT_EQ(nullptr, FindDirectChild(tree, dir, L"a"));
+	const auto upper = FindDirectChild(tree, dir, L"A");
+	ASSERT_NE(nullptr, upper);
+	ASSERT_TRUE(TreeView_SelectItem(tree, upper));
+	notify(41, { L"" });
+	root.entries.erase(root.entries.begin() + 1);
+	listings.Complete(4, root);
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"file"));
+	EXPECT_EQ(dir, FindDirectChild(tree, nullptr, L"dir"));
+	EXPECT_EQ(upper, TreeView_GetSelection(tree));
+	ASSERT_TRUE(TreeView_Expand(tree, dir, TVE_COLLAPSE));
+	EXPECT_EQ((std::vector<std::wstring>{ L"" }), watched);
+	notify(41, { L"dir" });
+	EXPECT_EQ(5u, listings.requests.size());
+	tool.SetFilesPaneExpanded(false);
+	EXPECT_TRUE(watched.empty());
+	tool.SetFilesPaneExpanded(true);
+	EXPECT_EQ((std::vector<std::wstring>{ L"" }), watched);
+	tool.Deactivate();
+	EXPECT_TRUE(watched.empty());
+	tool.Activate();
+	auto stale = listener;
+	tool.Close();
+	EXPECT_TRUE(watched.empty());
+	ASSERT_TRUE(stale);
+	stale({ { 41, {}, {} }, { L"" } });
+	EXPECT_EQ(5u, listings.requests.size());
+}
+
+TEST(ExplorerTool, RemoteWatchStagesTheDisclosedPagesBeforeReplacingTheSnapshot)
+{
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
+	RemoteListings listings;
+	remote::RemoteFiles::WatchCallback listener;
+	auto operations = listings.Operations();
+	operations.watch = [&](auto, auto receive) { listener = std::move(receive); };
+	CExplorerTool tool;
+	tool.SetRemoteRoot(L"Linux", 7, std::move(operations), {});
+	ASSERT_TRUE(tool.Create(parent.get()));
+	tool.Layout({ 0, 0, 400, 300 }, 96);
+	tool.Activate();
+	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	remote::RemotePage first;
+	first.epoch = 7;
+	first.entries = { { .path = L"a", .name = L"a", .type = L"file", .links = 1 } };
+	first.nextCursor.emplace();
+	listings.Complete(0, first);
+	const auto more = TreeView_GetNextSibling(tree, TreeView_GetRoot(tree));
+	ASSERT_NE(nullptr, more);
+	ASSERT_TRUE(TreeView_SelectItem(tree, more));
+	MSG enter{ tree, WM_KEYDOWN, VK_RETURN };
+	ASSERT_TRUE(tool.PreTranslateMessage(enter));
+	ASSERT_TRUE(PumpMessagesUntil([&] { return listings.requests.size() == 2; }, std::chrono::seconds(1)));
+	remote::RemotePage second;
+	second.epoch = 7;
+	second.entries = { { .path = L"b", .name = L"b", .type = L"file", .links = 1 } };
+	listings.Complete(1, second);
+	ASSERT_TRUE(listener);
+	listener({ { 7, {}, {} }, { L"" } });
+	first.entries = { { .path = L"c", .name = L"c", .type = L"file", .links = 1 } };
+	listings.Complete(2, first);
+	ASSERT_EQ(4u, listings.requests.size());
+	EXPECT_TRUE(listings.requests[3].continued);
+	EXPECT_NE(nullptr, FindDirectChild(tree, nullptr, L"a"));
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"c"));
+	listings.Complete(3, second);
+	EXPECT_EQ(nullptr, FindDirectChild(tree, nullptr, L"a"));
+	EXPECT_NE(nullptr, FindDirectChild(tree, nullptr, L"b"));
+	EXPECT_NE(nullptr, FindDirectChild(tree, nullptr, L"c"));
+}
+
+TEST(ExplorerTool, WorkspaceLabelsUseTheMostSpecificFolderWithoutAnImplicitCommandTarget)
+{
+	CExplorerTool tool;
+	tool.SetWorkspaceFolders({ { L"C:\\src", L"Main" }, { L"C:\\src\\nested", L"Tests" } }, L"Example");
+	EXPECT_TRUE(tool.GetRoot().empty());
+	EXPECT_TRUE(tool.IsWorkspaceFolder(L"c:\\SRC\\nested"));
+	EXPECT_FALSE(tool.IsWorkspaceFolder(L"C:\\src\\nested\\lib"));
+	EXPECT_EQ(L"Tests", tool.RelativePathLabel(L"C:\\src\\nested"));
+	EXPECT_EQ(L"Tests \u2022 file.txt", tool.RelativePathLabel(L"C:\\src\\nested\\file.txt"));
+	EXPECT_EQ(L"Main \u2022 nested2\\file.txt", tool.RelativePathLabel(L"C:\\src\\nested2\\file.txt"));
+	EXPECT_EQ(L"C:\\src2\\file.txt", tool.RelativePathLabel(L"C:\\src2\\file.txt"));
+	tool.SetRoot(L"C:\\src");
+	EXPECT_EQ(L"nested\\file.txt", tool.RelativePathLabel(L"C:\\src\\nested\\file.txt"));
+	EXPECT_FALSE(tool.IsWorkspaceFolder(L"C:\\src\\nested"));
+	tool.SetWorkspaceFolders({ { L"C:\\src", L"Main" }, { L"", L"Other" } });
+	EXPECT_TRUE(tool.GetRoot().empty());
+	EXPECT_FALSE(tool.IsWorkspaceFolder(L"C:\\src"));
+}
+
+TEST(ExplorerTool, WorkspaceFoldersKeepOrderAndSelectionByPathAndDiscardRemovedRootActivations)
+{
+	TemporaryDirectory first, second, third;
+	const auto a = first.Path().wstring(), b = second.Path().wstring(), c = third.Path().wstring();
+	CreateEmptyFile(first.Path() / L"same.txt");
+	CreateEmptyFile(second.Path() / L"same.txt");
+	CreateEmptyFile(third.Path() / L"other.txt");
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
+	std::vector<std::wstring> opened;
+	CExplorerTool tool;
+	tool.SetWorkspaceFolders({ { b, L"Zulu" }, { a, L"Alpha" } }, L"Project");
+	tool.SetFileActivationCallback([&](std::wstring_view path, ExplorerFileActivationKind kind) {
+		EXPECT_EQ(ExplorerFileActivationKind::Pinned, kind);
+		opened.emplace_back(path);
+	});
+	ASSERT_TRUE(tool.Create(parent.get()));
+	tool.Layout(RECT{ 0, 0, 400, 300 }, 96);
+	tool.Activate();
+	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	const auto zulu = TreeView_GetRoot(tree);
+	ASSERT_NE(nullptr, zulu);
+	const auto alpha = TreeView_GetNextSibling(tree, zulu);
+	ASSERT_NE(nullptr, alpha);
+	EXPECT_EQ(L"Zulu", ItemText(tree, zulu));
+	EXPECT_EQ(L"Alpha", ItemText(tree, alpha));
+	EXPECT_FALSE(tool.BeginRenameEntry(b));
+	ASSERT_TRUE(PumpMessagesUntil([&] {
+		return FindDirectChild(tree, zulu, L"same.txt") && FindDirectChild(tree, alpha, L"same.txt");
+	}, std::chrono::seconds(10)));
+	MSG enter{ tree, WM_KEYDOWN, VK_RETURN };
+	const auto firstFile = FindDirectChild(tree, alpha, L"same.txt");
+	const auto secondFile = FindDirectChild(tree, zulu, L"same.txt");
+	ASSERT_TRUE(TreeView_SelectItem(tree, firstFile));
+	ASSERT_TRUE(tool.PreTranslateMessage(enter));
+	ASSERT_TRUE(PumpMessagesUntil([&] { return opened.size() == 1; }, std::chrono::seconds(1)));
+	EXPECT_EQ((first.Path() / L"same.txt").wstring(), opened.front());
+	ASSERT_TRUE(TreeView_SelectItem(tree, secondFile));
+	ASSERT_TRUE(tool.PreTranslateMessage(enter));
+	ASSERT_TRUE(PumpMessagesUntil([&] { return opened.size() == 2; }, std::chrono::seconds(1)));
+	EXPECT_EQ((second.Path() / L"same.txt").wstring(), opened.back());
+
+	tool.SetWorkspaceFolders({ { a, L"Alpha" }, { c, L"Additional" }, { b, L"Renamed" } }, L"Project");
+	EXPECT_EQ(alpha, TreeView_GetRoot(tree));
+	const auto additional = TreeView_GetNextSibling(tree, alpha);
+	ASSERT_NE(nullptr, additional);
+	EXPECT_EQ(zulu, TreeView_GetNextSibling(tree, additional));
+	EXPECT_EQ(L"Renamed", ItemText(tree, zulu));
+	EXPECT_EQ(secondFile, TreeView_GetSelection(tree));
+	ASSERT_TRUE(PumpMessagesUntil([&] {
+		return FindDirectChild(tree, additional, L"other.txt") != nullptr;
+	}, std::chrono::seconds(10)));
+	ASSERT_TRUE(tool.PreTranslateMessage(enter));
+	tool.SetWorkspaceFolders({ { c, L"Additional" }, { a, L"Alpha" } }, L"Project");
+	EXPECT_EQ(additional, TreeView_GetRoot(tree));
+	EXPECT_EQ(nullptr, TreeView_GetSelection(tree));
+	EXPECT_FALSE(tool.CreateEntryFromSelection(false));
+	EXPECT_FALSE(tool.BeginCreateEntry(b, false));
+	tool.SetRoot(a);
+	ASSERT_TRUE(PumpMessagesUntil([&] {
+		return FindDirectChild(tree, kWorkspaceLevel, L"same.txt") != nullptr;
+	}, std::chrono::seconds(10)));
+	EXPECT_EQ(2u, opened.size());
+	EXPECT_EQ(a, tool.GetRoot());
+	tool.SetRoot({});
+	EXPECT_EQ(nullptr, TreeView_GetRoot(tree));
+	EXPECT_FALSE(tool.CreateEntryFromSelection(true));
+	tool.Close();
+	EXPECT_TRUE(PumpMessagesUntil([&] {
+		return tool.GetWorkerState() == workbench::explorer::ExplorerWorkerState::Stopped;
+	}, std::chrono::seconds(2)));
+}
+
+TEST(ExplorerTool, WorkspaceWatchesEachRootAndCreatesUnderTheSelectedFolderOnly)
+{
+	TemporaryDirectory first, second;
+	const auto a = first.Path().wstring(), b = second.Path().wstring();
+	CreateEmptyFile(second.Path() / L"second.txt");
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
+	std::vector<std::wstring> targets;
+	CExplorerTool tool;
+	ASSERT_TRUE(tool.Create(parent.get()));
+	tool.Layout(RECT{ 0, 0, 400, 300 }, 96);
+	::ShowWindow(parent.get(), SW_SHOWNOACTIVATE);
+	tool.SetCreateCommitCallback([&](std::wstring_view path, std::wstring_view name, bool directory) {
+		EXPECT_EQ(L"created.txt", name);
+		EXPECT_FALSE(directory);
+		targets.emplace_back(path);
+	});
+	tool.SetWorkspaceFolders({ { a, L"First" }, { b, L"Second" } });
+	const HWND tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	const auto firstRow = FindDirectChild(tree, kWorkspaceLevel, L"First");
+	const auto secondRow = FindDirectChild(tree, kWorkspaceLevel, L"Second");
+	ASSERT_NE(nullptr, firstRow);
+	ASSERT_NE(nullptr, secondRow);
+	ASSERT_TRUE(PumpMessagesUntil([&] {
+		return TreeView_GetChild(tree, firstRow) == nullptr && FindDirectChild(tree, secondRow, L"second.txt")
+			&& tool.GetWorkerState() == workbench::explorer::ExplorerWorkerState::Idle;
+	}, std::chrono::seconds(10)));
+	tool.SetFilesPaneExpanded(false);
+	CreateEmptyFile(first.Path() / L"a-new.txt");
+	ASSERT_TRUE(PumpMessagesUntil([&] {
+		return FindDirectChild(tree, firstRow, L"a-new.txt") != nullptr;
+	}, std::chrono::seconds(10)));
+	EXPECT_EQ(0, ::GetWindowLongPtrW(tree, GWL_STYLE) & WS_VISIBLE);
+	tool.SetFilesPaneExpanded(true);
+	CreateEmptyFile(second.Path() / L"b-new.txt");
+	ASSERT_TRUE(PumpMessagesUntil([&] {
+		return FindDirectChild(tree, secondRow, L"b-new.txt") != nullptr;
+	}, std::chrono::seconds(10)));
+	EXPECT_EQ(nullptr, FindDirectChild(tree, firstRow, L"b-new.txt"));
+	ASSERT_TRUE(TreeView_SelectItem(tree, FindDirectChild(tree, secondRow, L"second.txt")));
+	ASSERT_TRUE(tool.CreateEntryFromSelection(false));
+	const auto edit = TreeView_GetEditControl(tree);
+	ASSERT_NE(nullptr, edit);
+	ASSERT_TRUE(::SetWindowTextW(edit, L"created.txt"));
+	(void)TreeView_EndEditLabelNow(tree, FALSE);
+	ASSERT_EQ(1u, targets.size());
+	EXPECT_EQ(b, targets.front());
+	ASSERT_TRUE(TreeView_SelectItem(tree, firstRow));
+	ASSERT_TRUE(tool.CreateEntryFromSelection(false));
+	tool.SetWorkspaceFolders({ { b, L"Second" }, { (second.Path() / L"sub").wstring(), L"New" } });
+	EXPECT_EQ(nullptr, TreeView_GetEditControl(tree));
+	EXPECT_EQ(1u, targets.size());
+	tool.Close();
+	EXPECT_TRUE(PumpMessagesUntil([&] {
+		return tool.GetWorkerState() == workbench::explorer::ExplorerWorkerState::Stopped;
+	}, std::chrono::seconds(2)));
 }
 
 TEST(ExplorerTool, ProductionWorkerEnumeratesOnlyExpandedDirectoriesAndStopsOnClose)

@@ -9,13 +9,14 @@
 #include "textmate/TextMateLineCache.h"
 
 #include <algorithm>
+#include <cassert>
 
 namespace textmate {
 
 void TextMateLineCache::Reset(std::size_t lineCount)
 {
 	m_entries.clear();
-	m_entries.resize(lineCount);
+	m_lineCount = lineCount;
 	m_invalid.clear();
 	if (lineCount > 0) m_invalid.emplace_back(0, lineCount);
 }
@@ -72,9 +73,25 @@ bool TextMateLineCache::InvalidContains(std::size_t line) const noexcept
 
 void TextMateLineCache::AcceptChange(std::size_t firstLine, std::size_t oldLineCount, std::size_t newLineCount)
 {
-	if (firstLine > m_entries.size()) firstLine = m_entries.size();
-	oldLineCount = (std::min)(oldLineCount, m_entries.size() - firstLine);
+	firstLine = (std::min)(firstLine, m_lineCount);
+	oldLineCount = (std::min)(oldLineCount, m_lineCount - firstLine);
+	const std::size_t oldEnd = firstLine + oldLineCount;
+	if (firstLine < StoredLineCount()) {
+		if (oldEnd > StoredLineCount()) {
+			// The edit reaches into the unvisited suffix: no stored anchor
+			// or following tokens survive past the start of the edit.
+			m_entries.resize(firstLine);
+		} else {
+			SpliceStoredLines(firstLine, oldLineCount, newLineCount);
+		}
+	}
+	m_lineCount = m_lineCount - oldLineCount + newLineCount;
 
+	ShiftInvalidRanges(firstLine, oldEnd, newLineCount);
+}
+
+void TextMateLineCache::SpliceStoredLines(std::size_t firstLine, std::size_t oldLineCount, std::size_t newLineCount)
+{
 	// Convergence anchor: when old and new lines both exist, the state stored
 	// after the LAST old line is carried to the LAST new line (VS Code
 	// `TokenizationStateStore.acceptChange` replaces length-1 entries, which
@@ -104,12 +121,14 @@ void TextMateLineCache::AcceptChange(std::size_t firstLine, std::size_t oldLineC
 	if (kept) {
 		m_entries[firstLine + newLineCount - 1].stateAfter = std::move(kept);
 	}
+}
 
+void TextMateLineCache::ShiftInvalidRanges(std::size_t firstLine, std::size_t oldEnd, std::size_t newLineCount)
+{
 	// Invalid ranges: drop the part inside the old range, shift ranges after
 	// it by the delta, then mark the produced lines.
-	const std::size_t oldEnd = firstLine + oldLineCount;
 	const std::ptrdiff_t delta = static_cast<std::ptrdiff_t>(newLineCount)
-		- static_cast<std::ptrdiff_t>(oldLineCount);
+		- static_cast<std::ptrdiff_t>(oldEnd - firstLine);
 	std::vector<std::pair<std::size_t, std::size_t>> shifted;
 	shifted.reserve(m_invalid.size() + 2);
 	for (const auto& range : m_invalid) {
@@ -132,7 +151,7 @@ void TextMateLineCache::AcceptChange(std::size_t firstLine, std::size_t oldLineC
 	// deletion leaves a line there whose stored start/end state may now be
 	// wrong -- so at least one line is re-validated whenever one exists.
 	std::size_t markEnd = firstLine + newLineCount;
-	if (firstLine < m_entries.size() && markEnd == firstLine) markEnd = firstLine + 1;
+	if (firstLine < m_lineCount && markEnd == firstLine) markEnd = firstLine + 1;
 	AddInvalidRange(firstLine, markEnd);
 }
 
@@ -159,7 +178,7 @@ bool TextMateLineCache::IsInvalid(std::size_t line) const noexcept
 
 std::size_t TextMateLineCache::FirstInvalidLine() const noexcept
 {
-	return m_invalid.empty() ? m_entries.size() : m_invalid.front().first;
+	return m_invalid.empty() ? m_lineCount : m_invalid.front().first;
 }
 
 TextMateLineCache::EnsureResult TextMateLineCache::EnsureResolved(
@@ -170,7 +189,9 @@ TextMateLineCache::EnsureResult TextMateLineCache::EnsureResolved(
 	EnsureResult result;
 	while (budget > 0 && !m_invalid.empty()) {
 		const std::size_t line = m_invalid.front().first;
-		if (line > uptoLine || line >= m_entries.size()) break;
+		if (line > uptoLine || line >= m_lineCount) break;
+		assert(line <= StoredLineCount());
+		if (line == StoredLineCount()) m_entries.emplace_back();
 
 		const RuleStackHandle previous = line == 0 ? initialState : m_entries[line - 1].stateAfter;
 		const RuleStackHandle storedAfter = m_entries[line].stateAfter;
@@ -190,7 +211,7 @@ TextMateLineCache::EnsureResult TextMateLineCache::EnsureResolved(
 		// other edits stay invalid either way.
 		const bool converged = storedAfter && m_entries[line].stateAfter
 			&& Equivalent(m_entries[line].stateAfter, storedAfter);
-		if (!converged && line + 1 < m_entries.size() && !InvalidContains(line + 1)) {
+		if (!converged && line + 1 < m_lineCount && !InvalidContains(line + 1)) {
 			if (!result.firstNewlyInvalidatedLine) {
 				result.firstNewlyInvalidatedLine = line + 1;
 			}

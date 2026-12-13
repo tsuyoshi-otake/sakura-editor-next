@@ -7,6 +7,9 @@
 #include "StdAfx.h"
 #include "workbench/scm/CScmWorkbenchTool.h"
 
+#include "remote/development/RemoteDevelopment.h"
+#include "remote/identity/RemoteIdentity.h"
+#include "workbench/commands/ApiCommandArguments.h"
 #include "workbench/scm/GitCommandRunner.h"
 #include "workbench/scm/GitHistoryModel.h"
 #include "workbench/scm/GitInitCloneCommands.h"
@@ -53,6 +56,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace workbench::scm {
@@ -121,7 +125,7 @@ constexpr int kGraphCircleRadiusDip = 4;
 //! Upstream's `CIRCLE_STROKE_WIDTH`, which is also the radius of the hole it
 //! punches in the HEAD node.
 constexpr int kGraphCircleStrokeWidthDip = 2;
-constexpr int kGraphControlId = 2;
+constexpr int kGraphControlId = 4;
 //!
 //! @brief The five swimlane colours, in `BuildScmHistoryGraph`'s own index order.
 //!
@@ -392,7 +396,19 @@ struct BandModel final {
 	//! `provider.statusBarCommands`, which upstream turns into the row's toolbar.
 	std::vector<ScmCommand> commands;
 
+	//! Keep short connection states with the name and wrap longer feedback
+	//! below it. The full title includes either kind of notice.
+	void DescribeRemote(const std::wstring& notice, bool wrap)
+	{
+		if (wrap) m_detail = notice;
+		else name = notice + L" - " + name;
+		title += L" (" + notice + L")";
+	}
+
+	[[nodiscard]] const std::wstring& Detail() const noexcept { return m_detail; }
 	[[nodiscard]] bool operator==(const BandModel&) const = default;
+private:
+	std::wstring m_detail;
 };
 
 //! What the commit box renders, copied out of the published provider exactly as
@@ -408,6 +424,123 @@ struct InputModel final {
 
 	[[nodiscard]] bool operator==(const InputModel&) const = default;
 };
+
+using LinuxAction = remote::RemoteGitAction;
+
+struct RemoteCommand {
+	std::string_view id;
+	LinuxAction action{};
+	bool reverse{};
+};
+
+constexpr RemoteCommand kLinuxGitCommands[] = {
+	{ "sakura.remote.enableGit", LinuxAction::Authorize },
+	{ "git.stage", LinuxAction::Stage },
+	{ "git.unstage", LinuxAction::Unstage },
+	{ "git.diff.stageHunk", LinuxAction::ApplyPatch },
+	{ "git.unstageChange", LinuxAction::ApplyPatch, true },
+	{ "git.commitStaged", LinuxAction::Commit },
+	{ "sakura.remote.gitHistory", LinuxAction::History },
+	{ "git.fetch", LinuxAction::Fetch },
+	{ "git.pull", LinuxAction::Pull },
+	{ "git.pullRebase", LinuxAction::PullRebase },
+	{ "git.sync", LinuxAction::Sync },
+	{ "git.syncRebase", LinuxAction::SyncRebase },
+	{ "git.push", LinuxAction::Push },
+	{ "sakura.remote.gitBranches", LinuxAction::Branches },
+	{ "git.checkout", LinuxAction::Checkout },
+	{ "git.branch", LinuxAction::CreateBranch },
+	{ "sakura.remote.gitStashes", LinuxAction::StashList },
+	{ "git.stash", LinuxAction::StashPush },
+	{ "git.stashApply", LinuxAction::StashApply },
+	{ "git.stashPop", LinuxAction::StashPop },
+	{ "sakura.remote.gitSubmodules", LinuxAction::Submodules },
+	{ "sakura.remote.gitWorktrees", LinuxAction::Worktrees },
+};
+
+bool NeedsResource(LinuxAction action)
+{
+	return action == LinuxAction::Stage || action == LinuxAction::Unstage || action == LinuxAction::ApplyPatch;
+}
+
+//! A fresh object per connection identity, even if a new service starts at
+//! the same numeric epoch. Nested dialogs and late callbacks hold this fence.
+struct RemoteGitView {
+	remote::RemoteSessionSnapshot connection;
+	RemoteGitViewActions actions;
+	std::shared_ptr<remote::RemoteGitRequest> pending;
+	std::wstring message;
+	std::wstring commit;
+	bool retired{};
+	bool nativeStatus{};
+	bool needsRefresh{};
+	bool submitted{};
+	bool uncertain{};
+};
+
+bool Synchronizes(LinuxAction action)
+{
+	return action == LinuxAction::Sync || action == LinuxAction::SyncRebase;
+}
+
+bool Pulls(LinuxAction action)
+{
+	return action == LinuxAction::Pull || action == LinuxAction::PullRebase || Synchronizes(action);
+}
+
+bool ChangesWorkingTree(LinuxAction action)
+{
+	return Pulls(action) || action == LinuxAction::Checkout || action == LinuxAction::CreateBranch
+		|| action == LinuxAction::StashPush || action == LinuxAction::StashApply || action == LinuxAction::StashPop;
+}
+
+bool DisplaysGitOutput(LinuxAction action)
+{
+	return action == LinuxAction::History || action == LinuxAction::Branches || action == LinuxAction::StashList
+		|| action == LinuxAction::Submodules || action == LinuxAction::Worktrees;
+}
+
+// Git's hunk headings always start in column zero. A line in the hunk body
+// starts with a context, add, remove or no-newline marker. Keep every byte of
+// the selected header and body, including a missing final line terminator.
+struct RemoteHunks {
+	std::wstring_view patch;
+	std::vector<std::size_t> starts;
+
+	explicit RemoteHunks(std::wstring_view value) : patch(value)
+	{
+		if (!patch.starts_with(L"diff --git ") || patch.find(L"\ndiff --git ") != patch.npos) return;
+		for (auto pos = patch.find(L"\n@@ "); pos != patch.npos; pos = patch.find(L"\n@@ ", pos + 1)) {
+			starts.push_back(pos + 1);
+		}
+	}
+	std::wstring_view Hunk(std::size_t i) const
+	{
+		const auto end = i + 1 < starts.size() ? starts[i + 1] : patch.size();
+		return patch.substr(starts[i], end - starts[i]);
+	}
+	std::wstring Numbered() const
+	{
+		std::wstring text;
+		for (std::size_t i = 0; i < starts.size(); ++i) {
+			text += L"[" + std::to_wstring(i + 1) + L"] ";
+			text += Hunk(i);
+		}
+		return text;
+	}
+};
+
+std::optional<int> RemoteNumber(std::wstring_view value, int maximum)
+{
+	if (value.empty() || value.size() > 6) return std::nullopt;
+	int index{};
+	for (const auto ch : value) {
+		if (ch < L'0' || ch > L'9') return std::nullopt;
+		index = index * 10 + (ch - L'0');
+		if (index > maximum) return std::nullopt;
+	}
+	return index;
+}
 
 struct WorkerResult {
 	std::uint64_t generation{};
@@ -439,6 +572,7 @@ struct Gate {
 struct SharedState {
 	std::mutex mutex;
 	std::wstring root;
+	bool remoteSelected{};
 	//! Guarded by `mutex` together with `root`, so a worker cannot observe a new
 	//! root paired with the previous generation (or the inverse).
 	std::uint64_t generation{ 1 };
@@ -541,6 +675,7 @@ void WorkerMain(std::shared_ptr<SharedState> shared)
 		GitOutputSink outputSink;
 		{
 			std::lock_guard lock(shared->mutex);
+			if (shared->remoteSelected) continue;
 			root = shared->root;
 			generation = shared->generation;
 			outputSink = shared->outputSink;
@@ -577,6 +712,8 @@ struct ScmRow final {
 	std::wstring label;
 	std::wstring text;
 	std::wstring windowsPath;
+	std::wstring remotePath;
+	bool untracked{};
 	//! Stable resource identity from SourceControlResourceState. A path is not
 	//! sufficient here because another SCM provider can expose a non-file URI.
 	std::wstring resourceUri;
@@ -679,6 +816,18 @@ struct CScmWorkbenchTool::Impl {
 	//! The decorations of the last render, kept so a late consumer sees them too.
 	std::vector<GitResourceDecoration> publishedDecorations;
 	CommandCallback runCommand;
+	remote::RemoteDevelopment* remoteSource{};
+	std::shared_ptr<RemoteGitView> remoteView;
+	std::function<void(remote::RemoteGitDiff)> openPatch;
+	std::function<void(std::wstring)> openUntracked;
+	remote::RemoteConnectionOptions remoteOptions;
+	std::uint64_t remoteEpoch{};
+	std::uint64_t sourceGeneration{};
+	remote::RemoteDevelopment::Id statusRequest{};
+	remote::RemoteDevelopment::Id diffRequest{};
+	bool partialStatus{};
+	std::wstring remoteIssue;
+	std::wstring diffIssue;
 	TextResolver text;
 	PublicationTextResolver publicationText;
 	//! Borrowed, never owned. Null until the runtime hands its service over, and
@@ -720,6 +869,7 @@ struct CScmWorkbenchTool::Impl {
 	//! is visible or `scm.alwaysShowRepositories` is set; see this directory's
 	//! CLAUDE.md for why that setting is hard-coded on here.
 	BandModel band;
+	int bandDetailHeight{};
 	//! `workbench.scm.history` has no provider snapshot yet.  Its typed status
 	//! makes the visible Graph frame an explicit unsupported boundary, not a
 	//! partial Git-history implementation.
@@ -814,6 +964,522 @@ struct CScmWorkbenchTool::Impl {
 		auto value = shared->gate->results.Take();
 		return value ? std::move(*value) : nullptr;
 	}
+	std::wstring RemoteText(std::string_view key, std::wstring_view fallback) const
+	{
+		if (publicationText) {
+			auto resolved = publicationText(key, {});
+			if (!resolved.empty()) return resolved;
+		}
+		return std::wstring(fallback);
+	}
+	std::wstring_view RemoteDetail() const noexcept
+	{
+		if (remoteView && remoteView->pending) return {};
+		if (!remoteIssue.empty()) return remoteIssue;
+		if (remoteView && remoteView->uncertain) return remoteView->message;
+		if (!diffIssue.empty()) return diffIssue;
+		if (remoteView) return remoteView->message;
+		return {};
+	}
+	std::wstring RemoteNotice() const
+	{
+		if (remoteView && remoteView->pending) return RemoteText("GitRemoteBusy", L"Running Linux Git...");
+		if (const auto detail = RemoteDetail(); !detail.empty()) return std::wstring(detail);
+		if (!remoteEpoch) return RemoteText("GitRemoteConnecting", L"Remote folder unavailable");
+		if (statusRequest) return RemoteText("GitRemoteLoading", L"Reading remote Git status...");
+		if (partialStatus) return RemoteText("GitRemoteTruncated", L"Partial Git status");
+		if (remoteView && remoteSource->GitAuthorized()) return RemoteText("GitRemoteNative", L"Linux Git");
+		return RemoteText("GitRemoteReadOnly", L"Read-only");
+	}
+	std::wstring RemoteFailure(std::wstring_view code) const
+	{
+		if (code == L"outcome_unknown") return RemoteText("GitRemoteUnknown", L"Git outcome unknown. Check the repository before retrying.");
+		if (code == L"git_autostash_conflict") return RemoteText("GitAutoStashConflict", L"Resolve the conflicts and inspect git stash list on Linux.");
+		if (code == L"git_autostash_version") return RemoteText("GitAutoStashRequiresGit", L"Automatic stash requires Git 2.27 or later.");
+		if (code == L"git_sync_push_failed") return RemoteText("GitRemoteSyncPushFailed", L"Pull completed but push failed. Check git status and the upstream on Linux.");
+		if (code == L"git_rebase_conflict") return RemoteText("GitRemoteRebaseConflict", L"Check git status on Linux. Resolve or abort the rebase before retrying.");
+		if (code == L"no_upstream") return RemoteText("GitRemoteTracking", L"Configure an upstream for the current Linux branch and refresh.");
+		if (code == L"stale_version" || code == L"conflict") return RemoteText("GitRemoteConflict", L"Check the branch, upstream and changes on Linux before refreshing.");
+		if (code == L"git_unavailable") return RemoteText("GitRemoteMissing", L"Git is unavailable on Linux.");
+		if (code == L"git_authentication") return RemoteText("GitRemoteAuthentication", L"Check Git credentials on Linux. Interactive prompts are unavailable.");
+		if (code == L"git_signing") return RemoteText("GitRemoteSigning", L"Check the signing key and agent on Linux.");
+		if (code == L"git_hook") return RemoteText("GitRemoteHook", L"A Linux Git hook failed.");
+		if (code == L"not_repository") return RemoteText("GitRemoteNoRepository", L"No Git repository in this Linux folder.");
+		if (code == L"trust_required") return RemoteText("GitRemoteNeeded", L"Enable Linux Git to use repository actions.");
+		if (code == L"unsupported") return RemoteText("GitRemoteUnsupported", L"This action is unavailable for remote repositories.");
+		if (code == L"invalid_params") return RemoteText("GitRemoteInvalid", L"Check the input and try again.");
+		if (code == L"busy") return RemoteText("GitRemoteBusy", L"Running Linux Git...");
+		return RemoteText("GitRemoteFailed", L"Linux Git failed. Check the repository and Git configuration.");
+	}
+	bool RemoteBusy() const noexcept
+	{
+		return remoteSource && ((remoteView && remoteView->pending) || remoteSource->GitBusy());
+	}
+	bool HasStagedChanges() const noexcept
+	{
+		return std::any_of(state.changes.begin(), state.changes.end(), [](const GitChange& change) {
+			return !change.conflicted && !change.untracked && change.indexStatus != L'.' && change.indexStatus != L' ';
+		});
+	}
+	bool RemoteRepository() const noexcept
+	{
+		return remoteView && remoteEpoch && remoteSource && state.repository && openRepositoryCount && !closed;
+	}
+	std::wstring RemoteActionLabel(LinuxAction action, bool reverse = false) const
+	{
+		switch (action) {
+		case LinuxAction::Authorize: return RemoteText("GitRemoteAuthorize", L"Enable Linux Git...");
+		case LinuxAction::Stage: return ResolveViewTitle(EScmTextKey::GitStageChanges, L"Stage Changes");
+		case LinuxAction::Unstage: return ResolveViewTitle(EScmTextKey::GitUnstageChanges, L"Unstage Changes");
+		case LinuxAction::ApplyPatch: return reverse ? RemoteText("GitRemoteUnstageHunk", L"Unstage Hunk...")
+			: RemoteText("GitRemoteStageHunk", L"Stage Hunk...");
+		case LinuxAction::Commit: return RemoteText("GitRemoteStagedOnly", L"Commit staged changes only");
+		case LinuxAction::History: return RemoteText("GitRemoteHistory", L"Show Commit History");
+		case LinuxAction::Fetch: return ResolveViewTitle(EScmTextKey::GitFetchToolbar, L"Fetch");
+		case LinuxAction::Pull: return ResolveViewTitle(EScmTextKey::GitPullToolbar, L"Pull");
+		case LinuxAction::PullRebase: return RemoteText("GitRemotePullRebase", L"Pull (Rebase)");
+		case LinuxAction::Sync: return RemoteText("GitRemoteSync", L"Sync Changes");
+		case LinuxAction::SyncRebase: return RemoteText("GitRemoteSyncRebase", L"Sync Changes (Rebase)");
+		case LinuxAction::Push: return ResolveViewTitle(EScmTextKey::GitPushToolbar, L"Push");
+		case LinuxAction::Branches: return RemoteText("GitRemoteBranches", L"List Branches");
+		case LinuxAction::Checkout: return ResolveViewTitle(EScmTextKey::GitCheckoutToolbar, L"Checkout...");
+		case LinuxAction::CreateBranch: return RemoteText("GitRemoteCreateBranch", L"Create Branch...");
+		case LinuxAction::StashList: return RemoteText("GitRemoteStashList", L"List Stashes");
+		case LinuxAction::StashPush: return RemoteText("GitRemoteStash", L"Stash...");
+		case LinuxAction::StashApply: return RemoteText("GitRemoteStashApply", L"Apply Stash...");
+		case LinuxAction::StashPop: return RemoteText("GitRemoteStashPop", L"Pop Stash...");
+		case LinuxAction::Submodules: return RemoteText("GitRemoteSubmodules", L"Show Submodule Status");
+		case LinuxAction::Worktrees: return RemoteText("GitRemoteWorktrees", L"List Worktrees");
+		}
+		return {};
+	}
+
+	void RemoteMessage(std::wstring message)
+	{
+		if (remoteView) {
+			diffIssue.clear();
+			remoteView->pending.reset();
+			remoteView->submitted = false;
+			remoteView->message = std::move(message);
+		}
+		else diffIssue = std::move(message);
+		PublishAndRender(false);
+	}
+
+	void FinishRemoteCommand(const std::shared_ptr<RemoteGitView>& view,
+		const std::shared_ptr<remote::RemoteGitRequest>& request, remote::RemoteGitResult result)
+	{
+		if (view->retired || view->pending != request) return;
+		const auto action = request->action;
+		const bool output = DisplaysGitOutput(action);
+		const auto& scope = view->connection.options;
+		if (result.Succeeded() && (result.epoch != request->epoch || result.action != action ||
+			result.scope.kind != scope.kind || result.scope.target != scope.target || result.scope.workspace != scope.workspace)) {
+			result.errorCode = output || action == LinuxAction::Authorize ? L"stale_session" : L"outcome_unknown";
+		}
+		if (!result.Succeeded()) {
+			// Even a nonzero Git exit can follow a partially applied operation.
+			if (!output && action != LinuxAction::Authorize) view->needsRefresh = true;
+			if (result.OutcomeUnknown()) view->uncertain = true;
+			RemoteMessage(RemoteFailure(result.errorCode));
+			// A pull can change files even when a restore or push fails.
+			if (!view->retired && Pulls(action) && view->actions.changed) view->actions.changed();
+			return;
+		}
+		if (output) {
+			const auto title = RemoteActionLabel(action);
+			if (result.text.empty()) result.text = RemoteText("GitRemoteEmpty", L"No entries.");
+			if (view->actions.showText) view->actions.showText(title, result.text);
+			if (!view->retired) RemoteMessage({});
+			return;
+		}
+		if (action == LinuxAction::Commit && view->commit == request->text) view->commit.clear();
+		view->nativeStatus = false;
+		view->needsRefresh = true;
+		RemoteMessage(action == LinuxAction::Authorize ? std::wstring{} :
+			RemoteText("GitRemoteComplete", L"Git command completed."));
+		if (view->retired) return;
+		if (ChangesWorkingTree(action) && view->actions.changed) view->actions.changed();
+		if (!view->retired) RequestRemoteStatus(true);
+	}
+
+	void SubmitRemoteCommand(const std::shared_ptr<RemoteGitView>& view,
+		const std::shared_ptr<remote::RemoteGitRequest>& request, std::wstring detail = {})
+	{
+		if (view->retired || view->pending != request) return;
+		const auto action = request->action;
+		if (!DisplaysGitOutput(action)) {
+			const auto title = RemoteActionLabel(action, request->reverse);
+			const auto uri = remote::RemoteFileUri(view->connection.options, request->path);
+			if (!uri) return RemoteMessage(RemoteFailure(L"invalid_params"));
+			auto prompt = action == LinuxAction::Authorize
+				? RemoteText("GitRemoteTrust", L"Allow Linux Git for this connection? Repository configuration, hooks and credential helpers can run.")
+				: action == LinuxAction::Push
+					? RemoteText("GitRemotePushWarning", L"Push commits to the configured remote? This sends data outside this workspace.")
+					: RemoteText("GitRemoteConfirm", L"Run this Linux Git operation? It may change files and run configured hooks.");
+			if (Synchronizes(action)) prompt = RemoteText("GitRemoteSyncWarning",
+				L"Pull, then push outgoing commits to the upstream? This can change files, run hooks and send data outside this workspace.");
+			prompt += L"\n\n" + uri->ToString();
+			if (!state.branch.empty()) prompt += L"\n" + state.branch;
+			if (const auto& pull = request->pull) {
+				prompt += L" \u2194 " + pull->upstream;
+				prompt += pull->autoStash ? L"\ngit.autoStash = true" : L"\ngit.autoStash = false";
+				if (pull->autoStash) prompt += L"\n" + RemoteText("GitRemoteAutoStash",
+					L"Temporarily stash tracked changes and reapply them after pulling.");
+			}
+			if (!detail.empty()) prompt += L"\n\n" + detail;
+			const bool allowed = view->actions.confirm ? view->actions.confirm(title, prompt)
+				: ::MessageBoxW(window, prompt.c_str(), title.c_str(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+			if (view->retired || view->pending != request) return;
+			if (!allowed) return RemoteMessage({});
+			if (ChangesWorkingTree(action)) {
+				const bool canChange = view->actions.allowMutation && view->actions.allowMutation();
+				if (view->retired || view->pending != request) return;
+				if (!canChange) return RemoteMessage(RemoteText("GitRemoteBlocked", L"Close the remote editor and finish pending operations first."));
+			}
+			if (const auto& pull = request->pull) {
+				const auto setting = view->actions.autoStash();
+				if (view->retired || view->pending != request) return;
+				if (state.branch != pull->branch || state.upstream != pull->upstream ||
+					setting != pull->autoStash) {
+					return RemoteMessage(RemoteText("GitRemotePullChanged", L"Refresh the Linux folder and check the branch and settings before pulling."));
+				}
+			}
+			if (action == LinuxAction::Commit && view->commit != request->text) {
+				return RemoteMessage(RemoteFailure(L"invalid_params"));
+			}
+		}
+		auto complete = [this, weak = std::weak_ptr<RemoteGitView>(view), request](remote::RemoteGitResult result) {
+			if (const auto current = weak.lock(); current && !current->retired) {
+				FinishRemoteCommand(current, request, std::move(result));
+			}
+		};
+		// The service rechecks the captured session evidence and epoch. Neither
+		// launch nor any mutation is ever retried after uncertain publication.
+		view->submitted = action != LinuxAction::Authorize && !DisplaysGitOutput(action);
+		const auto id = action == LinuxAction::Authorize
+			? remoteSource->GitAuthorize(view->connection, true, complete)
+			: remoteSource->GitCommand(*request, complete);
+		if (!id && !view->retired && view->pending == request) complete({});
+	}
+
+	void SelectRemoteHunk(const std::shared_ptr<RemoteGitView>& view,
+		const std::shared_ptr<remote::RemoteGitRequest>& request, remote::RemoteGitDiff reply)
+	{
+		if (view->retired || view->pending != request) return;
+		diffRequest = 0;
+		if (!reply.Succeeded() || !reply.native || request->epoch != reply.epoch ||
+			request->path != reply.path || request->reverse != reply.staged) return RemoteMessage(RemoteFailure(reply.errorCode));
+		const RemoteHunks hunks(reply.patch);
+		if (hunks.starts.empty()) return RemoteMessage(RemoteFailure(L"unsupported"));
+		const auto title = RemoteActionLabel(request->action, request->reverse);
+		view->actions.showText(title, RemoteText("GitRemoteHunkList", L"Select a numbered hunk from this diff.")
+			+ L"\n\n" + hunks.Numbered());
+		if (view->retired) return;
+		const auto value = view->actions.prompt(title, RemoteText("GitRemoteHunk", L"Hunk number (starting at 1)"));
+		if (view->retired) return;
+		if (!value) return RemoteMessage({});
+		const auto number = RemoteNumber(*value, static_cast<int>(hunks.starts.size()));
+		if (!number || !*number) return RemoteMessage(RemoteFailure(L"invalid_params"));
+		const auto selected = hunks.Hunk(static_cast<std::size_t>(*number - 1));
+		request->text = reply.patch.substr(0, hunks.starts.front());
+		request->text.append(selected);
+		SubmitRemoteCommand(view, request, std::wstring(selected.substr(0, selected.find(L'\n'))));
+	}
+
+	// Join the current publication by group AND exact path. The same file
+	// may have both a staged and an unstaged row, with different left URIs.
+	GitDiffInput RemoteRowInput(const ScmRow& resource) const
+	{
+		if (resource.header || resource.remotePath.empty() || !resource.group ||
+			resource.group == EGitResourceGroup::Merge) return {};
+		for (const auto& entry : CollectGitDiffRows(state)) {
+			if (entry.group == resource.group && entry.row.path == resource.remotePath)
+				return ResolveGitDiffInput(entry.row, publicationText);
+		}
+		return {};
+	}
+
+	void OpenRemoteResource(const ScmRow* resource, std::string_view command)
+	{
+		if (!remoteSource->GitAuthorized()) return RemoteMessage(RemoteFailure(L"trust_required"));
+		if (!remoteView || !remoteView->nativeStatus || remoteView->needsRefresh || !RemoteRepository())
+			return RemoteMessage(RemoteText("GitRemoteNeedRefresh", L"Refresh Git status before running another command."));
+		if (!resource && list) {
+			const auto index = static_cast<std::size_t>(::SendMessageW(list, LB_GETCURSEL, 0, 0));
+			if (index < rows.size()) resource = &rows[index];
+		}
+		const auto comparison = resource ? RemoteRowInput(*resource) : GitDiffInput{};
+		const auto& options = remoteView->connection.options;
+		const auto endpointUri = [&options](const GitDiffEndpoint& side) -> std::wstring {
+			if (side.source == EGitDiffSource::Repository)
+				return remote::RemoteGitRevisionUri(options, side.path, side.ref);
+			const auto file = remote::RemoteFileUri(options, side.path);
+			return file ? file->ToString() : std::wstring{};
+		};
+		if (command == "git.openChange" && comparison.original && comparison.modified) {
+			commands::ApiDiffArguments args{ endpointUri(*comparison.original), endpointUri(*comparison.modified),
+				comparison.title };
+			if (runCommand && !args.originalUri.empty() && !args.modifiedUri.empty()
+				&& runCommand("vscode.diff", commands::BuildApiDiffArguments(args))) return;
+		}
+		else {
+			const auto& endpoint = command == "git.openHEADFile" ? comparison.original : comparison.modified;
+			if (endpoint && endpoint->source == EGitDiffSource::Repository && runCommand) {
+				auto uri = endpointUri(*endpoint);
+				if (!uri.empty() && runCommand("vscode.open", commands::BuildApiOpenArguments({ std::move(uri) }))) return;
+			}
+			else if (command == "git.openChange" && endpoint && openUntracked) {
+				auto open = openUntracked;
+				open(endpoint->path);
+				return;
+			}
+		}
+		RemoteMessage(RemoteText("GitRemoteNoRevision", L"Unable to open this Git revision."));
+	}
+
+	void RunRemote(std::string_view command, const ScmRow* resource = nullptr)
+	{
+		if (!remoteSource || closed || !remoteEpoch || RemoteBusy()) return;
+		if (command == "git.refresh") return RequestRemoteStatus();
+		if (statusRequest || diffRequest) return;
+		const auto view = remoteView;
+		if (view && view->uncertain) return;
+		if (command == "git.openHEADFile" || command == "git.openChange")
+			return OpenRemoteResource(resource, command);
+		if (command == "git.commit") command = "git.commitStaged";
+		else if (command == "git.stageFile") command = "git.stage";
+		else if (command == "git.unstageFile") command = "git.unstage";
+		else if (command == "git.stageChange") command = "git.diff.stageHunk";
+		const auto entry = std::ranges::find(kLinuxGitCommands, command, &RemoteCommand::id);
+		if (!view || entry == std::end(kLinuxGitCommands)) return RemoteMessage(RemoteFailure(L"unsupported"));
+		const auto action = entry->action;
+		if (action != LinuxAction::Authorize) {
+			if (!remoteSource->GitAuthorized()) return RemoteMessage(RemoteFailure(L"trust_required"));
+			if (!view->nativeStatus || view->needsRefresh || !RemoteRepository()) {
+				if (view->needsRefresh && !view->message.empty()) return;
+				return RemoteMessage(partialStatus ? RemoteText("GitRemoteTruncated", L"Partial Git status")
+					: RemoteText("GitRemoteNeedRefresh", L"Refresh Git status before running another command."));
+			}
+		}
+		else if (remoteSource->GitAuthorized()) return;
+		if ((DisplaysGitOutput(action) || action == LinuxAction::ApplyPatch) && !view->actions.showText) {
+			return RemoteMessage(RemoteFailure(L"unsupported"));
+		}
+		std::optional<remote::RemoteGitPull> pull;
+		if (Pulls(action)) {
+			if (state.branch.empty() || state.upstream.empty()) return RemoteMessage(RemoteFailure(L"no_upstream"));
+			const auto setting = view->actions.autoStash ? view->actions.autoStash() : std::nullopt;
+			if (view->retired) return;
+			if (!setting) return RemoteMessage(RemoteText("GitRemotePullChanged", L"Refresh the Linux folder and check the branch and settings before pulling."));
+			pull.emplace(state.branch, state.upstream, *setting);
+		}
+		const auto request = std::make_shared<remote::RemoteGitRequest>(remote::RemoteGitRequest{
+			.action = action, .epoch = remoteEpoch, .reverse = entry->reverse, .pull = std::move(pull),
+		});
+		if (NeedsResource(action)) {
+			if (!resource && list) {
+				const auto index = static_cast<std::size_t>(::SendMessageW(list, LB_GETCURSEL, 0, 0));
+				if (index < rows.size()) resource = &rows[index];
+			}
+			const bool staged = action == LinuxAction::Unstage || request->reverse;
+			if (!resource || resource->header || !resource->group || resource->remotePath.empty() ||
+				(*resource->group == EGitResourceGroup::Index) != staged ||
+				(action == LinuxAction::ApplyPatch && (resource->untracked || *resource->group == EGitResourceGroup::Merge))) {
+				return RemoteMessage(RemoteText("GitRemoteSelect", L"Select a matching resource in Changes or Staged Changes."));
+			}
+			request->path = resource->remotePath;
+		}
+		if (action == LinuxAction::Commit) {
+			if (!HasStagedChanges()) return RemoteMessage(RemoteText("GitRemoteNoStaged", L"Stage changes before committing."));
+			if (view->commit.find_first_not_of(L" \t\r\n") == view->commit.npos) {
+				if (input) ::SetFocus(input);
+				return RemoteMessage(RemoteText("GitRemoteMessage", L"Enter a commit message for Linux Git."));
+			}
+			request->text = view->commit;
+		}
+		view->pending = request;
+		PublishAndRender(false);
+		if (view->retired) return;
+		if (action == LinuxAction::ApplyPatch) {
+			if (!view->actions.prompt) return RemoteMessage(RemoteFailure(L"unsupported"));
+			const auto id = remoteSource->GitDiff(request->path, request->reverse,
+				[this, weak = std::weak_ptr<RemoteGitView>(view), request](remote::RemoteGitDiff reply) {
+					if (const auto current = weak.lock(); current && !current->retired) {
+						SelectRemoteHunk(current, request, std::move(reply));
+					}
+				});
+			if (!view->retired && view->pending == request) diffRequest = id;
+			return;
+		}
+		std::wstring detail;
+		if (action == LinuxAction::Checkout || action == LinuxAction::CreateBranch ||
+			action == LinuxAction::StashPush || action == LinuxAction::StashApply || action == LinuxAction::StashPop) {
+			if (!view->actions.prompt) return RemoteMessage(RemoteFailure(L"unsupported"));
+			const bool index = action == LinuxAction::StashApply || action == LinuxAction::StashPop;
+			const auto placeholder = index ? RemoteText("GitRemoteStashIndex", L"Stash index (0-9999)")
+				: action == LinuxAction::StashPush ? RemoteText("GitRemoteStashMessage", L"Stash message (optional)")
+					: RemoteText("GitRemoteBranchName", L"Branch name");
+			const auto value = view->actions.prompt(RemoteActionLabel(action), placeholder);
+			if (view->retired) return;
+			if (!value) return RemoteMessage({});
+			if (index) {
+				const auto selected = RemoteNumber(*value, 9999);
+				if (!selected) return RemoteMessage(RemoteFailure(L"invalid_params"));
+				request->index = *selected;
+				detail = L"stash@{" + std::to_wstring(*selected) + L"}";
+			}
+			else {
+				request->text = *value;
+				detail = *value;
+			}
+		}
+		if (action == LinuxAction::Commit) detail = request->text.substr(0, 512);
+		SubmitRemoteCommand(view, request, std::move(detail));
+	}
+
+	void ShowRemoteMenu(POINT screen, const ScmRow* row = nullptr)
+	{
+		const auto view = remoteView;
+		if (!view || RemoteBusy() || statusRequest || diffRequest) return;
+		std::vector<GitMenuItem> items;
+		const bool enabled = remoteSource->GitAuthorized();
+		if (enabled && row && view->nativeStatus && !view->needsRefresh) {
+			const auto comparison = RemoteRowInput(*row);
+			if (comparison.original && comparison.modified) {
+				items.push_back({ "git.openChange", ResolveViewTitle(EScmTextKey::GitOpenChanges, L"Open Changes") });
+			}
+			if (comparison.original && comparison.original->source == EGitDiffSource::Repository) {
+				items.push_back({ "git.openHEADFile", RemoteText("GitRemoteOpenHead", L"Open File (HEAD)") });
+			}
+			if (comparison.modified && comparison.modified->source == EGitDiffSource::Repository) {
+				items.push_back({ "vscode.open", comparison.modified->ref.empty()
+					? RemoteText("GitRemoteOpenIndex", L"Open Staged File")
+					: RemoteText("GitRemoteOpenHead", L"Open File (HEAD)") });
+			}
+		}
+		for (const auto& command : kLinuxGitCommands) {
+			if (command.action == LinuxAction::Authorize) {
+				if (enabled) continue;
+			}
+			else {
+				if (!enabled || NeedsResource(command.action) != (row != nullptr)) continue;
+				if (row) {
+					const bool staged = row->group == EGitResourceGroup::Index;
+					if (staged != (command.action == LinuxAction::Unstage || command.reverse)) continue;
+					if (command.action == LinuxAction::ApplyPatch && (row->untracked || row->group == EGitResourceGroup::Merge)) continue;
+				}
+			}
+			items.push_back({ std::string(command.id), RemoteActionLabel(command.action, command.reverse) });
+		}
+		const auto before = state;
+		const auto chosen = TrackMenu(items, screen);
+		if (!chosen || view->retired || state != before || !remoteSource || remoteSource->GitAuthorized() != enabled
+			|| RemoteBusy() || statusRequest || diffRequest || view->uncertain) return;
+		if (chosen->commandId == "vscode.open" && row) return OpenRemoteResource(row, chosen->commandId);
+		RunRemote(chosen->commandId, row);
+	}
+	void CancelRemote()
+	{
+		++sourceGeneration;
+		if (auto old = std::move(remoteView)) old->retired = true;
+		if (!remoteSource) return;
+		if (statusRequest) remoteSource->Cancel(std::exchange(statusRequest, 0));
+		if (diffRequest) remoteSource->Cancel(std::exchange(diffRequest, 0));
+	}
+	void RequestRemoteStatus(bool afterCommand = false)
+	{
+		if (!remoteSource || closed || !remoteEpoch || statusRequest || RemoteBusy()) return;
+		const auto generation = sourceGeneration;
+		const auto id = remoteSource->GitStatus([this, generation, afterCommand](remote::RemoteGitStatus result) {
+			if (closed || generation != sourceGeneration) return;
+			statusRequest = 0;
+			WorkerPresentationScope presentation(*this);
+			if (result.epoch != remoteEpoch || (result.Succeeded() && remoteView &&
+				(result.native != remoteSource->GitAuthorized() ||
+				 result.options.kind != remoteView->connection.options.kind ||
+				 result.options.target != remoteView->connection.options.target ||
+				 result.options.workspace != remoteView->connection.options.workspace))) {
+				result.errorCode = L"stale_session";
+			}
+			const bool republish = result.Succeeded() && (result.state != state ||
+				(publisher && !publisher->HasProvider()));
+			if (result.Succeeded()) {
+				if (remoteView) {
+					remoteView->nativeStatus = result.native && !result.truncated;
+					remoteView->needsRefresh = false;
+					remoteView->uncertain = false;
+					if (!afterCommand) remoteView->message.clear();
+				}
+				remoteIssue.clear();
+				diffIssue.clear();
+				remoteOptions = std::move(result.options);
+				partialStatus = result.truncated;
+				state = std::move(result.state);
+			}
+			else {
+				if (remoteView) remoteView->nativeStatus = false;
+				remoteIssue = remoteView ? RemoteFailure(result.errorCode) : !result.message.empty() ? std::move(result.message) :
+					RemoteText("GitRemoteUnavailable", L"Remote Git unavailable");
+				if (result.errorCode == L"not_repository" || result.errorCode == L"disconnected"
+					|| result.errorCode == L"git_unavailable" || result.errorCode == L"stale_session") {
+					state = {};
+					partialStatus = false;
+				}
+			}
+			PublishAndRender(republish);
+			if (const auto view = remoteView; view && view->actions.contextChanged) view->actions.contextChanged();
+		});
+		if (closed || generation != sourceGeneration) return;
+		statusRequest = id;
+		if (statusRequest) RebuildWelcome();
+	}
+	void RequestRemoteDiff(const ScmRow& row)
+	{
+		if (!remoteSource || closed || !remoteEpoch || !row.group || row.remotePath.empty() || RemoteBusy()) return;
+		if (row.untracked) {
+			if (openUntracked) {
+				auto open = openUntracked;
+				open(row.remotePath);
+			}
+			else {
+				diffIssue = RemoteText("GitRemoteUnavailable", L"Remote Git unavailable");
+				PublishAndRender(false);
+			}
+			return;
+		}
+		if (diffRequest) return;
+		// The passive snapshot grants only patch access. Once authorized, use
+		// the exact repository endpoints instead of reconstructing files from a patch.
+		if (remoteView && remoteSource->GitAuthorized() && row.group != EGitResourceGroup::Merge)
+			return RunRemote("git.openChange", &row);
+		const auto generation = sourceGeneration;
+		diffRequest = remoteSource->GitDiff(row.remotePath, *row.group == EGitResourceGroup::Index,
+			[this, generation](remote::RemoteGitDiff result) {
+				if (closed || generation != sourceGeneration) return;
+				diffRequest = 0;
+				if (result.epoch != remoteEpoch) return;
+				if (!result.Succeeded() || !openPatch) {
+					diffIssue = remoteView ? RemoteFailure(result.errorCode) : !result.message.empty() ? std::move(result.message) :
+						RemoteText("GitRemoteUnavailable", L"Remote Git unavailable");
+				}
+				else if (result.patch.empty()) diffIssue = RemoteText("GitRemoteNoChanges", L"No changes");
+				else diffIssue.clear();
+				PublishAndRender(false);
+				if (diffIssue.empty() && openPatch && !closed && generation == sourceGeneration) {
+					auto open = openPatch;
+					open(std::move(result));
+				}
+			});
+	}
+	bool RunCommand(std::string_view command, std::string_view arguments)
+	{
+		if (remoteSource) {
+			RunRemote(command);
+			return true; // A remote action must never fall back to a Windows command.
+		}
+		return runCommand && runCommand(command, arguments);
+	}
 	//! Apply the current Git state to the service, then re-render from what the
 	//! service holds. Publishing and rendering are one step so the list can never
 	//! show a generation the service has already replaced.
@@ -826,19 +1492,31 @@ struct CScmWorkbenchTool::Impl {
 	*/
 	void PublishFileDecorations() const {
 		if (!fileDecorations) return;
+		if (remoteSource) return fileDecorations({});
 		fileDecorations(BuildGitFileDecorationEntries(publishedDecorations));
 	}
-	void PublishAndRender() {
+	void PublishAndRender(bool republish = true) {
 		const auto selected = CaptureListSelection();
 		std::vector<ScmProviderState> providers;
 		std::vector<GitResourceDecoration> decorations;
 		std::vector<GitResourceOperand> operands;
+		const auto& repositoryRoot = remoteSource ? remoteOptions.workspace : root;
+		GitReadOnlyUriResolver readOnly;
+		if (remoteSource) {
+			readOnly = [this](std::wstring_view path) { return remote::RemoteFileUri(remoteOptions, path); };
+		}
 		if (publisher) {
 			// A non-repository root must retract rather than publish an empty
 			// provider: "no repository here" and "a repository with no changes"
 			// are different facts and must not render the same.
 			if (state.repository) {
-				(void)publisher->Publish(root, state, EUntrackedChangesPolicy::Mixed, publicationText);
+				const auto published = republish
+					? publisher->Publish(repositoryRoot, state, EUntrackedChangesPolicy::Mixed, publicationText, readOnly)
+					: EScmOperationStatus::Replayed;
+				if (remoteSource && published != EScmOperationStatus::Succeeded && published != EScmOperationStatus::Replayed) {
+					remoteIssue = RemoteText("GitRemoteUnavailable", L"Remote Git unavailable");
+					(void)publisher->Retract();
+				}
 				decorations = publisher->Decorations();
 				operands = publisher->Operands();
 			} else {
@@ -848,19 +1526,32 @@ struct CScmWorkbenchTool::Impl {
 		if (service) {
 			auto snapshot = service->Snapshot();
 			providers = std::move(snapshot.providers);
+			if (remoteSource) {
+				const auto expected = readOnly({});
+				std::erase_if(providers, [&](const ScmProviderState& provider) {
+					return !publisher || !publisher->HasProvider() || provider.owner != BuiltinGitOwner() ||
+						provider.handle != kGitProviderId || !expected || !provider.rootUri ||
+						provider.rootUri->ToString() != expected->ToString();
+				});
+			}
 		} else if (state.repository) {
 			// Without a service there is still exactly one way to shape a row.
 			// Building the same publication locally keeps that single renderer
 			// instead of growing a second, drifting one for this configuration.
 			auto publication = BuildGitPublication(
-				BuiltinGitOwner(), root, state, EUntrackedChangesPolicy::Mixed, publicationText);
+				BuiltinGitOwner(), repositoryRoot, state, EUntrackedChangesPolicy::Mixed, publicationText, readOnly);
 			// With no service there is no publisher to own the typed message across
 			// refreshes, so the view carries it exactly as the publisher would.
 			// Otherwise every five-second refresh would erase what the user typed.
-			publication.provider.inputBox.value = ToUtf8(inputModel.value);
-			providers.push_back(std::move(publication.provider));
-			decorations = std::move(publication.decorations);
-			operands = std::move(publication.operands);
+			if (remoteSource && !publication.rejectedPaths.empty()) {
+				remoteIssue = RemoteText("GitRemoteUnavailable", L"Remote Git unavailable");
+			}
+			else {
+				if (!remoteSource) publication.provider.inputBox.value = ToUtf8(inputModel.value);
+				providers.push_back(std::move(publication.provider));
+				decorations = std::move(publication.decorations);
+				operands = std::move(publication.operands);
+			}
 		}
 		openRepositoryCount = providers.size();
 		RebuildWelcome();
@@ -870,6 +1561,10 @@ struct CScmWorkbenchTool::Impl {
 		RebuildActionButton(providers);
 		if (rowsChanged) Populate(selected);
 		PublishStatusBarCommands(providers);
+		if (remoteSource && window) {
+			const auto notice = RemoteNotice();
+			::SetWindowTextW(window, notice.c_str());
+		}
 		publishedDecorations = std::move(decorations);
 		PublishFileDecorations();
 	}
@@ -918,7 +1613,7 @@ struct CScmWorkbenchTool::Impl {
 	//! status bar, or invalidation state.
 	void ApplyWorkerResult(std::unique_ptr<WorkerResult> result)
 	{
-		if (!result) return;
+		if (!result || remoteSource) return;
 		// `state` and the provider are the last successfully read repository
 		// snapshot. A failed status command or rootless availability check does
 		// not produce a replacement snapshot: its default-constructed state is
@@ -973,7 +1668,7 @@ struct CScmWorkbenchTool::Impl {
 	}
 	[[nodiscard]] int BandHeight() const noexcept
 	{
-		return band.visible ? icons::ScaleDip(kRepositoryRowHeightDip, dpi) : 0;
+		return band.visible ? icons::ScaleDip(kRepositoryRowHeightDip, dpi) + bandDetailHeight : 0;
 	}
 	//! VS Code merges a sole Changes view into the Source Control container. The
 	//! Git welcome variants appear only with no provider, so the container title
@@ -984,7 +1679,7 @@ struct CScmWorkbenchTool::Impl {
 	}
 	[[nodiscard]] bool GraphFrameVisible() const noexcept
 	{
-		return graphPresentation.ShouldRenderFrameForProvider(band.visible);
+		return !remoteSource && graphPresentation.ShouldRenderFrameForProvider(band.visible);
 	}
 	//! The body the user last dragged the sash to, scaled for the current DPI and
 	//! never smaller than one usable row.
@@ -1132,13 +1827,14 @@ struct CScmWorkbenchTool::Impl {
 	}
 	void OnInputChanged()
 	{
-		if (!input || updatingInput) return;
+		if (!input || updatingInput || (remoteSource && (!remoteView || !inputModel.visible || !inputModel.enabled))) return;
 		const bool wasEmpty = inputModel.value.empty();
 		inputModel.value = ReadInputText();
 		// The publisher owns the typed message across provider replacements. Going
 		// through the service snapshot instead would deep-copy every provider on
 		// every keystroke, which is why nothing here re-renders.
-		if (publisher) (void)publisher->SetInputBoxValue(ToUtf8(inputModel.value));
+		if (remoteView) remoteView->commit = inputModel.value;
+		else if (publisher) (void)publisher->SetInputBoxValue(ToUtf8(inputModel.value));
 		// The placeholder is painted only while the box is empty, so only crossing
 		// that boundary needs a repaint.
 		if (wasEmpty != inputModel.value.empty()) ::InvalidateRect(input, nullptr, FALSE);
@@ -1148,8 +1844,12 @@ struct CScmWorkbenchTool::Impl {
 	//! A disabled box accepts nothing, exactly as upstream's does.
 	void AcceptInput()
 	{
+		if (remoteSource) {
+			if (inputModel.visible && inputModel.enabled) RunRemote("git.commitStaged");
+			return;
+		}
 		if (!inputModel.enabled || !inputModel.accept || !runCommand) return;
-		(void)runCommand(inputModel.accept->command, inputModel.accept->argumentsJson);
+		(void)RunCommand(inputModel.accept->command, inputModel.accept->argumentsJson);
 	}
 	//! The commit box's half of `RebuildBand`, reading the same published state.
 	void RebuildInput(const std::vector<ScmProviderState>& providers)
@@ -1163,6 +1863,14 @@ struct CScmWorkbenchTool::Impl {
 			next.placeholder = ToWide(provider.inputBox.placeholder);
 			next.value = ToWide(provider.inputBox.value);
 			next.accept = provider.acceptInputCommand;
+			// The remote draft belongs to this connection, never to the local
+			// built-in Git publisher or its Windows command operands.
+			if (remoteView && remoteSource->GitAuthorized()) {
+				next.visible = true;
+				next.enabled = remoteView->nativeStatus && !remoteView->needsRefresh && !RemoteBusy();
+				next.value = remoteView->commit;
+				next.placeholder = RemoteText("GitCommitMessage", L"Message (Ctrl+Enter to commit)");
+			}
 		}
 		if (next == previous) return;
 		inputModel = std::move(next);
@@ -1223,7 +1931,17 @@ struct CScmWorkbenchTool::Impl {
 	{
 		const auto previous = actionButton;
 		std::optional<GitActionButton> next;
-		if (!providers.empty()) {
+		if (remoteView && !providers.empty()) {
+			if (!remoteSource->GitAuthorized()) {
+				next = GitActionButton{ L"$(shield) " + RemoteActionLabel(LinuxAction::Authorize),
+					"sakura.remote.enableGit", !RemoteBusy() };
+			}
+			else {
+				next = GitActionButton{ L"$(check) " + RemoteActionLabel(LinuxAction::Commit),
+					"git.commitStaged", inputModel.enabled && HasStagedChanges() };
+			}
+		}
+		else if (!remoteSource && !providers.empty()) {
 			std::size_t resources = 0;
 			for (const auto& group : providers.front().groups) resources += group.resources.size();
 			next = BuildGitCommitActionButton(resources != 0, inputModel.enabled);
@@ -1279,13 +1997,10 @@ struct CScmWorkbenchTool::Impl {
 			actionButtonDropdownRect.right > actionButtonDropdownRect.left
 				? actionButtonDropdownRect.right : actionButtonPrimaryRect.right,
 			actionButtonPrimaryRect.bottom };
-		// A disabled button keeps upstream's own dimmed look by staying on the base
-		// background and dropping to the description colour; it is never hidden,
-		// because upstream still shows what the command would be.
+		// A disabled action stays visible without the primary action's accent.
 		const bool enabled = actionButton->enabled;
-		const COLORREF background =
-			(enabled && hoveredActionButtonPart != 0 ? palette.buttonHoverBackground
-				: palette.buttonBackground).ToColorRef();
+		const COLORREF background = (!enabled ? palette.inputBackground :
+			hoveredActionButtonPart != 0 ? palette.buttonHoverBackground : palette.buttonBackground).ToColorRef();
 		const HBRUSH brush = ::CreateSolidBrush(background);
 		const HPEN border = ::CreatePen(PS_SOLID, 1, background);
 		if (brush != nullptr && border != nullptr) {
@@ -1372,7 +2087,7 @@ struct CScmWorkbenchTool::Impl {
 		if (chosen <= 0 || static_cast<std::size_t>(chosen) > items.size()) return;
 		const auto& item = items[static_cast<std::size_t>(chosen) - 1];
 		if (item.commandId.empty() || !runCommand) return;
-		(void)runCommand(item.commandId, item.argumentsJson);
+		(void)RunCommand(item.commandId, item.argumentsJson);
 	}
 	bool InvokeActionButtonAt(POINT point)
 	{
@@ -1382,8 +2097,8 @@ struct CScmWorkbenchTool::Impl {
 		// what upstream's disabled button does too.
 		if (!actionButton->enabled) return true;
 		if (part == 2) { ShowActionButtonMenu(); return true; }
-		if (actionButton->commandId.empty() || !runCommand) return true;
-		(void)runCommand(actionButton->commandId, {});
+		if (actionButton->commandId.empty() || (!remoteSource && !runCommand)) return true;
+		(void)RunCommand(actionButton->commandId, {});
 		return true;
 	}
 	//! The box's themed border. The control itself has no `WS_BORDER`, because a
@@ -1508,10 +2223,11 @@ struct CScmWorkbenchTool::Impl {
 			band.visible = true;
 			band.name = ToWide(provider.Name());
 			band.title = ToWide(provider.label);
+			if (remoteSource) band.DescribeRemote(RemoteNotice(), !RemoteDetail().empty());
 			if (provider.rootUri) {
-				const auto path = provider.rootUri->ToWindowsPath();
 				band.title += L": ";
-				band.title += path.value.value_or(provider.rootUri->ToString());
+				band.title += remoteSource ? provider.rootUri->ToString() :
+					provider.rootUri->ToWindowsPath().value.value_or(provider.rootUri->ToString());
 			}
 			std::size_t resources = 0;
 			for (const auto& group : provider.groups) resources += group.resources.size();
@@ -1524,14 +2240,9 @@ struct CScmWorkbenchTool::Impl {
 		}
 		if (band == previous) return;
 		hoveredSegment = 0;
-		LayoutBand();
-		// The provider changes both sibling View headers and may reserve/release the
-		// Graph frame.  Reposition every dependent child as one atomic layout pass.
-		LayoutInput();
-		LayoutActionButton();
-		LayoutList();
-		LayoutWelcome();
-		if (window) ::InvalidateRect(window, nullptr, FALSE);
+		// A wrapped notice moves the EDIT and list with SWP_NOREDRAW. Include
+		// both children in the final invalidation, even outside a status refresh.
+		RelayoutStack();
 	}
 	//! Measure the row and store its regions. Kept separate from painting so a hit
 	//! test never depends on whether a paint has happened yet.
@@ -1539,12 +2250,25 @@ struct CScmWorkbenchTool::Impl {
 	{
 		bandSegments.clear();
 		bandCountRect = RECT{};
+		bandDetailHeight = 0;
 		graphHeaderActionsLeft = 0;
 		if (!window) { SyncTooltips(); return; }
 		const HDC dc = ::GetDC(window);
 		if (dc == nullptr) return;
 		const HGDIOBJ previousFont = font.Get() == nullptr ? nullptr : ::SelectObject(dc, font.Get());
-		if (band.visible) LayoutBandRow(dc);
+		if (band.visible) {
+			RECT bounds = BandBounds();
+			if (!band.Detail().empty() && bounds.bottom > bounds.top) {
+				const int inset = icons::ScaleDip(kRowInsetDip, dpi);
+				RECT detail{ inset, 0, bounds.right - inset, 0 };
+				if (detail.right > detail.left) {
+					bandDetailHeight = ::DrawTextW(dc, band.Detail().c_str(), -1, &detail,
+						DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_EXTERNALLEADING)
+						+ 2 * icons::ScaleDip(kInputOuterMarginDip, dpi);
+				}
+			}
+			LayoutBandRow(dc, bounds);
+		}
 		LayoutGraphHeaderActions(dc);
 		if (previousFont != nullptr) ::SelectObject(dc, previousFont);
 		::ReleaseDC(window, dc);
@@ -1554,9 +2278,8 @@ struct CScmWorkbenchTool::Impl {
 	//! own toolbar can share `bandSegments` -- and with it one hover model, one
 	//! tooltip model, and one dispatch path -- without depending on whether a
 	//! repository row is rendered at all.
-	void LayoutBandRow(HDC dc)
+	void LayoutBandRow(HDC dc, const RECT& bounds)
 	{
-		const RECT bounds = BandBounds();
 		const int inset = icons::ScaleDip(kRowInsetDip, dpi);
 		const int gap = icons::ScaleDip(kRepositoryIconGapDip, dpi);
 		const int actionInset = icons::ScaleDip(kActionInsetDip, dpi);
@@ -1589,6 +2312,7 @@ struct CScmWorkbenchTool::Impl {
 		// after the provider's `statusBarCommands`, then the `...` that opens the
 		// rest of that menu. The order here is that order.
 		for (const auto& action : BuildGitScmTitleToolbarActions(text)) {
+			if (remoteSource && action.commandId != "git.refresh") continue;
 			BandSegment segment;
 			segment.kind = EBandSegment::Action;
 			segment.runs = ParseRuns(action.icon);
@@ -1599,7 +2323,7 @@ struct CScmWorkbenchTool::Impl {
 			actionsWidth += width;
 			actions.push_back(std::move(segment));
 		}
-		{
+		if (!remoteSource || remoteView) {
 			BandSegment overflow;
 			overflow.kind = EBandSegment::Overflow;
 			overflow.runs = ParseRuns(L"$(ellipsis)");
@@ -1665,6 +2389,16 @@ struct CScmWorkbenchTool::Impl {
 	}
 	void PaintBand(HDC dc)
 	{
+		if (bandDetailHeight > 0) {
+			RECT detail = BandBounds();
+			detail.top += icons::ScaleDip(kRepositoryRowHeightDip, dpi) + icons::ScaleDip(kInputOuterMarginDip, dpi);
+			::InflateRect(&detail, -icons::ScaleDip(kRowInsetDip, dpi), 0);
+			if (detail.bottom > detail.top && detail.right > detail.left) {
+				::SetTextColor(dc, palette.primaryText.ToColorRef());
+				::DrawTextW(dc, band.Detail().c_str(), -1, &detail,
+					DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_EXTERNALLEADING);
+			}
+		}
 		if (bandSegments.empty()) return;
 		const int iconSide = icons::ScaleDip(kRepositoryIconDip, dpi);
 		const int gap = icons::ScaleDip(kRepositoryIconGapDip, dpi);
@@ -2149,7 +2883,7 @@ struct CScmWorkbenchTool::Impl {
 		LayoutList();
 		LayoutWelcome();
 		deferChildRepaint = previousDefer;
-		if (window) {
+		if (window && !previousDefer) {
 			// Invalidate the complete stack once, after all sibling HWNDs have their
 			// final rectangles. Do not erase first: every SCM surface paints its own
 			// background and an erase pass exposes a blank intermediate frame.
@@ -2208,7 +2942,22 @@ struct CScmWorkbenchTool::Impl {
 	void RebuildWelcome()
 	{
 		const auto previous = welcomeModel;
-		welcomeModel = BuildGitScmWelcomeModel(
+		if (remoteSource) {
+			welcomeModel = {};
+			if (openRepositoryCount == 0) {
+				welcomeModel.content = EGitScmWelcomeContent::RemoteUnavailable;
+				welcomeModel.message = RemoteNotice();
+				if (remoteEpoch && !statusRequest) {
+					if (remoteView && !remoteSource->GitAuthorized() && !RemoteBusy()) {
+						welcomeModel.actions.push_back({
+							RemoteActionLabel(LinuxAction::Authorize), "sakura.remote.enableGit", "[]" });
+					}
+					welcomeModel.actions.push_back({
+						ResolveViewTitle(EScmTextKey::GitRefreshToolbar, L"Refresh"), "git.refresh", "[]" });
+				}
+			}
+		}
+		else welcomeModel = BuildGitScmWelcomeModel(
 			welcomeWorkspaceState, openRepositoryCount != 0, text, execution);
 		if (welcomeModel == previous) return;
 		hoveredWelcomeSegment = 0;
@@ -2397,7 +3146,7 @@ struct CScmWorkbenchTool::Impl {
 		const RECT& bounds) const
 	{
 		std::vector<GroupRowAction> actions;
-		if (!row.header || !row.group) return actions;
+		if (remoteSource || !row.header || !row.group) return actions;
 		// `mixed` is the `git.untrackedChanges` value this product publishes, and
 		// it is the same value the row's context menu is built with.
 		const auto built = BuildGitResourceGroupInlineActions(*row.group, EUntrackedChangesPolicy::Mixed);
@@ -2446,7 +3195,7 @@ struct CScmWorkbenchTool::Impl {
 			if (action.command.empty() || !runCommand) return false;
 			// Upstream's group-scoped commands take the group itself, which the
 			// executor resolves; the row's own context menu dispatches the same way.
-			(void)runCommand(action.command, {});
+			(void)RunCommand(action.command, {});
 			return true;
 		}
 		return false;
@@ -2457,7 +3206,7 @@ struct CScmWorkbenchTool::Impl {
 		const std::string key = rows[index].groupKey;
 		if (key.empty()) return;
 		if (!collapsedGroups.insert(key).second) collapsedGroups.erase(key);
-		PublishAndRender();
+		PublishAndRender(!remoteSource);
 		if (list == nullptr) return;
 		for (std::size_t rowIndex = 0; rowIndex < rows.size(); ++rowIndex) {
 			if (rows[rowIndex].header && rows[rowIndex].groupKey == key) {
@@ -2465,6 +3214,27 @@ struct CScmWorkbenchTool::Impl {
 				break;
 			}
 		}
+	}
+
+	[[nodiscard]] RECT RemoteStageButton(const ScmRow& row, const RECT& bounds) const
+	{
+		if (!remoteView || !remoteView->nativeStatus || remoteView->needsRefresh || !row.group
+			|| row.header || row.remotePath.empty() || RemoteBusy() || !remoteSource->GitAuthorized()) return {};
+		const auto right = bounds.right - icons::ScaleDip(kRowInsetDip + 22, dpi);
+		return RECT{ right - icons::ScaleDip(22, dpi), bounds.top, right, bounds.bottom };
+	}
+
+	bool InvokeRemoteStage(int index, POINT point)
+	{
+		if (!remoteView || index < 0 || index != listHoverIndex || static_cast<std::size_t>(index) >= rows.size()) return false;
+		RECT rect{};
+		if (::SendMessageW(list, LB_GETITEMRECT, index, reinterpret_cast<LPARAM>(&rect)) == LB_ERR) return false;
+		const auto& row = rows[static_cast<std::size_t>(index)];
+		const auto button = RemoteStageButton(row, rect);
+		if (!::PtInRect(&button, point)) return false;
+		listPointerDownIndex = -1;
+		RunRemote(row.group == EGitResourceGroup::Index ? "git.unstage" : "git.stage", &row);
+		return true;
 	}
 	bool ToggleSelectedGroup()
 	{
@@ -2536,6 +3306,15 @@ struct CScmWorkbenchTool::Impl {
 			DrawScmFileIcon(dc, row.label, iconRect, palette.secondaryText.ToColorRef());
 			RECT label{ iconRect.right + icons::ScaleDip(4, dpi), bounds.top,
 				bounds.right - inset - icons::ScaleDip(22, dpi), bounds.bottom };
+			if (hovered && remoteView) {
+				const auto button = RemoteStageButton(row, bounds);
+				if (button.right > button.left) {
+					label.right = button.left;
+					const auto left = button.left + (button.right - button.left - iconSide) / 2;
+					const RECT glyph{ left, iconRect.top, left + iconSide, iconRect.bottom };
+					DrawScmIcon(dc, row.group == EGitResourceGroup::Index ? L"remove" : L"add", glyph, textColor);
+				}
+			}
 			::SetTextColor(dc, textColor);
 			::DrawTextW(dc, row.label.c_str(), static_cast<int>(row.label.size()), &label,
 				DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -2670,8 +3449,8 @@ struct CScmWorkbenchTool::Impl {
 		if (index == 0) return false;
 		const auto& segment = welcomeSegments[index - 1];
 		if (segment.kind != EGitScmWelcomeActionKind::Command) return false;
-		if (segment.command.empty() || !runCommand) return false;
-		(void)runCommand(segment.command, segment.argumentsJson);
+		if (segment.command.empty() || (!remoteSource && !runCommand)) return false;
+		(void)RunCommand(segment.command, segment.argumentsJson);
 		return true;
 	}
 	void OpenWelcomeDetails()
@@ -2773,8 +3552,8 @@ struct CScmWorkbenchTool::Impl {
 			ShowTitleOverflowMenu(anchor);
 			return true;
 		}
-		if (segment.command.empty() || !runCommand) return false;
-		(void)runCommand(segment.command, segment.argumentsJson);
+		if (segment.command.empty() || (!remoteSource && !runCommand)) return false;
+		(void)RunCommand(segment.command, segment.argumentsJson);
 		// The press belonged to this row either way: an unrecognized command has
 		// no second meaning here, unlike a resource row's file fallback.
 		return true;
@@ -2835,9 +3614,15 @@ struct CScmWorkbenchTool::Impl {
 				if (collapsedGroups.contains(groupKey)) continue;
 				for (const auto& resource : group.resources) {
 					const auto uri = resource.resourceUri.ToString();
-					const auto windowsPath = resource.resourceUri.ToWindowsPath();
 					ScmRow row;
-					row.windowsPath = windowsPath.value.value_or(std::wstring{});
+					if (remoteSource) {
+						const auto& path = resource.resourceUri.Path();
+						const auto& workspace = remoteOptions.workspace;
+						const auto base = workspace.size() + (workspace == L"/" ? 0 : 1);
+						if (!path.starts_with(workspace) || path.size() <= base || path[base - 1] != L'/') continue;
+						row.remotePath = path.substr(base);
+					}
+					else row.windowsPath = resource.resourceUri.ToWindowsPath().value.value_or(std::wstring{});
 					row.resourceUri = uri;
 					row.command = resource.command;
 					row.group = groupKind;
@@ -2856,7 +3641,10 @@ struct CScmWorkbenchTool::Impl {
 					// A provider we did not publish has no badge of ours, and
 					// inventing one would claim a status nobody reported.
 					row.statusLetter = found == decorationByUri.end() ? L' ' : found->second->letter;
-					row.label = row.windowsPath.empty() ? uri : RelativeDisplayPath(root, row.windowsPath);
+					row.untracked = remoteSource && found != decorationByUri.end() &&
+						found->second->status == EGitFileStatus::Untracked;
+					row.label = remoteSource ? row.remotePath :
+						(row.windowsPath.empty() ? uri : RelativeDisplayPath(root, row.windowsPath));
 					row.text = row.label;
 					nextRows.push_back(std::move(row));
 				}
@@ -2913,9 +3701,10 @@ struct CScmWorkbenchTool::Impl {
 	}
 	void ActivateRow(const ScmRow& row) {
 		if (row.header) return;
+		if (remoteSource) return RequestRemoteDiff(row);
 		// The published command is the resource's real activation contract; the
 		// file callback is the fallback for a host that does not recognize it.
-		if (row.command && runCommand && runCommand(row.command->command, row.command->argumentsJson)) return;
+		if (row.command && RunCommand(row.command->command, row.command->argumentsJson)) return;
 		if (activateFile && !row.windowsPath.empty()) activateFile(row.windowsPath);
 	}
 	void ActivateSelection() {
@@ -2926,7 +3715,7 @@ struct CScmWorkbenchTool::Impl {
 	}
 	//! Run one chosen menu entry against the row it was built for.
 	void InvokeMenuItem(const GitMenuItem& item, const ScmRow& row) {
-		if (item.commandId.empty()) return;
+		if (remoteSource || item.commandId.empty()) return;
 		// The row's own published command already carries its payload, so the open
 		// entry runs exactly what a double-click runs, fallback included.
 		if (row.command && row.command->command == item.commandId) { ActivateRow(row); return; }
@@ -2935,7 +3724,7 @@ struct CScmWorkbenchTool::Impl {
 		// friends read the repository's own groups, and so do ours.
 		std::string arguments;
 		if (!row.header && row.operand) arguments = BuildGitStageArguments({ *row.operand });
-		if (runCommand) (void)runCommand(item.commandId, arguments);
+		(void)RunCommand(item.commandId, arguments);
 	}
 	//!
 	//! @brief Track one of upstream's menu models and return the chosen entry.
@@ -2980,6 +3769,7 @@ struct CScmWorkbenchTool::Impl {
 	//!
 	void ShowHistoryItemContextMenu(POINT screen, bool fromKeyboard)
 	{
+		if (remoteSource) return;
 		if (!graphList || !window) return;
 		int index = -1;
 		if (fromKeyboard) {
@@ -3008,16 +3798,17 @@ struct CScmWorkbenchTool::Impl {
 		const std::wstring historyItemId = history[static_cast<std::size_t>(index)].id;
 		const auto chosen = TrackMenu(BuildGitHistoryItemContextMenu(text), screen);
 		if (!chosen || chosen->commandId.empty() || !runCommand) return;
-		(void)runCommand(chosen->commandId, BuildGitHistoryItemArguments(historyItemId));
+		(void)RunCommand(chosen->commandId, BuildGitHistoryItemArguments(historyItemId));
 	}
 	//! The repository row toolbar's `...`: `scm/title`'s secondary actions.
 	void ShowTitleOverflowMenu(POINT screen)
 	{
+		if (remoteSource) return ShowRemoteMenu(screen);
 		const auto chosen = TrackMenu(BuildGitScmTitleOverflowMenu(text), screen);
 		if (!chosen || chosen->commandId.empty() || !runCommand) return;
 		// Every `scm/title` command is repository-scoped upstream and takes no
 		// operand, so none of them carries arguments here either.
-		(void)runCommand(chosen->commandId, {});
+		(void)RunCommand(chosen->commandId, {});
 	}
 	//!
 	//! @brief `scm/resourceState/context` and `scm/resourceGroup/context`, tracked.
@@ -3057,6 +3848,11 @@ struct CScmWorkbenchTool::Impl {
 		// result can rebuild `rows` while the menu is open and leave a reference
 		// naming a row that no longer exists.
 		const ScmRow row = rows[static_cast<std::size_t>(index)];
+		if (remoteSource) {
+			if (!row.header && row.group && !row.remotePath.empty()) ShowRemoteMenu(screen, &row);
+			else ShowRemoteMenu(screen);
+			return;
+		}
 		// A provider we did not publish has no group of ours, and a resource row
 		// with no operand cannot say what a command would act on. Either way Git's
 		// menu would promise something about a row it cannot describe.
@@ -3119,6 +3915,14 @@ LRESULT CALLBACK CScmWorkbenchTool::InputSubclassProc(HWND window, UINT message,
 	if (impl != nullptr && (message == WM_SETFOCUS || message == WM_KILLFOCUS)) {
 		const RECT frame = impl->InputBounds();
 		::InvalidateRect(impl->window, &frame, FALSE);
+	}
+	// A multiline EDIT does not send EN_CHANGE for WM_SETTEXT. Keep the
+	// verified Linux draft in sync for programmatic and accessibility edits
+	// too. WriteInputText already guards our own model-to-control writes.
+	if (message == WM_SETTEXT && impl && impl->remoteView && !impl->updatingInput) {
+		const auto result = ::DefSubclassProc(window, message, wParam, lParam);
+		if (result) impl->OnInputChanged();
+		return result;
 	}
 	if (message != WM_PAINT || impl == nullptr) {
 		return ::DefSubclassProc(window, message, wParam, lParam);
@@ -3236,6 +4040,8 @@ LRESULT CALLBACK CScmWorkbenchTool::ListSubclassProc(HWND window, UINT message, 
 			const auto hit = ::SendMessageW(window, LB_ITEMFROMPOINT, 0,
 				MAKELPARAM(static_cast<WORD>(GET_X_LPARAM(lParam)), static_cast<WORD>(GET_Y_LPARAM(lParam))));
 			const int index = HIWORD(hit) == 0 ? static_cast<int>(LOWORD(hit)) : -1;
+			if (index == impl->listPointerDownIndex &&
+				impl->InvokeRemoteStage(index, POINT{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) })) return 0;
 			if (index >= 0 && index == impl->listPointerDownIndex && index < static_cast<int>(impl->rows.size())
 				&& impl->rows[static_cast<std::size_t>(index)].header) {
 				const POINT pointer{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
@@ -3465,6 +4271,10 @@ void CScmWorkbenchTool::Close()
 	m_impl->nativeSurface.ClearTarget();
 	m_impl->nativeSurface.SetSink({});
 	m_impl->closed = true;
+	m_impl->CancelRemote();
+	m_impl->remoteSource = nullptr;
+	m_impl->openPatch = {};
+	m_impl->openUntracked = {};
 	// Drop the provider first: after this point the tool stops refreshing, and a
 	// surviving handle would keep advertising a repository nobody is watching.
 	if (m_impl->publisher) { (void)m_impl->publisher->Retract(); m_impl->publisher.reset(); }
@@ -3514,6 +4324,7 @@ void CScmWorkbenchTool::SetRoot(std::wstring root)
 {
 	if (m_impl->closed || !m_impl->shared || m_impl->root == root) return;
 	m_impl->root = std::move(root);
+	if (m_impl->remoteSource) return;
 	{
 		std::lock_guard lock(m_impl->shared->mutex);
 		m_impl->shared->root = m_impl->root;
@@ -3522,6 +4333,71 @@ void CScmWorkbenchTool::SetRoot(std::wstring root)
 	m_impl->ResetForRootChange();
 	if (!m_impl->closed && m_impl->shared->wake) ::SetEvent(m_impl->shared->wake);
 }
+void CScmWorkbenchTool::SetRemoteSource(remote::RemoteDevelopment* source, std::uint64_t epoch,
+	std::function<void(remote::RemoteGitDiff)> openPatch, std::function<void(std::wstring)> openUntracked,
+	const remote::RemoteSessionSnapshot* connected, RemoteGitViewActions actions)
+{
+	if (m_impl->closed) return;
+	m_impl->openPatch = std::move(openPatch);
+	m_impl->openUntracked = std::move(openUntracked);
+	if (!source) epoch = 0;
+	const auto identity = connected && epoch && connected->epoch == epoch && !connected->sessionId.empty()
+		? remote::BuildRemoteProjectIdentity(*connected) : std::nullopt;
+	if (m_impl->remoteSource == source && m_impl->remoteEpoch == epoch) {
+		const auto& view = m_impl->remoteView;
+		if (!view && !identity) return;
+		if (view && identity && view->connection.sessionId == connected->sessionId
+			&& remote::MatchesRemoteReconnect(*identity, view->connection)) {
+			if (!view->pending) view->actions = std::move(actions);
+			return;
+		}
+	}
+	const bool unconfirmed = source && !epoch && m_impl->remoteSource == source && m_impl->remoteView
+		&& (m_impl->remoteView->uncertain || m_impl->remoteView->submitted);
+	m_impl->CancelRemote();
+	m_impl->remoteSource = source;
+	m_impl->remoteEpoch = epoch;
+	if (identity) {
+		auto view = std::make_shared<RemoteGitView>();
+		view->connection = *connected;
+		view->actions = std::move(actions);
+		m_impl->remoteView = std::move(view);
+	}
+	if (m_impl->window) ::SetWindowTextW(m_impl->window, L"");
+	m_impl->remoteOptions = {};
+	m_impl->remoteIssue = unconfirmed ? m_impl->RemoteFailure(L"outcome_unknown") : std::wstring{};
+	m_impl->diffIssue.clear();
+	m_impl->partialStatus = false;
+	m_impl->listPointerDownIndex = -1;
+	{
+		std::lock_guard lock(m_impl->shared->mutex);
+		m_impl->shared->remoteSelected = source != nullptr;
+		m_impl->shared->root = source ? std::wstring{} : m_impl->root;
+		++m_impl->shared->generation;
+	}
+	m_impl->ResetForRootChange();
+	if (m_impl->window) Refresh();
+}
+
+bool CScmWorkbenchTool::HasRemoteRepository() const noexcept
+{
+	return m_impl->RemoteRepository();
+}
+
+bool CScmWorkbenchTool::RemoteGitBusy() const noexcept
+{
+	return m_impl->RemoteBusy();
+}
+
+bool CScmWorkbenchTool::RunRemoteGitCommand(std::string_view command)
+{
+	if (m_impl->closed || !m_impl->remoteSource ||
+		(!command.starts_with("git.") && std::ranges::find(kLinuxGitCommands, command, &RemoteCommand::id)
+			== std::end(kLinuxGitCommands))) return false;
+	m_impl->RunRemote(command);
+	return true;
+}
+
 void CScmWorkbenchTool::SetWelcomeWorkspaceState(EGitScmWelcomeWorkspaceState workspaceState)
 {
 	if (m_impl->welcomeWorkspaceState == workspaceState) return;
@@ -3639,7 +4515,9 @@ void CScmWorkbenchTool::SetGitOutputSink(GitOutputSink sink)
 void CScmWorkbenchTool::SetVisible(bool visible) { if (m_impl->window) ::ShowWindow(m_impl->window, visible ? SW_SHOW : SW_HIDE); }
 void CScmWorkbenchTool::Refresh()
 {
-	if (m_impl->closed || !m_impl->shared->wake) return;
+	if (m_impl->closed) return;
+	if (m_impl->remoteSource) return m_impl->RequestRemoteStatus();
+	if (!m_impl->shared->wake) return;
 	{
 		// A manual refresh supersedes work already in flight. The timer does not
 		// advance this value, so an ordinary periodic refresh remains publishable.
@@ -3649,7 +4527,10 @@ void CScmWorkbenchTool::Refresh()
 	::SetEvent(m_impl->shared->wake);
 }
 const GitScmState& CScmWorkbenchTool::State() const noexcept { return m_impl->state; }
-std::size_t CScmWorkbenchTool::OpenRepositoryCount() const noexcept { return m_impl->openRepositoryCount; }
+std::size_t CScmWorkbenchTool::OpenRepositoryCount() const noexcept
+{
+	return m_impl->remoteSource ? 0 : m_impl->openRepositoryCount;
+}
 std::optional<GitHistoryItem> CScmWorkbenchTool::HistoryItem(std::wstring_view id) const
 {
 	const auto found = std::ranges::find(m_impl->history, id, &GitHistoryItem::id);
@@ -3662,6 +4543,13 @@ std::wstring CScmWorkbenchTool::CommitMessage() const { return m_impl->inputMode
 void CScmWorkbenchTool::SetCommitMessage(std::wstring value)
 {
 	if (m_impl->closed || m_impl->inputModel.value == value) return;
+	if (m_impl->remoteSource) {
+		if (!m_impl->remoteView || !m_impl->inputModel.visible || !m_impl->inputModel.enabled) return;
+		m_impl->remoteView->commit = value;
+		m_impl->inputModel.value = std::move(value);
+		m_impl->WriteInputText(m_impl->inputModel.value);
+		return;
+	}
 	m_impl->inputModel.value = std::move(value);
 	// The publisher is the authority for this value across provider
 	// replacements, so it is updated even when no control exists yet.
@@ -3770,7 +4658,7 @@ LRESULT CALLBACK CScmWorkbenchTool::WindowProc(HWND window, UINT message, WPARAM
 			::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
 			return TRUE;
 		}
-		if (impl.ActionButtonPartAt(point) != 0) {
+		if (impl.actionButton && impl.actionButton->enabled && impl.ActionButtonPartAt(point) != 0) {
 			::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
 			return TRUE;
 		}
@@ -3862,6 +4750,7 @@ LRESULT CALLBACK CScmWorkbenchTool::WindowProc(HWND window, UINT message, WPARAM
 		}
 		break;
 	}
+	case WM_CTLCOLORSTATIC: // A disabled EDIT asks for its background through this message.
 	case WM_CTLCOLOREDIT: {
 		if (reinterpret_cast<HWND>(lParam) != impl.input) break;
 		const HDC dc = reinterpret_cast<HDC>(wParam);

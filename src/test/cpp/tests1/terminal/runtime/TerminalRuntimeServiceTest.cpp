@@ -12,8 +12,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 namespace {
 
@@ -269,6 +271,21 @@ TEST(TerminalRuntimeService, TopologySplitAndCloseKeepInstancesExplicitlyOwned)
 	ASSERT_TRUE(split.instanceId.has_value());
 	EXPECT_NE(firstInstance, *split.instanceId);
 
+	auto projection = service.AcquireProjection(*split.instanceId);
+	ASSERT_NE(nullptr, projection);
+	const std::weak_ptr<terminal::TerminalInstance> previous = projection;
+	const auto target = projection->Snapshot().coordinate;
+	auto* model = projection->Model();
+	model->Print(U'x');
+	model->ScrollUp(1);
+	ASSERT_EQ(1u, model->ScrollbackSize());
+	terminal::TerminalCaptureRequest capture;
+	capture.operationId = Operation(20);
+	capture.target = target;
+	capture.startLine = 0;
+	capture.endLine = 0;
+	ASSERT_EQ(terminal::TerminalCaptureResultCode::Succeeded, service.Capture(capture).code);
+
 	terminal::TerminalPaneCloseRequest paneClose;
 	paneClose.operationId = Operation(5);
 	paneClose.paneId = *split.paneId;
@@ -276,6 +293,21 @@ TEST(TerminalRuntimeService, TopologySplitAndCloseKeepInstancesExplicitlyOwned)
 	EXPECT_EQ(terminal::TerminalInstanceCloseWaitStatus::Closed,
 		service.WaitForInstanceClose(*split.instanceId, std::chrono::steady_clock::now() + 2s).status);
 	ASSERT_TRUE(service.CollectionSnapshot()->sessions.size() == 1U);
+	EXPECT_NE(nullptr, service.Instance(firstInstance));
+	EXPECT_EQ(nullptr, service.AcquireProjection(*split.instanceId));
+	EXPECT_EQ(terminal::TerminalCaptureResultCode::TargetMissing, service.Capture(capture).code);
+	EXPECT_FALSE(service.DrainOutput(*split.instanceId).found);
+	// A renderer can receive the topology notification after completion.
+	EXPECT_EQ(L"x", model->Scrollback()[0].CellAt(0).Text());
+	projection.reset();
+	const auto deadline = std::chrono::steady_clock::now() + 2s;
+	while (!previous.expired() && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(5ms);
+	}
+	EXPECT_TRUE(previous.expired());
+	const auto late = service.WaitForInstanceClose(*split.instanceId, std::chrono::steady_clock::now());
+	ASSERT_TRUE(late.outcome.has_value());
+	EXPECT_TRUE(late.outcome->IsQuiescent());
 
 	terminal::TerminalSessionCloseRequest sessionClose;
 	sessionClose.operationId = Operation(6);
@@ -284,6 +316,49 @@ TEST(TerminalRuntimeService, TopologySplitAndCloseKeepInstancesExplicitlyOwned)
 	EXPECT_EQ(terminal::TerminalInstanceCloseWaitStatus::Closed,
 		service.WaitForInstanceClose(firstInstance, std::chrono::steady_clock::now() + 2s).status);
 	EXPECT_TRUE(service.CollectionSnapshot()->sessions.empty());
+	EXPECT_EQ(nullptr, service.Instance(firstInstance));
+}
+
+TEST(TerminalRuntimeService, ExitedWindowRetainsFinalFrameUntilRemovedAndLastProjectionReleased)
+{
+	auto backendState = std::make_shared<FakeBackendState>();
+	terminal::CTerminalRuntimeService service(Factory(backendState));
+	std::promise<void> completed;
+	auto notified = completed.get_future();
+	auto subscription = service.Subscribe([&](const terminal::TerminalInstanceEvent& event) {
+		if (event.kind == terminal::TerminalInstanceEventKind::Completed) completed.set_value();
+	});
+	terminal::TerminalSessionCreateRequest request;
+	request.operationId = Operation(31);
+	request.name = "exited";
+	request.launch = CreateRequest(31).launch;
+	const auto created = service.CreateSession(request);
+	ASSERT_TRUE(created.instanceId && created.windowId);
+	const auto id = *created.instanceId;
+	auto projection = service.AcquireProjection(id);
+	ASSERT_NE(nullptr, projection);
+	projection->Model()->Print(U'Z');
+	const std::weak_ptr<terminal::TerminalInstance> previous = projection;
+	projection.reset();
+	// Detaching a renderer and a shell exiting are both independent of Kill.
+	EXPECT_FALSE(previous.expired());
+	{
+		const std::lock_guard lock(backendState->mutex);
+		backendState->closed = true;
+	}
+	backendState->condition.notify_all();
+	ASSERT_EQ(std::future_status::ready, notified.wait_for(2s));
+	projection = service.AcquireProjection(id);
+	ASSERT_NE(nullptr, projection);
+	EXPECT_EQ(L"Z", projection->Model()->Rows()[0].CellAt(0).Text());
+	EXPECT_EQ(terminal::TerminalRuntimeOperationCode::Succeeded,
+		service.CloseWindow({ Operation(32), *created.windowId }).code);
+	EXPECT_EQ(nullptr, service.Instance(id));
+	EXPECT_FALSE(previous.expired());
+	projection.reset();
+	EXPECT_TRUE(previous.expired());
+	EXPECT_EQ(terminal::TerminalInstanceCloseWaitStatus::Closed,
+		service.WaitForInstanceClose(id, std::chrono::steady_clock::now()).status);
 }
 
 TEST(TerminalRuntimeService, InputBatchIsAtomicAndCaptureUsesTheSharedExtractor)

@@ -108,6 +108,15 @@ tmux-created siblings, so `DeleteTab` and `RestartTab` close only the tab's own
 pane. They try `ClosePane`, then `CloseSession` for a lone pane, then the
 instance itself. `ClearTabs` still closes everything.
 
+**Pane lifetime (#460).** On successful pane, window or session removal,
+`CTerminalRuntimeService` stops accepting new lookups for the removed panes
+and releases their capture indexes. A pane renderer pins its exact instance
+through `AcquireProjection` until both borrowed pointers are unbound. The
+service releases the instance once removal and completion have both happened,
+in either order. Keep the small completion record for late
+`WaitForInstanceClose` calls. An exit by itself keeps the final frame.
+Hiding a panel and detaching a workspace keep their existing session lifetime.
+
 **Preset ClosePane closes a lone pane.** tmux `x` / Screen `X` on a group's last
 pane closes that terminal instead of doing nothing. Like Kill on the last
 terminal, this leaves the panel's empty placeholder renderer (tab 0).
@@ -227,7 +236,9 @@ fires exactly once after backend close and reader/writer quiescence and
 distinguishes natural exit, requested close, and failure. Keep the real exit
 code at this post-quiescence boundary.
 
-`CTaskTerminalSessionFactory` is the production adapter. Process tasks preserve
+`CreateRuntimeTaskTerminalSessionFactory` binds workbench tasks to the shared
+terminal runtime. `CTaskTerminalSessionFactory` also supports an injected
+standalone session. Process tasks preserve
 the executable and argument vector. Shell tasks pass through the injected
 PowerShell launch policy, which is the only owner allowed to serialize argument
 tokens. Cancellation and close remain distinct, and an explicit service-owned
@@ -241,14 +252,35 @@ an automatically discovered PATH candidate without file version metadata is
 not executed merely to discover its version. Known installation sources run
 before PATH so an untrusted duplicate cannot suppress them.
 
-The remaining Terminal compatibility seam is presentation ownership. Production
-Task sessions currently drain their bounded output queue, but the normal-process
-composition supplies no view sink, so Task output is not yet attached to the
-existing Terminal tab/model authority. Do not route raw ANSI/UTF-8 chunks into
-an unrelated view-local buffer or claim native Task Terminal compatibility
-until a runtime-owned terminal presentation service is shared by tasks and the
-panel. Variable resolution, dependency/background scheduling, problem matching,
-terminal restoration, and full native task UI are also open.
+### Task tab ownership (#453)
+
+`TerminalTabManager::AttachTaskTab` projects an existing Task instance without
+creating an interactive session or a topology pane. The raw output observer
+is installed before the reader starts. It receives each read for problem
+matching, including output emitted before Start returns. The parser and model
+stay on the instance. While unbound, the reader drains the bounded session
+queue there. Acquiring the task projection crosses a mutex barrier before
+the renderer can borrow the model. Only the UI drains frames while bound.
+Unbind renderers before releasing this lease. A detached workspace can keep
+receiving output and reacquire the same model.
+
+Terminal completion and presentation can run in either order. Reannounce
+pending output on attach and after each partial UI drain, including when
+session callbacks have already been cleared. Keep the task label, exit
+status and final frame until the user closes the tab or `presentation.close`
+requests removal. Task reruns enter through the task service. Never relaunch
+a task as an interactive profile or reuse a task as an idle shell. See
+`../workbench/tasks/CLAUDE.md` for reveal policy and compatibility limits.
+
+Terminal output can paint a single row without any parent layout redraw.
+The native composition target then needs its own post-paint publication.
+`CTerminalWnd` posts one coalesced commit after `EndPaint`. The surrounding
+layout transaction can commit first. If the viewport still has unpainted
+damage, its next paint owns publication. The terminal keeps uncollected
+compact damage across replacements in the CPU worker mailbox. A trace with
+matching PTY reads, UI drains and model damage only establishes that the
+rows reached the viewport. Check native pixels separately, as in
+`TerminalSurfaceAdapter.StreamingRowsPublishNativePixelsWithoutAnotherParentLayout`.
 
 ## Workspace Transitions and Native IME
 
@@ -487,11 +519,21 @@ restart a PTY just to change its history limit. Setting zero disables retained
 history, and reducing the limit discards the oldest rows first.
 
 Sakura accepts 0 through 100000 lines. The 100000-line ceiling is an intentional
-divergence from VS Code's wider configuration range: `TerminalModel` retains
-dense native rows and cells, so the explicit ceiling prevents one long-lived
-agent terminal from becoming an effectively unbounded memory owner. Revisit the
-ceiling only after measuring a more compact row representation; do not remove
-the bound as a substitute for that work.
+divergence from VS Code's wider configuration range. Full-width output and
+frequently changing colors can still fill every column and create a run per
+cell. Keep this limit even when short lines need much less storage.
+
+The mutable screen and saved main screen use full-width cells and per-column
+attributes. Scrollback keeps the written prefix (including literal spaces
+and wide continuations) and attribute runs over the entire width (#460).
+Use `TerminalRow::Columns()`, `CellAt()` and `AttributesAt()` for logical
+coordinates in selection, capture, links, rendering and reflow. An unwritten
+cell can have a background color even when it has no stored glyph. Preserve
+the distinction between written end for wrapped rows and content end for
+the last row of a logical line. Recycle history slots separately from the
+mutable screen and compact reflowed history as each new row is emitted.
+An occasional short line should reuse a large slot. Two consecutive small
+occupants let the slot return oversized cell and attribute buffers.
 
 `TerminalScrollbackChange` is the single model-to-viewport account of appended,
 evicted, and cleared history. Consume it exactly once with the matching output
@@ -966,8 +1008,9 @@ Rules for that resolver:
   **unknown** variable is omitted, matching VS Code's `labels.template`
   tokenizer; an all-unknown title therefore reaches the normal process-name
   fallback.
-- Never fabricate a value from a neighbouring one. `${cwdFolder}`,
-  `${task}`, `${shellCommand}`, `${shellPromptInput}`, and `${progress}` stay
+- `${task}` comes from the actual task label and is empty for ordinary shells.
+  Never fabricate a value from a neighbouring one. `${cwdFolder}`,
+  `${shellCommand}`, `${shellPromptInput}`, and `${progress}` stay
   empty until the subsystem that really owns them exists; guessing them from the
   OSC title becomes a compatibility break once shell integration lands.
 - Titles and templates are attacker-influenced (the process writes the OSC title,
@@ -1519,7 +1562,10 @@ Rules:
   starts the next row, the gap stays unwritten, and at 1 column the cell
   terminates as `Print` clamps it). A one-row line that still fits keeps
   cells and attributes exactly; new padding has default attributes. The
-  scrollback limit is enforced after the reflow.
+  retained suffix is the same as trimming after the full reflow. Enforce
+  the limit as history rows are emitted and screen rows spill into history.
+  `outputRowCount` and `screenStart` include evicted rows, so `globalShift`
+  clips the discarded prefix exactly once when mapping positions.
 - **`wrapped` lifecycle.** The autowrap path in `Print` sets it, and a
   reflow sets it on every output row it splits a logical line over
   (leader-side polarity: our `wrapped` on row N is xterm's `isWrapped` on
@@ -1561,6 +1607,13 @@ Rules:
   (`terminalInstance.ts` L925, `windowsUseConptyDll` defaults true @
   `b0c938524`), so upstream on the inbox ConPTY keeps the cursor's row
   out of the reflow.
+  An unchanged grid is a no-op, as in xterm.js `CoreBrowserTerminal.resize`
+  at `da9919caf`. It must preserve deferred autowrap and scroll margins.
+  On an actual resize the cursor still clamps to the last column.
+  A printable overwrite or grapheme expansion that covers a wide
+  character's lead clears its displaced continuation just beyond the
+  write. Leaving that cell marked as a continuation loses a column on
+  the next copy or reflow.
 - **Alternate screen and limit 0.** The alternate screen is not reflowed
   (the pre-existing truncate/pad + #374 rule, matching `BufferSet.ts`
   L47 creating the alternate buffer as `new Buffer(false, ...)` -
@@ -1580,13 +1633,23 @@ Rules:
   origin/anchor/active through the layout (the same text stays at the
   top, the same cells stay selected; a fully evicted selection clears),
   keeps a live-bottom pane at offset 0, cancels the link gesture, and
-  repaints fully. A selection endpoint whose row left the retained set
-  clamps to the end of the retained content. Under the alternate screen
-  the layout describes the saved main screen: the offset still remaps
-  through it, and the selection is reset rather than left at stale
-  main-buffer rows. Divergence: xterm.js only clears the selection on a
-  rows change (`SelectionService.ts` L156-162); the published map keeps
-  ours valid.
+  repaints fully. Each step owns its target width. Its retained range
+  starts after any front evictions (including screen rows lost with
+  history disabled) and ends before new padding. Selection endpoints
+  outside the range clamp to the corresponding edge.
+  Height-only shrinks clip to the rows that survived. A screen trim
+  can leave history unchanged, so pane consumers apply all steps even
+  when `Changed()` reports no scrollback change. Capture ordinals and
+  the viewport anchor remain independent of this clipping.
+  A buffer switch, reset or alternate-screen resize
+  changes `TerminalModel::SelectionGeneration()`. The pane checks that
+  generation even when a round trip between publications leaves the
+  active buffer and history counts unchanged. The alternate screen's
+  reflow map still remaps the saved main viewport offset.
+  xterm.js clears selection on buffer activation and row count changes
+  (`SelectionService.ts` at `da9919caf`). On the main screen Sakura
+  keeps the surviving selection because its history and screen maps
+  track those cells, including text in a scrolled viewport (#445).
 - **Capture coordinates (R7).** The index no longer derives history
   ordinals from who consumed `TerminalScrollbackChange`. The model owns
   monotonic `HistoryAppendedTotal()` / `HistoryEvictedTotal()`;

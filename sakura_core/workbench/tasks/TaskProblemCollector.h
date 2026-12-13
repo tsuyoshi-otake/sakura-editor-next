@@ -27,9 +27,9 @@
 namespace workbench::tasks {
 
 //! The core Tasks output channel identity, registered with the same `tasks`
-//! id as upstream's `task.contribution.ts` (`log: false`). Task-system
-//! messages only: configuration errors, unsupported matcher names, and run
-//! diagnostics. Process output belongs to the terminal, never this channel.
+//! id as upstream's `task.contribution.ts` (`log: false`). Local process
+//! output belongs to its terminal. An isolated remote service also receives
+//! sanitized Linux task output while no task terminal is attached.
 inline constexpr char kTasksOutputChannelId[] = "tasks";
 inline constexpr char kTasksOutputChannelLabel[] = "Tasks";
 inline constexpr char kTasksOutputOwnerId[] = "core.tasks";
@@ -59,6 +59,8 @@ public:
 	//! First call for an owner id returns 1; later calls increment. Saturates
 	//! at `std::numeric_limits<std::uint64_t>::max()` instead of wrapping.
 	[[nodiscard]] std::uint64_t Next(std::string_view ownerId);
+	//! Needed even for a clean run that never wrote a marker into MarkerService.
+	[[nodiscard]] bool IsCurrent(std::string_view ownerId, std::uint64_t generation) const;
 	//! Resources the owner's last committed run delivered, in stored order.
 	[[nodiscard]] std::vector<platform::uri::Uri> Resources(std::string_view ownerId) const;
 	//! Replaces the owner's delivered set with the run's resources. Only the
@@ -84,12 +86,20 @@ private:
 [[nodiscard]] std::optional<platform::uri::Uri> DeriveTaskWorkspaceRootUri(
 	const TaskConfigurationDefinition& definition);
 
+//! Create new services and a generation book per verified connection. This
+//! binding fences observations, not execution or workspace authorization.
+struct RemoteTaskObservation final {
+	platform::uri::Uri folderUri;
+	std::uint64_t epoch = 0;
+};
+
 /*!
 	@brief Composition seam for `TaskExecutionService` run observation.
 
-	The returned factory creates a `ITaskRunObserver` only for definitions that
-	carry resolvable `problemMatchers`; other runs stay unobserved at zero
-	overhead. The observer buffers drained output, and on the run's single
+	For local tasks the factory observes only resolvable `problemMatchers`.
+	A remote binding requires the exact folder, tasks artifact and epoch and
+	streams task output even without matchers. The observer buffers drained
+	output, and on the run's single
 	terminal transition runs every matcher through `ProblemMatcherEngine` and
 	applies each accepted `ReplaceMarkersRequest` to `markers` under a fresh
 	owner generation, mirroring upstream `problemCollectors.ts`
@@ -99,6 +109,7 @@ private:
 [[nodiscard]] TaskRunObserverFactory MakeTaskRunObserverFactory(
 	problems::MarkerService& markers,
 	output::IOutputService& output,
-	std::shared_ptr<CTaskMarkerGenerationBook> generations);
+	std::shared_ptr<CTaskMarkerGenerationBook> generations,
+	std::optional<RemoteTaskObservation> remote = std::nullopt);
 
 } // namespace workbench::tasks

@@ -21,7 +21,6 @@
 
 namespace terminal {
 
-class SakuraTerminalInputAdapter;
 class CDefaultTerminalLaunchProfileService;
 
 enum class TerminalTabEventKind : std::uint8_t {
@@ -61,6 +60,18 @@ struct TerminalTabSnapshot {
 	bool active{};
 	//! TerminalInstanceSnapshot::interactiveInputAccepted of the tab's instance.
 	bool interactiveInputAccepted{};
+	//! Empty for ordinary terminals. The launch label survives OSC changes.
+	std::wstring taskLabel;
+	std::optional<TerminalInstanceOutcome> taskOutcome;
+
+	[[nodiscard]] bool Failed() const noexcept
+	{
+		if( state == TerminalSessionState::Failed ) return true;
+		return taskOutcome && (taskOutcome->kind == TerminalInstanceOutcomeKind::Failed
+			|| taskOutcome->kind == TerminalInstanceOutcomeKind::HostLost
+			|| (taskOutcome->kind == TerminalInstanceOutcomeKind::Exited
+				&& taskOutcome->processExitCode.value_or(0) != 0));
+	}
 };
 
 //! #415: whether `tab` is still at its first prompt and may run a command
@@ -78,6 +89,9 @@ struct TerminalTabProjectionRecord final {
 	TerminalSessionId sessionId;
 	TerminalWindowId windowId;
 	TerminalPaneId paneId;
+	std::wstring taskLabel;
+	bool closeOnExit{};
+	bool revealOnFailure{};
 };
 
 struct TerminalDetachedTabProjection final {
@@ -201,8 +215,20 @@ public:
 	TerminalTabManager( const TerminalTabManager& ) = delete;
 	TerminalTabManager& operator=( const TerminalTabManager& ) = delete;
 
+	//! Replacing the active runtime must never recycle a still-addressable
+	//! tab id from a different authority in the same panel.
+	void ContinueTabIdsAfter( const TerminalTabManager& previous ) noexcept;
+
 	[[nodiscard]] std::optional<std::uint64_t> Activate( TerminalSize size, std::wstring_view workingDirectory );
 	[[nodiscard]] std::optional<std::uint64_t> AddTab( TerminalSize size, std::wstring_view workingDirectory );
+	//! Binds one existing Task-origin instance, without creating a shell or a
+	//! topology pane. Repeated binding of the same instance is idempotent.
+	[[nodiscard]] std::optional<std::uint64_t> AttachTaskTab( TerminalInstanceId instanceId,
+		std::wstring_view label, bool reveal = true, bool closeOnExit = false, bool revealOnFailure = false );
+	enum class TaskCompletionAction { None, Close, Reveal };
+	//! Claim a presentation policy once on the UI thread, only after the
+	//! runtime has published the actual terminal outcome.
+	[[nodiscard]] TaskCompletionAction TakeTaskCompletionAction( const TerminalTabSnapshot& snapshot ) noexcept;
 	[[nodiscard]] bool SelectTab( std::uint64_t tabId ) noexcept;
 	[[nodiscard]] bool RestartTab( std::uint64_t tabId, TerminalSize size, std::wstring_view workingDirectory );
 	[[nodiscard]] bool DeleteTab( std::uint64_t tabId ) noexcept;
@@ -248,10 +274,7 @@ public:
 	[[nodiscard]] TerminalModel* Model( std::uint64_t tabId ) noexcept;
 	[[nodiscard]] const TerminalModel* ActiveModel() const noexcept;
 	[[nodiscard]] TerminalModel* ActiveModel() noexcept;
-	[[nodiscard]] const SakuraTerminalInputAdapter* InputAdapter( std::uint64_t tabId ) const noexcept;
-	[[nodiscard]] SakuraTerminalInputAdapter* InputAdapter( std::uint64_t tabId ) noexcept;
-	[[nodiscard]] const SakuraTerminalInputAdapter* ActiveInputAdapter() const noexcept;
-	[[nodiscard]] SakuraTerminalInputAdapter* ActiveInputAdapter() noexcept;
+	[[nodiscard]] std::shared_ptr<TerminalInstance> AcquireProjection( std::uint64_t tabId ) noexcept;
 	[[nodiscard]] std::optional<std::uint64_t> ActiveTabId() const noexcept;
 	[[nodiscard]] std::vector<TerminalTabSnapshot> Snapshot() const;
 	[[nodiscard]] std::vector<TerminalTabProjectionRecord> ProjectionSnapshot() const;

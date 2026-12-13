@@ -84,6 +84,8 @@ enum class ResourceUse {
 //! The result of resolving a Markdown resource without performing I/O.
 enum class ResourceDisposition {
 	ResolvedLocal,
+	//! Decoded, case-sensitive path relative to the active Linux workspace.
+	ResolvedWorkspace,
 	//! Absolute HTTPS image admitted by the default VS Code Strict policy.
 	ResolvedHttps,
 	Fragment,
@@ -98,7 +100,7 @@ struct ResourceReference {
 	ResourceUse use = ResourceUse::Link;
 	ResourceDisposition disposition = ResourceDisposition::Invalid;
 	std::wstring original;
-	//! Absolute local path only when disposition is ResolvedLocal.
+	//! Win32 absolute for ResolvedLocal, POSIX relative for ResolvedWorkspace.
 	std::wstring resolvedPath;
 	//! The root the native image loader must verify again after following reparse points.
 	std::wstring allowedRoot;
@@ -152,6 +154,7 @@ struct Block {
 
 enum class CapabilityStatus {
 	Supported,
+	Partial,
 	Unsupported,
 };
 
@@ -170,7 +173,7 @@ struct PreviewCapabilities {
 	CapabilityStatus scrollPreviewWithEditor = CapabilityStatus::Supported;
 	CapabilityStatus scrollEditorWithPreview = CapabilityStatus::Supported;
 	CapabilityStatus rawHtmlExecution = CapabilityStatus::Unsupported;
-	CapabilityStatus mathTypesetting = CapabilityStatus::Unsupported;
+	CapabilityStatus mathTypesetting = CapabilityStatus::Partial;
 	/*!
 		@brief Native flowchart drawing
 
@@ -214,6 +217,9 @@ struct ParseOptions {
 	std::wstring workspaceRoot;
 	FrontMatterMode frontMatterMode = FrontMatterMode::Table;
 	ParseLimits limits;
+	//! Presence excludes Windows path resolution, even if offline or unbound.
+	//! The document name is already decoded and relative to the Linux root.
+	std::optional<std::wstring> remoteDocumentPath;
 };
 
 //! Parses Markdown into a safe, window-independent render model. Raw HTML is

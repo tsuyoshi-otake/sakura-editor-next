@@ -97,6 +97,7 @@ ProjectsTexts LoadProjectsTexts()
 	load(texts.loadingGit, STR_WORKBENCH_PROJECTS_LOADING_GIT);
 	load(texts.noGit, STR_WORKBENCH_PROJECTS_NO_GIT);
 	load(texts.gitUnavailable, STR_WORKBENCH_PROJECTS_GIT_UNAVAILABLE);
+	load(texts.disconnected, STR_WORKBENCH_PROJECTS_DISCONNECTED);
 	load(texts.repositoriesFormat, STR_WORKBENCH_PROJECTS_REPOSITORIES_COUNT);
 	load(texts.branchesFormat, STR_WORKBENCH_PROJECTS_BRANCHES_COUNT);
 	load(texts.hideLinkedWorktrees, STR_WORKBENCH_PROJECTS_HIDE_LINKED);
@@ -953,7 +954,9 @@ private:
 	{
 		if (!m_created || !m_options.agentSessions) return;
 		std::wstring folder;
-		try { folder = m_options.workspaceRoot(); }
+		try {
+			if (!m_options.connectedRemote || !m_options.connectedRemote()) folder = m_options.workspaceRoot();
+		}
 		catch (...) { folder.clear(); }
 		if (m_sessionDiscovery.valid()) {
 			m_sessionRerunPending = true;
@@ -1135,6 +1138,7 @@ private:
 		m_branchCache.clear();
 		m_worktrees.reset();
 		m_currentWorkspaceRoot.clear();
+		m_connectedRemote.reset();
 		try {
 			auto projects = m_options.projects();
 			if (!projects) {
@@ -1146,7 +1150,8 @@ private:
 			}
 			m_projects = std::move(*projects);
 			m_workspace = m_options.workspace();
-			m_currentWorkspaceRoot = m_options.workspaceRoot();
+			if (m_options.connectedRemote) m_connectedRemote = m_options.connectedRemote();
+			if (!m_connectedRemote) m_currentWorkspaceRoot = m_options.workspaceRoot();
 		} catch (...) {
 			m_projects.clear();
 			m_rows.clear();
@@ -1162,19 +1167,21 @@ private:
 		SetState(EPageState::Loaded);
 
 		try {
-			const auto base = ProjectProjects(m_projects, m_workspace, nullptr, false);
-			m_currentProjectIndex = base.currentProjectIndex;
+			m_currentProjectIndex = CurrentProjectIndex(m_projects, m_workspace, m_connectedRemote);
 			std::vector<ProjectBranchDiscoveryTarget> targets;
 			targets.reserve(m_projects.size());
 			m_projectBranchKeys.reserve(m_projects.size());
 			for (std::size_t index = 0; index < m_projects.size(); ++index) {
-				const auto identity = platform::uri::UriIdentityService::MakeComparisonKey(
-					m_projects[index].uri);
+				const auto identity = ProjectComparisonKey(m_projects[index]);
 				m_projectBranchKeys.push_back(identity);
 				ProjectBranchCacheEntry entry;
 				std::optional<std::vector<std::wstring>> roots;
-				try { roots = m_options.repositoryRoots(m_projects[index]); }
-				catch (...) { roots.reset(); }
+				// This provider resolves Windows paths and may inspect a
+				// workspace file. Listing a remote Project must not probe it.
+				if (!m_projects[index].remoteIdentity && m_projects[index].uri.Scheme() != L"vscode-remote") {
+					try { roots = m_options.repositoryRoots(m_projects[index]); }
+					catch (...) { roots.reset(); }
+				}
 				if (!roots) {
 					entry.summary = {
 						.status = EProjectBranchSummaryStatus::Unavailable,
@@ -1388,7 +1395,7 @@ private:
 			std::optional<std::size_t> preferredProject;
 			if (!m_selectedProjectIdentity.empty()) {
 				for (std::size_t index = 0; index < m_projects.size(); ++index) {
-					if (platform::uri::UriIdentityService::MakeComparisonKey(m_projects[index].uri)
+					if (ProjectComparisonKey(m_projects[index])
 						== m_selectedProjectIdentity) {
 						preferredProject = index;
 						break;
@@ -1398,7 +1405,7 @@ private:
 			const auto projection = ProjectProjects(m_projects, m_workspace,
 				m_worktrees ? &*m_worktrees : nullptr, m_worktreesExpanded,
 				summaries, m_selectedKind, m_selectedWorktreeIdentity, m_texts,
-				m_agents, m_selectedAgentIdentity, preferredProject);
+				m_agents, m_selectedAgentIdentity, preferredProject, m_connectedRemote);
 			m_rows = projection.rows;
 			m_selectedIndex = projection.selectedRowIndex;
 		} catch (...) {
@@ -1425,6 +1432,9 @@ private:
 		// #416: a drag survives a rebuild until its Project leaves the catalog.
 		if (m_projectsList.IsDragging() && m_dragSource
 			&& std::ranges::none_of(m_projects, [this](const ProjectEntry& project) {
+				if (project.remoteIdentity || m_dragSource->remoteIdentity) {
+					return project.remoteIdentity == m_dragSource->remoteIdentity;
+				}
 				return platform::uri::UriIdentityService::IsEqual(project.uri, m_dragSource->uri);
 			})) {
 			m_projectsList.CancelDrag();
@@ -1866,8 +1876,7 @@ private:
 		m_selectedProjectIdentity.clear();
 		if (row.kind == EProjectsRowKind::Project && row.projectIndex < m_projects.size()) {
 			try {
-				m_selectedProjectIdentity = platform::uri::UriIdentityService::MakeComparisonKey(
-					m_projects[row.projectIndex].uri);
+				m_selectedProjectIdentity = ProjectComparisonKey(m_projects[row.projectIndex]);
 			} catch (...) {
 				m_selectedProjectIdentity.clear();
 			}
@@ -1990,9 +1999,7 @@ private:
 	{
 		if (!m_options.moveProject) return;
 		try {
-			const std::optional<platform::uri::Uri> beforeUri = before
-				? std::optional<platform::uri::Uri>(before->uri) : std::nullopt;
-			if (MoveProjectEntry(m_projects, project.uri, beforeUri).status != EProjectMoveStatus::Moved) {
+			if (MoveProjectEntry(m_projects, project, before).status != EProjectMoveStatus::Moved) {
 				return;
 			}
 		} catch (...) {
@@ -2009,7 +2016,7 @@ private:
 			return;
 		}
 		try {
-			m_selectedProjectIdentity = platform::uri::UriIdentityService::MakeComparisonKey(project.uri);
+			m_selectedProjectIdentity = ProjectComparisonKey(project);
 		} catch (...) {
 			m_selectedProjectIdentity.clear();
 		}
@@ -2040,7 +2047,7 @@ private:
 			std::vector<std::wstring> keys;
 			keys.reserve(projects->size());
 			for (const auto& project : *projects) {
-				keys.push_back(platform::uri::UriIdentityService::MakeComparisonKey(project.uri));
+				keys.push_back(ProjectComparisonKey(project));
 			}
 			auto sortedNew = keys;
 			auto sortedOld = m_projectBranchKeys;
@@ -2065,7 +2072,7 @@ private:
 			}
 			m_projects = std::move(*projects);
 			m_projectBranchKeys = std::move(keys);
-			m_currentProjectIndex = ProjectProjects(m_projects, m_workspace, nullptr, false).currentProjectIndex;
+			m_currentProjectIndex = CurrentProjectIndex(m_projects, m_workspace, m_connectedRemote);
 		} catch (...) {
 			Refresh();
 			return;
@@ -2425,6 +2432,7 @@ private:
 	worktree::GitWorktreeRefresh m_refresh;
 	std::vector<ProjectEntry> m_projects;
 	config::WorkspaceContextSnapshot m_workspace;
+	std::optional<remote::RemoteProjectIdentity> m_connectedRemote;
 	std::optional<agent::AgentWorkspacesProjectionResult> m_worktrees;
 	std::map<std::wstring, ProjectBranchCacheEntry> m_branchCache;
 	std::vector<std::wstring> m_projectBranchKeys;

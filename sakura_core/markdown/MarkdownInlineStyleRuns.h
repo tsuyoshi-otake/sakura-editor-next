@@ -25,6 +25,7 @@ enum class InlineStyleFlag : std::uint8_t {
 	Code = 1U << 3,
 	Image = 1U << 4,
 	Strikethrough = 1U << 5,
+	Math = 1U << 6,
 };
 
 [[nodiscard]] constexpr std::uint8_t InlineStyleMask(InlineStyleFlag flag) noexcept
@@ -72,7 +73,7 @@ struct InlineBoundaryEvent final {
 	case InlineKind::Link: return static_cast<std::uint8_t>(2);
 	case InlineKind::Autolink: return static_cast<std::uint8_t>(2);
 	case InlineKind::Code: return static_cast<std::uint8_t>(3);
-	case InlineKind::Math: return static_cast<std::uint8_t>(3);
+	case InlineKind::Math: return static_cast<std::uint8_t>(6);
 	case InlineKind::Image: return static_cast<std::uint8_t>(4);
 	case InlineKind::Strikethrough: return static_cast<std::uint8_t>(5);
 	default:
@@ -117,7 +118,7 @@ struct InlineBoundaryEvent final {
 
 	// size_t cannot overflow before the input event vector itself exhausts the
 	// process address space, including pathological duplicate-span inputs.
-	std::array<std::size_t, 6> depth{};
+	std::array<std::size_t, 7> depth{};
 	std::uint8_t activeStyles = 0;
 	std::size_t position = 0;
 	std::size_t eventIndex = 0;

@@ -19,10 +19,19 @@ service, including variable resolution.
 - Debug Console session/transcript/evaluation state:
   [`console/CLAUDE.md`](console/CLAUDE.md)
 
-The Launch catalog, DAP codec, injected-transport DAP session, and pure Debug
-Console foundations are verified. They deliberately do not claim adapter
-discovery/process launch, production pipe transport, initialize/launch
-sequencing, breakpoint/stack/variable models, the DAP-to-evaluation adapter,
-runtime composition, or native Debug Console/Run and Debug compatibility. Keep
-those layers separate so transport failure and UI disposal cannot become
-accidental session terminals.
+## Local debugging (#456 and #457)
+
+`runtime/LocalDebugLaunch.cpp` resolves the supported local Python launch
+settings. `dap/DebugAdapterProcess.cpp` runs the selected Python interpreter
+with `-I -m debugpy.adapter`. The interpreter must already contain debugpy.
+The editor never installs adapters. `runtime/LocalDebugSession.cpp` owns DAP
+ordering and deadlines. `runtime/LocalDebugService.cpp` owns up to eight
+sessions, their selection and source breakpoints. F5 starts or continues,
+F9 toggles the current source breakpoint. See the [native view guide](window/CLAUDE.md).
+
+The current scope is local launch with an internal console. Do not expose
+attach, remote debugging, arbitrary extension-contributed adapters or external
+terminals through this path. The live tests use an explicitly selected
+`SAKURA_DEBUGPY_TEST_PYTHON` and the native process boundary. Cover binding
+and late replies in `LocalDebugServiceTest.cpp` and panel disposal in
+`DebugWorkbenchWindowTest.cpp`.

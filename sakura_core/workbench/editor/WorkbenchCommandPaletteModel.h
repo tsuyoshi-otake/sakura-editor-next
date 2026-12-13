@@ -71,15 +71,18 @@ inline bool IsStableCommandId(std::wstring_view candidate, std::string_view stab
 
 } // namespace detail
 
-//! Returns every registered native command bound to CommandPalette that matches the query.
+//! The live picker and registry dispatch share the same visibility condition.
+//! Without a context this enumerates the complete registered palette inventory.
 inline std::vector<WorkbenchCommandPaletteItem> SearchRegisteredCommandPalette(
 	const commands::WorkbenchCommandRegistry& registry, std::wstring_view query,
-	const WorkbenchCommandTitleResolver& titleResolver = {})
+	const WorkbenchCommandTitleResolver& titleResolver = {},
+	const commands::WorkbenchContextKeySnapshot* context = nullptr)
 {
 	const auto descriptors = registry.EnumerateSurface(commands::EWorkbenchCommandSurface::CommandPalette);
 	std::vector<WorkbenchCommandPaletteItem> result;
 	result.reserve(descriptors.size());
 	for (const auto& descriptor : descriptors) {
+		if (context && !commands::WorkbenchWhenClauseEvaluator::Evaluate(descriptor.whenClause, *context)) continue;
 		WorkbenchCommandPaletteItem item{
 			.id = descriptor.id,
 			.label = titleResolver ? titleResolver(descriptor) : detail::WidenCommandText(descriptor.title),

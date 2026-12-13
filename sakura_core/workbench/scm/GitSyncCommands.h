@@ -63,11 +63,8 @@ struct GitRemote final {
 //!
 //! @brief The `git.*` settings the sync path reads, with upstream's defaults.
 //!
-//! Taken from `extensions/git/package.json`'s own `configuration` block rather
-//! than from recollection. There is no configuration reader on this path yet, so
-//! the defaults are stated here as data: the value that will later come from
-//! Settings has exactly one place to arrive, and the divergence is one struct
-//! rather than a dozen literals buried in branches.
+//! Defaults follow `extensions/git/package.json`. The host reads autoStash
+//! for the target repository when constructing this command's context.
 //!
 struct GitSyncConfiguration final {
 	//! `git.confirmSync`. True upstream, which is why syncing asks first.
@@ -86,13 +83,7 @@ struct GitSyncConfiguration final {
 	//! `git.ignoreRebaseWarning`. False upstream, which is what makes the
 	//! "might have been rebased" question appear at all.
 	bool ignoreRebaseWarning{ false };
-	//!
-	//! @brief `git.autoStash`. False upstream.
-	//!
-	//! Kept as data even though nothing reads it yet: `maybeAutoStash` is not
-	//! implemented here, and recording the setting's real default is how that
-	//! absence stays visible instead of looking like a decision nobody made.
-	//!
+	//! Resource-scoped `git.autoStash`. False upstream.
 	bool autoStash{ false };
 	//! `git.allowForcePush`. False upstream, so a force push is refused outright.
 	bool allowForcePush{ false };
@@ -139,8 +130,7 @@ struct GitFetchOptions final {
 struct GitPullOptions final {
 	bool tags{ false };
 	bool unshallow{ false };
-	//! `--autostash`. Upstream also gates this on git >= 2.27.0; that version probe
-	//! does not exist here, so nothing sets it — see `GitSyncConfiguration::autoStash`.
+	//! `--autostash` after confirming support for both merge and rebase pulls.
 	bool autoStash{ false };
 
 	[[nodiscard]] bool operator==(const GitPullOptions&) const = default;

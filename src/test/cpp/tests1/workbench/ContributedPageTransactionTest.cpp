@@ -8,8 +8,11 @@
 
 #include <gtest/gtest.h>
 
+#include "debug/runtime/LocalDebugService.h"
+#include "debug/window/DebugWorkbenchTool.h"
 #include "env/ShareDataTestSuite.hpp"
 #include "outline/CDlgFuncList.h"
+#include "workbench/viewcontainer/CViewContainerHost.h"
 #include "workbench/viewcontainer/CViewContainerPages.h"
 
 #include <algorithm>
@@ -98,6 +101,8 @@ TEST_F(ContributedPageTransaction, PublishesBatchIntoCreatedRegistry)
 	CViewContainerPages pages(dialog);
 	auto startupStale = pages.PrepareContributedPages({ Descriptor("sample.stale") });
 	ASSERT_TRUE(pages.Create(owner.get()));
+	EXPECT_FALSE(pages.Contains(pageIds::RunAndDebug));
+	EXPECT_EQ(nullptr, pages.RunAndDebug());
 	EXPECT_FALSE(pages.CanCommit(startupStale));
 	EXPECT_EQ(EViewContainerPageRegistrationStatus::Failed,
 		pages.Commit(std::move(startupStale)).status);
@@ -113,6 +118,61 @@ TEST_F(ContributedPageTransaction, PublishesBatchIntoCreatedRegistry)
 	const auto pageIds = pages.PageIds();
 	EXPECT_NE(pageIds.end(), std::ranges::find(pageIds, "sample.dynamic"));
 	pages.Close();
+}
+
+TEST_F(ContributedPageTransaction, RunAndDebugRetainsOneBorrowedPageAcrossBothSideBars)
+{
+	const auto handle = ::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+		0, 0, 640, 480, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+	using WindowOwner = std::unique_ptr<std::remove_pointer_t<decltype(handle)>, decltype(&::DestroyWindow)>;
+	WindowOwner owner(handle, &::DestroyWindow);
+	ASSERT_NE(nullptr, owner.get());
+	CDlgFuncList dialog;
+	::debug::runtime::LocalDebugService service;
+	::debug::window::DebugWorkbenchTool tool(service, ::debug::window::DebugSurface::RunAndDebug);
+	auto pages = std::make_shared<CViewContainerPages>(dialog, &tool);
+	EXPECT_EQ(nullptr, pages->RunAndDebug());
+	ASSERT_TRUE(pages->Create(owner.get()));
+	ASSERT_EQ(&tool, pages->RunAndDebug());
+	constexpr std::string_view id = "workbench.view.debug";
+	EXPECT_TRUE(pages->SupportsLocation(id, layout::EViewContainerLocation::Sidebar));
+	EXPECT_TRUE(pages->SupportsLocation(id, layout::EViewContainerLocation::AuxiliaryBar));
+	EXPECT_FALSE(pages->SupportsLocation(id, layout::EViewContainerLocation::Panel));
+	EXPECT_FALSE(pages->Contains(layout::ids::viewContainer::DebugConsole));
+	EXPECT_EQ(EViewContainerPageRegistrationStatus::DuplicateContainerId,
+		pages->PrepareContributedPages({ Descriptor(std::string(id)) }).Status());
+	const auto child = tool.GetHwnd();
+	ASSERT_TRUE(::IsWindow(child));
+	EXPECT_EQ(0L, ::GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE);
+	CViewContainerHost primary(pages, std::string(layout::ids::part::Sidebar));
+	CViewContainerHost secondary(pages, std::string(layout::ids::part::Auxiliarybar));
+	ASSERT_TRUE(primary.Create(owner.get()));
+	ASSERT_TRUE(secondary.Create(owner.get()));
+	primary.Layout(RECT{ 0, 0, 320, 480 }, 96);
+	secondary.Layout(RECT{ 320, 0, 640, 480 }, 144);
+	ASSERT_EQ(EViewContainerHostPageStatus::Applied, primary.ShowPage(id));
+	EXPECT_TRUE(::IsChild(primary.GetHwnd(), child));
+	EXPECT_NE(0L, ::GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE);
+	const auto variables = tool.GetViewHwnd(layout::ids::view::DebugVariables);
+	ASSERT_TRUE(::IsChild(child, variables));
+	EXPECT_TRUE(pages->IsMessageTarget(id, variables));
+	RECT bounds{};
+	ASSERT_TRUE(::GetClientRect(child, &bounds));
+	EXPECT_EQ(320L, bounds.right);
+	EXPECT_EQ(480L, bounds.bottom);
+	ASSERT_EQ(EViewContainerHostPageStatus::Cleared, primary.ShowPage({}));
+	EXPECT_FALSE(pages->IsMessageTarget(id, variables));
+	EXPECT_EQ(0L, ::GetWindowLongW(child, GWL_STYLE) & WS_VISIBLE);
+	ASSERT_EQ(EViewContainerHostPageStatus::Applied, secondary.ShowPage(id));
+	EXPECT_EQ(child, tool.GetHwnd());
+	EXPECT_TRUE(::IsChild(secondary.GetHwnd(), child));
+	EXPECT_EQ(variables, tool.GetViewHwnd(layout::ids::view::DebugVariables));
+	pages->RefreshStrings();
+	pages->RefreshPageContent(id);
+	pages->Close();
+	EXPECT_FALSE(::IsWindow(child));
+	EXPECT_EQ(nullptr, pages->RunAndDebug());
+	EXPECT_EQ(nullptr, tool.GetHwnd());
 }
 
 TEST_F(ContributedPageTransaction, EmptyOutlinePagePaintsTheSelectedSideBarColor)

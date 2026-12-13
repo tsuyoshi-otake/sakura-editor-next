@@ -20,6 +20,10 @@
 namespace workbench::tasks {
 namespace {
 
+using Value = platform::serialization::JsoncValue;
+using Object = Value::Object;
+using Status = ETaskConfigurationCatalogStatus;
+
 constexpr std::size_t kMaximumTasks = 256U;
 constexpr std::size_t kMaximumArguments = 64U;
 constexpr std::size_t kMaximumDependencies = 64U;
@@ -54,7 +58,8 @@ const platform::serialization::JsoncValue::Array* ArrayValue(const platform::ser
 	return std::get_if<platform::serialization::JsoncValue::Array>(&value.Value());
 }
 
-bool ReadStringArray(const platform::serialization::JsoncValue& value, std::size_t maximum, std::vector<std::wstring>& result)
+bool ReadStringArray(const platform::serialization::JsoncValue& value, std::size_t maximum, std::vector<std::wstring>& result,
+	bool allowEmpty = false)
 {
 	const auto* entries = ArrayValue(value);
 	if (!entries || entries->size() > maximum) return false;
@@ -62,7 +67,7 @@ bool ReadStringArray(const platform::serialization::JsoncValue& value, std::size
 	result.reserve(entries->size());
 	for (const auto& entry : *entries) {
 		const auto* string = StringValue(entry);
-		if (!string || !IsBoundedText(*string)) return false;
+		if (!string || (!(allowEmpty && string->empty()) && !IsBoundedText(*string))) return false;
 		result.push_back(*string);
 	}
 	return true;
@@ -128,7 +133,7 @@ bool ReadPresentation(const platform::serialization::JsoncValue& value, std::opt
 {
 	const auto* object = ObjectValue(value);
 	if (!object) return false;
-	TaskPresentationMetadata presentation;
+	TaskPresentationMetadata presentation = result.value_or(TaskPresentationMetadata{});
 	if (!ReadOptionalString(*object, L"reveal", kMaximumLabelLength, presentation.reveal)
 		|| !ReadOptionalString(*object, L"panel", kMaximumLabelLength, presentation.panel)
 		|| !ReadOptionalBool(*object, L"focus", presentation.focus)
@@ -138,9 +143,110 @@ bool ReadPresentation(const platform::serialization::JsoncValue& value, std::opt
 	return true;
 }
 
+// Apply command fields in precedence order. An explicit args array replaces
+// the previous one, including [], while options.env overrides individual keys.
+TaskConfigurationCatalogResult ReadLaunchFields(
+	const platform::serialization::JsoncValue::Object& object, TaskConfigurationDefinition& definition)
+{
+	if (const auto command = object.find(L"command"); command != object.end()) {
+		const auto* value = StringValue(command->second);
+		if (!value || !IsBoundedText(*value)) return Failure(ETaskConfigurationCatalogStatus::EntryTooLarge, "task command is invalid or too large");
+		definition.command = *value;
+	}
+	if (const auto arguments = object.find(L"args"); arguments != object.end()
+		&& !ReadStringArray(arguments->second, kMaximumArguments, definition.arguments, true)) {
+		return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "task arguments must be a bounded string array");
+	}
+	const auto options = object.find(L"options");
+	if (options == object.end()) return { ETaskConfigurationCatalogStatus::Applied, {} };
+	const auto* values = ObjectValue(options->second);
+	if (!values || !ReadOptionalString(*values, L"cwd", kMaximumValueLength, definition.workingDirectory)) {
+		return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "task options.cwd must be a bounded string");
+	}
+	if (const auto env = values->find(L"env"); env != values->end()) {
+		const auto* overrides = ObjectValue(env->second);
+		if (!overrides || overrides->size() > 64) {
+			return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "task options.env must be a bounded object");
+		}
+		for (const auto& [name, item] : *overrides) {
+			const auto* value = StringValue(item);
+			if (!IsBoundedText(name, 128) || name.find(L'=') != std::wstring::npos
+				|| !value || value->size() > 16 * 1024 || value->find(L'\0') != std::wstring::npos) {
+				return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "invalid task environment entry");
+			}
+			definition.environment.insert_or_assign(name, *value);
+		}
+		if (definition.environment.size() > 64) return Failure(ETaskConfigurationCatalogStatus::EntryTooLarge, "task environment limit exceeded");
+	}
+	return { ETaskConfigurationCatalogStatus::Applied, {} };
+}
+
+const Value* Member(const Object& object, std::wstring_view key)
+{
+	const auto it = object.find(key);
+	return it == object.end() ? nullptr : &it->second;
+}
+
+// VS Code taskConfiguration.ts separates OS-specific assignProperties from
+// fillGlobals. In particular a task's own env object (even {}) takes the place
+// of the global env, while linux.options.env merges with that task by key.
+struct LinuxCommand {
+	std::optional<std::wstring> type;
+	const Value* matcher = nullptr;
+	bool hasEnvironment = false;
+};
+
+struct LinuxDefaults {
+	LinuxCommand fields;
+	TaskConfigurationDefinition launch;
+};
+
+TaskConfigurationCatalogResult ReadLinuxCommand(
+	const Object& object, TaskConfigurationDefinition& launch, LinuxCommand& fields)
+{
+	const Object* linuxOverrides = nullptr;
+	if (const auto* linuxMember = Member(object, L"linux")) {
+		linuxOverrides = ObjectValue(*linuxMember);
+		if (!linuxOverrides) return Failure(Status::InvalidSchema, "task linux must be an object");
+		for (const auto& [key, unused] : *linuxOverrides) {
+			if (key != L"command" && key != L"args" && key != L"options" && key != L"type" &&
+				key != L"presentation" && key != L"problemMatcher")
+				return Failure(Status::Unsupported, "unsupported Linux task override");
+		}
+	}
+	for (const auto* layer : { &object, linuxOverrides }) {
+		if (!layer) continue;
+		if (layer->contains(L"runOptions") || layer->contains(L"profile") || layer->contains(L"shell") ||
+			layer->contains(L"isShellCommand") || layer->contains(L"taskSelector") ||
+			layer->contains(L"suppressTaskName") || layer->contains(L"isWatching"))
+			return Failure(Status::Unsupported, "unsupported Linux task execution option");
+		if (const auto* command = Member(*layer, L"command")) {
+			const auto* text = StringValue(*command);
+			if (!text || text->empty()) return Failure(Status::InvalidSchema, "Linux task command must be a nonempty string");
+		}
+		if (const auto* options = Member(*layer, L"options")) {
+			const auto* values = ObjectValue(*options);
+			if (!values) return Failure(Status::InvalidSchema, "task options must be an object");
+			for (const auto& [key, unused] : *values) {
+				if (key == L"env") fields.hasEnvironment = true;
+				else if (key != L"cwd") return Failure(Status::Unsupported, "unsupported Linux task option");
+			}
+		}
+		auto parsed = ReadLaunchFields(*layer, launch);
+		if (!parsed.Succeeded()) return parsed;
+		if (!ReadOptionalString(*layer, L"type", kMaximumTypeLength, fields.type))
+			return Failure(Status::InvalidSchema, "task type must be a bounded string");
+		if (const auto* presentation = Member(*layer, L"presentation");
+			presentation && !ReadPresentation(*presentation, launch.presentation))
+			return Failure(Status::InvalidSchema, "task presentation is invalid");
+		if (const auto* matcher = Member(*layer, L"problemMatcher")) fields.matcher = matcher;
+	}
+	return { Status::Applied, {} };
+}
+
 TaskConfigurationCatalogResult ParseDefinition(
 	const platform::serialization::JsoncValue& value, const workspace::WorkspaceArtifactDocument& document,
-	TaskConfigurationDefinition& definition)
+	const LinuxDefaults* defaults, TaskConfigurationDefinition& definition)
 {
 	const auto* object = ObjectValue(value);
 	if (!object) return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "task entry must be an object");
@@ -152,11 +258,36 @@ TaskConfigurationCatalogResult ParseDefinition(
 	}
 	definition.label = *labelValue;
 	definition.sourceUri = document.resource;
+	definition.folderUri = document.folderUri;
 	definition.generation = document.generation;
 	definition.revision = document.revision;
 
+	const Value* matcher = Member(*object, L"problemMatcher");
 	std::wstring type = L"shell";
-	if (const auto typeMember = object->find(L"type"); typeMember != object->end()) {
+	if (defaults) {
+		LinuxCommand task;
+		definition.presentation = defaults->launch.presentation;
+		const auto parsed = ReadLinuxCommand(*object, definition, task);
+		if (!parsed.Succeeded()) return parsed;
+		// A contributed task type cannot become a built-in process merely
+		// because someone supplied a linux.type override.
+		const auto* original = Member(*object, L"type");
+		const auto* baseType = original ? StringValue(*original) : nullptr;
+		if (baseType && *baseType != L"process" && *baseType != L"shell")
+			type = *baseType;
+		else type = task.type.value_or(defaults->fields.type.value_or(L"process"));
+		if (definition.command.empty() && !object->contains(L"dependsOn")) {
+			definition.command = defaults->launch.command;
+			const auto& prefix = defaults->launch.arguments;
+			if (prefix.size() + definition.arguments.size() > kMaximumArguments)
+				return Failure(Status::EntryTooLarge, "task argument limit exceeded");
+			definition.arguments.insert(definition.arguments.begin(), prefix.begin(), prefix.end());
+		}
+		if (!definition.workingDirectory) definition.workingDirectory = defaults->launch.workingDirectory;
+		if (!task.hasEnvironment) definition.environment = defaults->launch.environment;
+		matcher = task.matcher ? task.matcher : defaults->fields.matcher;
+	}
+	else if (const auto typeMember = object->find(L"type"); typeMember != object->end()) {
 		const auto* typeValue = StringValue(typeMember->second);
 		if (!typeValue || !IsBoundedText(*typeValue, kMaximumTypeLength)) {
 			return Failure(ETaskConfigurationCatalogStatus::EntryTooLarge, "task type is invalid or too large");
@@ -171,28 +302,24 @@ TaskConfigurationCatalogResult ParseDefinition(
 		definition.unsupportedCapabilities = definition.unsupportedCapabilities | ETaskUnsupportedCapability::CustomExecution;
 	}
 
-	if (const auto command = object->find(L"command"); command != object->end()) {
-		const auto* commandValue = StringValue(command->second);
-		if (!commandValue || !IsBoundedText(*commandValue)) return Failure(ETaskConfigurationCatalogStatus::EntryTooLarge, "task command is invalid or too large");
-		definition.command = *commandValue;
-	}
-	if (definition.executionKind != ETaskExecutionKind::Custom && definition.command.empty()) {
-		return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "shell and process tasks require a command");
-	}
-	if (const auto arguments = object->find(L"args"); arguments != object->end()
-		&& !ReadStringArray(arguments->second, kMaximumArguments, definition.arguments)) {
-		return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "task arguments must be a bounded string array");
-	}
-	if (const auto options = object->find(L"options"); options != object->end()) {
-		const auto* optionObject = ObjectValue(options->second);
-		if (!optionObject || !ReadOptionalString(*optionObject, L"cwd", kMaximumValueLength, definition.workingDirectory)) {
-			return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "task options.cwd must be a bounded string");
+	if (!defaults) {
+		const auto base = ReadLaunchFields(*object, definition);
+		if (!base.Succeeded()) return base;
+		if (const auto windows = object->find(L"windows"); windows != object->end()) {
+			const auto* overrides = ObjectValue(windows->second);
+			if (!overrides) return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "task windows must be an object");
+			const auto applied = ReadLaunchFields(*overrides, definition);
+			if (!applied.Succeeded()) return applied;
 		}
+	}
+	if (definition.executionKind != ETaskExecutionKind::Custom && definition.command.empty() &&
+		!(defaults && object->contains(L"dependsOn"))) {
+		return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "shell and process tasks require a command");
 	}
 	if (const auto group = object->find(L"group"); group != object->end() && !ReadGroup(group->second, definition.group)) {
 		return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "task group is invalid");
 	}
-	if (const auto presentation = object->find(L"presentation"); presentation != object->end()
+	if (const auto presentation = object->find(L"presentation"); !defaults && presentation != object->end()
 		&& !ReadPresentation(presentation->second, definition.presentation)) {
 		return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "task presentation is invalid");
 	}
@@ -212,8 +339,8 @@ TaskConfigurationCatalogResult ParseDefinition(
 		definition.isBackground = *backgroundValue;
 		if (*backgroundValue) definition.unsupportedCapabilities = definition.unsupportedCapabilities | ETaskUnsupportedCapability::Background;
 	}
-	if (const auto matcher = object->find(L"problemMatcher"); matcher != object->end()) {
-		if (!ReadStringOrArray(matcher->second, kMaximumProblemMatchers, definition.problemMatchers)) {
+	if (matcher) {
+		if (!ReadStringOrArray(*matcher, kMaximumProblemMatchers, definition.problemMatchers)) {
 			// VS Code accepts a string, an array of named matchers, or inline
 			// matcher objects. Inline objects and other shapes stay unsupported.
 			definition.unsupportedCapabilities = definition.unsupportedCapabilities | ETaskUnsupportedCapability::ProblemMatcher;
@@ -240,7 +367,8 @@ bool IsAcceptedTasksDocument(const workspace::WorkspaceArtifactDocument& documen
 
 } // namespace
 
-TaskConfigurationCatalogResult CTaskConfigurationCatalog::Apply(const workspace::TasksDocumentSnapshot& snapshot)
+TaskConfigurationCatalogResult CTaskConfigurationCatalog::Apply(const workspace::TasksDocumentSnapshot& snapshot,
+	ETaskExecutionPlatform target)
 {
 	if (!snapshot.document) return Failure(ETaskConfigurationCatalogStatus::InvalidSnapshot, "an accepted tasks document is required; use Clear for a confirmed absence");
 	const auto& document = *snapshot.document;
@@ -251,18 +379,41 @@ TaskConfigurationCatalogResult CTaskConfigurationCatalog::Apply(const workspace:
 	if (!entries) return Failure(ETaskConfigurationCatalogStatus::InvalidSchema, "tasks must be an array");
 	if (entries->size() > kMaximumTasks) return Failure(ETaskConfigurationCatalogStatus::MaximumTasksExceeded, "task limit exceeded");
 
+	std::optional<LinuxDefaults> defaults;
+	if (target == ETaskExecutionPlatform::Linux) {
+		if (const auto* version = Member(document.artifact, L"version"); version &&
+			(!StringValue(*version) || *StringValue(*version) != L"2.0.0"))
+			return Failure(Status::Unsupported, "Linux tasks require version 2.0.0");
+		defaults.emplace();
+		const auto parsed = ReadLinuxCommand(document.artifact, defaults->launch, defaults->fields);
+		if (!parsed.Succeeded()) return parsed;
+	}
+	else if (target != ETaskExecutionPlatform::Windows || document.resource.Scheme() == L"vscode-remote") {
+		return Failure(Status::Unsupported, "an explicit supported task execution target is required");
+	}
+
 	std::vector<TaskConfigurationDefinition> parsed;
 	parsed.reserve(entries->size());
 	std::set<std::wstring, std::less<>> labels;
+	std::size_t expanded = 0;
 	for (const auto& entry : *entries) {
 		TaskConfigurationDefinition definition;
-		const auto result = ParseDefinition(entry, document, definition);
+		const auto result = ParseDefinition(entry, document, defaults ? &*defaults : nullptr, definition);
 		if (!result.Succeeded()) return result;
+		if (defaults) {
+			// Bound amplification from repeated inheritance across tiny tasks.
+			expanded += definition.command.size();
+			for (const auto& argument : definition.arguments) expanded += argument.size();
+			for (const auto& [name, text] : definition.environment) expanded += name.size() + text.size();
+			for (const auto& matcher : definition.problemMatchers) expanded += matcher.size();
+			if (expanded > 4U * 1024U * 1024U) return Failure(Status::EntryTooLarge, "expanded Linux task catalog exceeds limit");
+		}
 		if (!labels.emplace(definition.label).second) return Failure(ETaskConfigurationCatalogStatus::DuplicateLabel, "task labels must be unique");
 		parsed.push_back(std::move(definition));
 	}
 	std::sort(parsed.begin(), parsed.end(), [](const auto& left, const auto& right) { return left.label < right.label; });
-	const auto sourceIdentity = platform::uri::UriIdentityService::MakeComparisonKey(document.resource);
+	const auto sourceIdentity = defaults ? document.resource.ToString() :
+		platform::uri::UriIdentityService::MakeComparisonKey(document.resource);
 
 	std::lock_guard lock(m_mutex);
 	if (m_stopped) return Failure(ETaskConfigurationCatalogStatus::Stopped, "task catalog is stopped");

@@ -83,6 +83,7 @@ struct SLoadInfo
 
 	//出力
 	bool		bOpened = false;
+	bool		bDelegated = false;	//!< A new editor accepted the open request. Distinct from activating an existing window.
 
 	SLoadInfo() = default;
 	SLoadInfo(const CFilePath& _cFilePath, ECodeType _eCodeType, bool _bReadOnly, CTypeConfig _nType = CTypeConfig(-1))

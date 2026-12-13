@@ -95,6 +95,35 @@ TEST(TerminalModel, OverwritingWideContinuationClearsItsLead)
 	EXPECT_EQ(narrowForeground, model.Rows()[0].AttributesAt(1).foreground);
 }
 
+TEST(TerminalModel, WideOverwriteClearsTheDisplacedRightHalfBeforeReflow)
+{
+	terminal::TerminalModel model(12, 2);
+	for( const auto ch : std::u32string_view(U"A\u65E5Z") ) model.Print(ch);
+	model.ExecuteControl(L'\r');
+	model.Print(U'\u672C');
+
+	for( const auto columns : { 12u, 16u } ) {
+		if( columns != model.Columns() ) model.Resize(columns, 2);
+		const auto& cells = model.Rows()[0].cells;
+		EXPECT_EQ(L"\u672C", cells[0].Text());
+		EXPECT_TRUE(cells[1].continuation);
+		EXPECT_FALSE(cells[2].continuation);
+		EXPECT_TRUE(cells[2].Text().empty());
+		EXPECT_EQ(L"Z", cells[3].Text());
+	}
+}
+
+TEST(TerminalModel, SameSizeNotificationPreservesPendingAutowrap)
+{
+	terminal::TerminalModel model(4, 2);
+	for( const auto ch : std::u32string_view(U"ABCD") ) model.Print(ch);
+	model.Resize(4, 2);
+	model.Print(U'E');
+	EXPECT_EQ(L"ABCD", RowText(model.Rows()[0]));
+	EXPECT_TRUE(model.Rows()[0].wrapped);
+	EXPECT_EQ(L"E", RowText(model.Rows()[1]));
+}
+
 TEST(TerminalModel, KeepsCommonEmojiZwjSequenceInOneWideCell)
 {
 	terminal::TerminalModel model(10, 2);
@@ -123,12 +152,18 @@ TEST(TerminalModel, KeepsFlagAndSkinToneSequencesInSingleWideCells)
 TEST(TerminalModel, EmojiVariationSelectorCanGrowPreviousCellWidth)
 {
 	terminal::TerminalModel model(10, 2);
+	model.SetCursorColumn(1);
+	model.Print(U'\u65E5');
+	model.Print(U'Z');
+	model.ExecuteControl(L'\r');
 	model.Print(U'\u2764');
 	model.Print(U'\uFE0F');
 	EXPECT_EQ(2u, model.CursorColumn());
 	EXPECT_EQ(2u, model.Rows()[0].cells[0].length);
 	EXPECT_EQ(2u, model.Rows()[0].cells[0].width);
 	EXPECT_TRUE(model.Rows()[0].cells[1].continuation);
+	EXPECT_FALSE(model.Rows()[0].cells[2].continuation);
+	EXPECT_EQ(L"Z", model.Rows()[0].cells[3].Text());
 }
 
 TEST(TerminalModel, DoesNotAllocateCellsForUnattachedZeroWidthCodepoints)
@@ -568,11 +603,66 @@ TEST(TerminalModel, CapsFiveThousandRowsOfOneHundredTwentyColumnAttributeStorage
 	ASSERT_EQ(scrollbackLines, model.ScrollbackSize());
 	EXPECT_EQ(scrollbackLines, model.ScrollbackLimit());
 	for( const auto& row : model.Scrollback() ) {
-		EXPECT_EQ(columns, row.cells.size());
-		EXPECT_EQ(columns, row.cellAttributes.size());
+		EXPECT_EQ(columns, row.Columns());
+		EXPECT_EQ(1u, row.cells.size());
+		EXPECT_LT(row.cells.capacity(), columns);
+		EXPECT_EQ(0u, row.cellAttributes.capacity());
+		EXPECT_EQ(L"x", row.CellAt(0).Text());
+		EXPECT_TRUE(row.CellAt(columns - 1).Text().empty());
+		EXPECT_EQ(terminal::TerminalAttributes{}, row.AttributesAt(columns - 1));
 		EXPECT_EQ(1u, row.attributeRuns.size());
 		EXPECT_EQ(columns, row.attributeRuns.front().length);
 	}
+
+	// Reuse a history slot. A written space and a wide continuation are
+	// physical cells; an erased background extends to the logical margin.
+	model.Print(U' ');
+	model.Print(U'\u65e5');
+	model.SetBackground(terminal::TerminalColor::Indexed(4));
+	model.EraseLine(0);
+	model.ExecuteControl(L'\r');
+	model.ExecuteControl(L'\n');
+	const auto& newest = model.Scrollback()[scrollbackLines - 1];
+	ASSERT_EQ(3u, newest.cells.size());
+	EXPECT_EQ(L" ", newest.CellAt(0).Text());
+	EXPECT_EQ(2u, newest.CellAt(1).width);
+	EXPECT_TRUE(newest.CellAt(2).continuation);
+	EXPECT_EQ(terminal::TerminalAttributes{}, newest.AttributesAt(2));
+	EXPECT_EQ(4u, newest.AttributesAt(3).background.value);
+	EXPECT_EQ(4u, newest.AttributesAt(columns - 1).background.value);
+	EXPECT_EQ(terminal::TerminalAttributes{}, newest.AttributesAt(columns));
+	EXPECT_EQ(columns, model.Rows()[0].cellAttributes.size());
+}
+
+TEST(TerminalModel, RecyclesAlternatingLinesButReleasesOldCellAndColorBursts)
+{
+	terminal::TerminalModel model(120, 1, 1);
+	const auto write = [&](std::size_t count) {
+		for( std::size_t i = 0; i < count; ++i ) {
+			if( count == 120 ) model.SetForeground(terminal::TerminalColor::Indexed(i % 8));
+			model.Print(U'x');
+		}
+		model.ResetAttributes();
+		model.ExecuteControl(L'\r');
+		model.ExecuteControl(L'\n');
+	};
+	write(120);
+	const auto& slot = model.Scrollback()[0];
+	const auto cells = slot.cells.data();
+	const auto runs = slot.attributeRuns.data();
+	write(24);
+	write(120);
+	EXPECT_EQ(cells, slot.cells.data());
+	EXPECT_EQ(runs, slot.attributeRuns.data());
+	EXPECT_EQ(7u, slot.AttributesAt(119).foreground.value);
+	write(24);
+	write(24);
+	EXPECT_LT(slot.cells.capacity(), 120u);
+	EXPECT_LT(slot.attributeRuns.capacity(), 120u);
+	EXPECT_EQ(120u, slot.Columns());
+	EXPECT_EQ(L"x", slot.CellAt(23).Text());
+	EXPECT_TRUE(slot.CellAt(24).Text().empty());
+	EXPECT_EQ(terminal::TerminalAttributes{}, slot.AttributesAt(119));
 }
 
 TEST(TerminalModel, ProcessesOneMillionScrollbackLinesWithBoundedResizeStorage)
@@ -593,8 +683,9 @@ TEST(TerminalModel, ProcessesOneMillionScrollbackLinesWithBoundedResizeStorage)
 	ASSERT_EQ(terminal::TerminalModel::kMaxScrollbackLines, model.ScrollbackSize());
 	ASSERT_EQ(terminal::TerminalModel::kMaxScrollbackLines, model.ScrollbackLimit());
 	for( const auto& row : model.Scrollback() ) {
-		EXPECT_EQ(columns, row.cells.size());
-		EXPECT_EQ(columns, row.cellAttributes.size());
+		EXPECT_EQ(columns, row.Columns());
+		EXPECT_EQ(1u, row.cells.size());
+		EXPECT_EQ(0u, row.cellAttributes.capacity());
 		EXPECT_EQ(1u, row.attributeRuns.size());
 	}
 
@@ -603,14 +694,16 @@ TEST(TerminalModel, ProcessesOneMillionScrollbackLinesWithBoundedResizeStorage)
 	// allocate a second million-line representation.
 	model.Resize(16, 6);
 	for( const auto& row : model.Scrollback() ) {
-		EXPECT_EQ(16u, row.cells.size());
-		EXPECT_EQ(16u, row.cellAttributes.size());
+		EXPECT_EQ(16u, row.Columns());
+		EXPECT_LE(row.cells.size(), 1u);
+		EXPECT_EQ(0u, row.cellAttributes.capacity());
 	}
 	model.Resize(4, 2);
 	EXPECT_LE(model.ScrollbackSize(), terminal::TerminalModel::kMaxScrollbackLines);
 	for( const auto& row : model.Scrollback() ) {
-		EXPECT_EQ(4u, row.cells.size());
-		EXPECT_EQ(4u, row.cellAttributes.size());
+		EXPECT_EQ(4u, row.Columns());
+		EXPECT_LE(row.cells.size(), 1u);
+		EXPECT_EQ(0u, row.cellAttributes.capacity());
 	}
 }
 

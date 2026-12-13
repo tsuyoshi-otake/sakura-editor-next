@@ -191,6 +191,182 @@ TEST(TaskExecutionService, StartsProcessAndShellWithoutCommandLineConcatenation)
 	EXPECT_EQ((std::vector<std::wstring> { L"-C", L"", L"out folder" }), factory->lastState->launch->shellArguments);
 }
 
+TEST(TaskExecutionService, ResolvesFolderLaunchTokensAndRelativeDirectoryForBothTaskKinds)
+{
+	auto factory = std::make_shared<FakeFactory>();
+	TaskExecutionService service(factory);
+	const auto folder = platform::uri::Uri::Parse(L"file:///C:/Work/project");
+	ASSERT_TRUE(folder);
+	for (const auto kind : { ETaskExecutionKind::Process, ETaskExecutionKind::Shell }) {
+		auto task = Runnable(kind);
+		task.folderUri = *folder.value;
+		task.workingDirectory = L"build\\debug";
+		task.command = L"${workspaceFolder}\\build.exe";
+		task.arguments = { L"${workspaceFolder}:x:${workspaceFolder}", L"" };
+		task.environment.emplace(L"SRC", L"${workspaceFolder}\\src");
+		const bool shell = kind == ETaskExecutionKind::Shell;
+		ASSERT_TRUE(service.Start(StartRequest(shell ? "task.shell" : "task.process", task)).Succeeded());
+		ASSERT_TRUE(factory->lastState->launch);
+		const auto& launch = *factory->lastState->launch;
+		const auto& options = launch.terminalLaunchOptions;
+		EXPECT_EQ(L"C:\\Work\\project\\build\\debug", options.workingDirectory);
+		EXPECT_EQ(shell, launch.shellCommandIsPath);
+		EXPECT_EQ(L"C:\\Work\\project\\build.exe", shell ? launch.shellCommand : options.executablePath);
+		EXPECT_EQ((std::vector<std::wstring>{ L"C:\\Work\\project:x:C:\\Work\\project", L"" }),
+			shell ? launch.shellArguments : options.arguments);
+		ASSERT_EQ(1U, options.environmentOverrides.size());
+		EXPECT_EQ(L"SRC", options.environmentOverrides.front().name);
+		EXPECT_EQ(L"C:\\Work\\project\\src", options.environmentOverrides.front().value.value_or(L""));
+		factory->lastState->Exit(ETaskSessionExitKind::Exited, 0);
+	}
+}
+
+TEST(TaskExecutionService, LinuxFolderExpansionPreservesPosixTokensAndEnvironmentCase)
+{
+	auto factory = std::make_shared<FakeFactory>();
+	TaskExecutionService service(factory);
+	const std::wstring root = L"/home/O'Brien \u685c/$(literal) ${kept}";
+	const auto folder = platform::uri::Uri::FromComponents(L"vscode-remote", L"ssh-remote+Demo",
+		root, std::nullopt, std::nullopt, true);
+	const auto source = platform::uri::Uri::FromComponents(L"vscode-remote", L"ssh-remote+Demo",
+		root + L"/.vscode/tasks.json", std::nullopt, std::nullopt, true);
+	ASSERT_TRUE(folder);
+	ASSERT_TRUE(source);
+	for (auto kind : { ETaskExecutionKind::Process, ETaskExecutionKind::Shell }) {
+		auto task = Runnable(kind);
+		task.folderUri = folder.value;
+		task.sourceUri = source.value;
+		task.generation = 41;
+		task.revision = 7;
+		task.command = L"${workspaceFolder}/build script";
+		task.arguments = { L"", L"--root=${workspaceFolder}", L"${workspaceFolder}/src" };
+		task.workingDirectory = L"./out dir";
+		task.environment = { { L"Mode", L"${workspaceFolder}" }, { L"mode", L"another" } };
+		const bool shell = kind == ETaskExecutionKind::Shell;
+		ASSERT_TRUE(service.Start(StartRequest(shell ? "linux.shell" : "linux.process", task)).Succeeded());
+		ASSERT_TRUE(factory->lastState && factory->lastState->launch);
+		const auto& request = *factory->lastState->launch;
+		ASSERT_TRUE(request.remoteScope);
+		EXPECT_EQ(41u, request.remoteScope->generation);
+		EXPECT_EQ(L"ssh-remote+Demo", request.remoteScope->folderUri.Authority());
+		const auto& options = request.terminalLaunchOptions;
+		EXPECT_EQ(root + L"/out dir", options.workingDirectory);
+		EXPECT_EQ(root + L"/build script", shell ? request.shellCommand : options.executablePath);
+		EXPECT_EQ(shell, request.shellCommandIsPath);
+		EXPECT_EQ((std::vector<std::wstring>{ L"", L"--root=" + root, root + L"/src" }),
+			shell ? request.shellArguments : options.arguments);
+		ASSERT_EQ(2u, options.environmentOverrides.size());
+		EXPECT_EQ(L"Mode", options.environmentOverrides[0].name);
+		EXPECT_EQ(root, options.environmentOverrides[0].value.value_or(L""));
+		EXPECT_EQ(L"mode", options.environmentOverrides[1].name);
+		EXPECT_EQ(L"another", options.environmentOverrides[1].value.value_or(L""));
+		factory->lastState->Exit(ETaskSessionExitKind::Exited);
+	}
+}
+
+TEST(TaskExecutionService, LinuxAuthoritySourceAndDirectoryAreValidatedBeforeReservingARun)
+{
+	auto factory = std::make_shared<FakeFactory>();
+	TaskExecutionService service(factory);
+	auto base = Runnable(ETaskExecutionKind::Shell);
+	base.folderUri = platform::uri::Uri::Parse(L"vscode-remote://wsl+Demo/home/Repo").value;
+	base.sourceUri = platform::uri::Uri::Parse(L"vscode-remote://wsl+Demo/home/Repo/.vscode/tasks.json").value;
+	ASSERT_TRUE(base.folderUri && base.sourceUri);
+	base.generation = 6;
+	base.command = L"${workspaceFolder}/build";
+	base.arguments.clear();
+	base.workingDirectory.reset();
+	const auto reject = [&](const TaskConfigurationDefinition& task) {
+		EXPECT_EQ(ETaskExecutionOperationReason::UnsupportedTask,
+			service.Start(StartRequest("linux.invalid", task)).reason);
+	};
+	for (const auto* invalid : { L"vscode-remote://wsl+demo/home/Repo/.vscode/tasks.json",
+		L"vscode-remote://ssh-remote+Demo/home/Repo/.vscode/tasks.json",
+		L"vscode-remote://wsl+Demo/home/repo/.vscode/tasks.json",
+		L"vscode-remote://wsl+Demo/home/Repo/.vscode/tasks.json?alias",
+		L"vscode-remote://wsl+Demo/home/Repo/other.json", L"file:///C:/work/.vscode/tasks.json" }) {
+		auto task = base;
+		task.sourceUri = platform::uri::Uri::Parse(invalid).value;
+		ASSERT_TRUE(task.sourceUri);
+		reject(task);
+	}
+	for (const auto* invalid : { L"../outside", L"/home/Repository", L"C:\\local", L"${input:other}" }) {
+		auto task = base;
+		task.workingDirectory = invalid;
+		reject(task);
+	}
+	auto task = base;
+	task.generation = 0;
+	reject(task);
+	task = base;
+	task.folderUri.reset();
+	reject(task);
+	task = base;
+	task.sourceUri.reset();
+	reject(task);
+	task = base;
+	task.command = L"echo ${workspaceFolder}";
+	reject(task);
+	task.command = L"${workspaceFolder}\\build.exe";
+	reject(task);
+	task = base;
+	task.environment.emplace(L"ENV", L"${env:HOME}");
+	reject(task);
+	EXPECT_EQ(0u, factory->createCount);
+	EXPECT_TRUE(service.Snapshot().runs.empty());
+}
+
+TEST(TaskExecutionService, LinuxRootUsesOneSeparatorAndReplayIncludesTheConnectionEpoch)
+{
+	auto factory = std::make_shared<FakeFactory>();
+	TaskExecutionService service(factory);
+	auto task = Runnable();
+	task.folderUri = platform::uri::Uri::Parse(L"vscode-remote://wsl+Ubuntu/").value;
+	task.sourceUri = platform::uri::Uri::Parse(L"vscode-remote://wsl+Ubuntu/.vscode/tasks.json").value;
+	task.generation = 11;
+	task.revision = 4;
+	task.command = L"${workspaceFolder}/usr/bin/printf";
+	task.arguments = { L"${workspaceFolder}" };
+	task.workingDirectory.reset();
+	ASSERT_TRUE(service.Start(StartRequest("linux.root", task)).Succeeded());
+	ASSERT_TRUE(factory->lastState && factory->lastState->launch);
+	const auto& options = factory->lastState->launch->terminalLaunchOptions;
+	EXPECT_EQ(L"/usr/bin/printf", options.executablePath);
+	EXPECT_EQ(L"/", options.workingDirectory);
+	EXPECT_EQ((std::vector<std::wstring>{ L"/" }), options.arguments);
+	EXPECT_EQ(ETaskExecutionOperationStatus::Replayed, service.Start(StartRequest("linux.root", task)).status);
+	++task.generation;
+	EXPECT_EQ(ETaskExecutionOperationReason::OperationIdConflict, service.Start(StartRequest("linux.root", task)).reason);
+	--task.generation;
+	++task.revision;
+	EXPECT_EQ(ETaskExecutionOperationReason::OperationIdConflict, service.Start(StartRequest("linux.root", task)).reason);
+	EXPECT_EQ(1u, factory->createCount);
+	factory->lastState->Exit(ETaskSessionExitKind::Exited);
+}
+
+TEST(TaskExecutionService, RejectsUnresolvedOrOversizedLaunchDataBeforeReservingARun)
+{
+	auto factory = std::make_shared<FakeFactory>();
+	TaskExecutionService service(factory);
+	auto task = Runnable();
+	task.workingDirectory = L"${workspaceFolder}";
+	EXPECT_EQ(ETaskExecutionOperationReason::UnsupportedTask, service.Start(StartRequest("folder.absent", task)).reason);
+	const auto folder = platform::uri::Uri::Parse(L"file:///C:/Work/long-workspace-directory");
+	ASSERT_TRUE(folder);
+	task.folderUri = *folder.value;
+	task.environment.emplace(L"VALUE", L"${input:unsupported}");
+	EXPECT_EQ(ETaskExecutionOperationReason::UnsupportedTask, service.Start(StartRequest("variable.unknown", task)).reason);
+	task.environment.clear();
+	task.arguments = { std::wstring(4075, L'x') + L"${workspaceFolder}" };
+	EXPECT_EQ(ETaskExecutionOperationReason::UnsupportedTask, service.Start(StartRequest("variable.oversize", task)).reason);
+	task.arguments.clear();
+	task.executionKind = ETaskExecutionKind::Shell;
+	task.command = L"echo ${workspaceFolder}";
+	EXPECT_EQ(ETaskExecutionOperationReason::UnsupportedTask, service.Start(StartRequest("shell.source", task)).reason);
+	EXPECT_EQ(0U, factory->createCount);
+	EXPECT_TRUE(service.Snapshot().runs.empty());
+}
+
 TEST(TaskExecutionService, RejectsUnsupportedAndInvalidDefinitionsBeforeFactoryCreation)
 {
 	auto factory = std::make_shared<FakeFactory>();
@@ -224,6 +400,14 @@ TEST(TaskExecutionService, ReplaysExactStartAndFencesConflictingOperationIdentit
 	const auto conflict = service.Start(StartRequest("task.one", changed));
 	EXPECT_EQ(ETaskExecutionOperationStatus::Conflict, conflict.status);
 	EXPECT_EQ(ETaskExecutionOperationReason::OperationIdConflict, conflict.reason);
+	changed = Runnable();
+	changed.environment.emplace(L"MODE", L"debug");
+	EXPECT_EQ(ETaskExecutionOperationReason::OperationIdConflict, service.Start(StartRequest("task.one", changed)).reason);
+	changed = Runnable();
+	const auto folder = platform::uri::Uri::Parse(L"file:///C:/other");
+	ASSERT_TRUE(folder);
+	changed.folderUri = *folder.value;
+	EXPECT_EQ(ETaskExecutionOperationReason::OperationIdConflict, service.Start(StartRequest("task.one", changed)).reason);
 	EXPECT_EQ(1U, factory->createCount);
 }
 

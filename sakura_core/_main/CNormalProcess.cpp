@@ -669,8 +669,9 @@ bool CNormalProcess::InitializeProcess()
 	bDebugMode = CCommandLine::getInstance()->IsDebugMode();
 	bGrepMode  = CCommandLine::getInstance()->IsGrepMode();
 	bGrepDlg   = CCommandLine::getInstance()->IsGrepDlg();
+	const bool newUntitled = CCommandLine::getInstance()->IsNewUntitled();
 	const auto restoreResult = m_pcEditApp->RestoreWorkingCopies({
-		.explicitCommandLine = fi.m_szPath[0] != L'\0',
+		.explicitCommandLine = fi.m_szPath[0] != L'\0' || newUntitled,
 		.multipleFiles = CCommandLine::getInstance()->GetFileNum() > 0,
 		.debugOrGrep = bDebugMode || bGrepMode,
 	});
@@ -895,6 +896,9 @@ bool CNormalProcess::InitializeProcess()
 				pEditWnd->GetActiveView().GetCaret().m_nCaretPosX_Prev =
 					pEditWnd->GetActiveView().GetCaret().GetCaretLayoutPos().GetX2();
 			}
+		}
+		else if (newUntitled) {
+			if (!pEditWnd->CreateUntitledEditorInput()) return false;
 		}
 		else{
 			// No startup resource is a genuine empty editor group. The legacy CEditDoc

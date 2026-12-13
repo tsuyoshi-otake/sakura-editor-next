@@ -35,6 +35,34 @@ std::uint64_t EffectiveGeneration(
 
 } // namespace
 
+TaskCommandSelection SelectTaskCommandCandidates(
+	std::vector<FolderTaskCatalogSnapshot> folders, std::wstring_view group)
+{
+	TaskCommandSelection selection;
+	std::set<std::wstring> sources;
+	bool defaultsOnly = false;
+	for (auto& folder : folders) {
+		auto& catalog = folder.catalog;
+		// Several folders can select the very same workspace-file fallback.
+		if (catalog.stopped || !catalog.sourceUri
+			|| !sources.insert(platform::uri::UriIdentityService::MakeComparisonKey(*catalog.sourceUri)).second) continue;
+		for (auto& task : catalog.definitions) {
+			if (!task.IsRunnable()) continue;
+			if (!group.empty()) {
+				if (!task.group || task.group->id != group) continue;
+				if (defaultsOnly && !task.group->isDefault) continue;
+				if (!defaultsOnly && task.group->isDefault) {
+					selection.candidates.clear();
+					defaultsOnly = true;
+				}
+			}
+			selection.candidates.push_back(std::move(task));
+		}
+	}
+	selection.runDirectly = selection.candidates.size() == 1 && (group.empty() || defaultsOnly);
+	return selection;
+}
+
 FolderTaskCatalogRegistryResult CFolderTaskCatalogRegistry::Reconcile(
 	const config::WorkspaceContextSnapshot& context,
 	const workspace::CWorkspaceArtifactDocumentService& artifacts)

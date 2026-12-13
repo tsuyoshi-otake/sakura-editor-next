@@ -12,12 +12,20 @@
 #include "workbench/workspace/WorkspaceArtifactDocumentService.h"
 
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace workbench::tasks {
+
+//! The execution target is chosen by the owner of the task source, never
+//! inferred from the machine on which the catalog parser happens to run.
+enum class ETaskExecutionPlatform : std::uint8_t {
+	Windows,
+	Linux,
+};
 
 //! The catalog can describe custom tasks but does not supply an execution bridge for them.
 enum class ETaskExecutionKind : std::uint8_t {
@@ -48,15 +56,19 @@ enum class ETaskUnsupportedCapability : std::uint8_t {
 struct TaskGroupMetadata final {
 	std::wstring id;
 	bool isDefault = false;
+
+	[[nodiscard]] bool operator==(const TaskGroupMetadata&) const = default;
 };
 
-//! Presentation is declarative metadata only; the native terminal UI remains a later phase.
+//! Declarative policy. The workbench applies reveal, focus and close to the task's terminal tab.
 struct TaskPresentationMetadata final {
 	std::optional<std::wstring> reveal;
 	std::optional<std::wstring> panel;
 	std::optional<bool> focus;
 	std::optional<bool> clear;
 	std::optional<bool> close;
+
+	[[nodiscard]] bool operator==(const TaskPresentationMetadata&) const = default;
 };
 
 //! An immutable value copied from one accepted WorkspaceArtifactDocument.
@@ -68,6 +80,7 @@ struct TaskConfigurationDefinition final {
 	std::wstring command;
 	std::vector<std::wstring> arguments;
 	std::optional<std::wstring> workingDirectory;
+	std::map<std::wstring, std::wstring, std::less<>> environment;
 	std::optional<TaskGroupMetadata> group;
 	std::optional<TaskPresentationMetadata> presentation;
 	std::vector<std::wstring> dependencies;
@@ -77,6 +90,8 @@ struct TaskConfigurationDefinition final {
 	ETaskUnsupportedCapability unsupportedCapabilities = ETaskUnsupportedCapability::None;
 	//! Always populated for an accepted definition; optional only to keep this value type default-constructible while parsing.
 	std::optional<platform::uri::Uri> sourceUri;
+	//! Explicit owning folder, absent for workspace-file tasks.
+	std::optional<platform::uri::Uri> folderUri;
 	std::uint64_t generation = 0;
 	std::uint64_t revision = 0;
 
@@ -99,6 +114,7 @@ enum class ETaskConfigurationCatalogStatus : std::uint8_t {
 	DuplicateLabel,
 	MaximumTasksExceeded,
 	EntryTooLarge,
+	Unsupported,
 };
 
 struct TaskConfigurationCatalogResult final {
@@ -123,7 +139,8 @@ struct TaskConfigurationCatalogSnapshot final {
 //! Thread-safe, pure task configuration catalog. It parses no files and starts no tasks.
 class CTaskConfigurationCatalog final {
 public:
-	[[nodiscard]] TaskConfigurationCatalogResult Apply(const workspace::TasksDocumentSnapshot& snapshot);
+	[[nodiscard]] TaskConfigurationCatalogResult Apply(const workspace::TasksDocumentSnapshot& snapshot,
+		ETaskExecutionPlatform platform = ETaskExecutionPlatform::Windows);
 	//! A known-absent selected task source clears the catalog with the caller's source fence.
 	[[nodiscard]] TaskConfigurationCatalogResult Clear(std::uint64_t generation, std::uint64_t revision) noexcept;
 	[[nodiscard]] TaskConfigurationCatalogResult Stop() noexcept;

@@ -30,10 +30,13 @@ public:
 	//! Optional clipboard sink for deterministic tests; defaults to the OS clipboard.
 	using CopySink = std::function<bool(std::wstring_view)>;
 	SenpTextResourceView(senp::TextResourceScope scope, std::wstring handle, CopySink copy = {});
+	//! Local snapshots have no broker handle. Populate before binding to a tab.
+	explicit SenpTextResourceView(std::wstring snapshotTitle, CopySink copy = {});
 	~SenpTextResourceView();
 	SenpTextResourceView(const SenpTextResourceView&) = delete;
 	SenpTextResourceView& operator=(const SenpTextResourceView&) = delete;
 	[[nodiscard]] bool Create(HWND parent);
+	[[nodiscard]] bool LoadSnapshot(std::wstring_view text);
 	[[nodiscard]] SenpTextViewResult Apply(const senp::TextResourceScope& scope, const senp::TextResourceChunk& chunk);
 	void Fail(senp::TextResourceEnd reason = senp::TextResourceEnd::Failed) noexcept;
 	void Expire() noexcept;
@@ -43,6 +46,7 @@ public:
 	void RefreshStrings() noexcept;
 	void ShowFind(bool visible);
 	[[nodiscard]] SenpTextFindResult Find(std::wstring_view query, bool previous = false, bool matchCase = false);
+	[[nodiscard]] SenpTextFindResult FindCurrent(bool previous);
 	void SelectAll() noexcept;
 	[[nodiscard]] bool Copy();
 	[[nodiscard]] std::wstring SelectedText(bool currentLineIfEmpty = false) const;

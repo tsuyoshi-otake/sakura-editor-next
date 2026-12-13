@@ -412,6 +412,25 @@ TEST(EditorWorkingCopyCoordinator, ExistingOnlySaveOfAnUntitledInputDoesNotInvok
 	EXPECT_TRUE(replay.replayed);
 }
 
+TEST(EditorWorkingCopyCoordinator, ReopenDecoderIsPartOfTheRevertOperationIdentity)
+{
+	EditorCoreService core;
+	FakeWorkingCopyBackend backend;
+	EditorWorkingCopyCoordinator coordinator(core, backend);
+	Open(core, ResourceIdentity(L"file:///C:/workspace/reopen.txt"));
+	backend.onPrepareRevert = [](const EditorWorkingCopyBackendRequest& request) {
+		EXPECT_EQ("utf-16le", request.revertEncodingId);
+	};
+	backend.revertPrepareResult.result.successfulVersion = 7;
+	RevertWorkingCopyRequest request{ .operation = { .operationId = "reopen" },
+		.inputId = "input", .encodingId = "utf-16le" };
+	ASSERT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, coordinator.Revert(request).status);
+	EXPECT_EQ(EEditorWorkingCopyOperationStatus::Succeeded, coordinator.Revert(request).status);
+	request.encodingId = "utf-8";
+	EXPECT_EQ(EEditorWorkingCopyOperationReason::OperationIdConflict, coordinator.Revert(request).reason);
+	EXPECT_EQ(1, backend.prepareRevertCalls);
+}
+
 TEST(EditorWorkingCopyCoordinator, RevertSuccessFinalizesTheNativeTransactionOnlyAfterCoreCommit)
 {
 	EditorCoreService core;

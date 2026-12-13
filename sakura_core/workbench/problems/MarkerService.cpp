@@ -94,12 +94,13 @@ bool IsMarkerOrderBefore(const ProblemMarker& left, const ProblemMarker& right)
 			right.source, right.code, right.message);
 }
 
-bool IsResourceMatch(const platform::uri::Uri& left, const platform::uri::Uri& right)
-{
-	return platform::uri::UriIdentityService::IsEqual(left, right);
-}
-
 } // namespace
+
+std::wstring MarkerService::ResourceKey(const platform::uri::Uri& resource)
+{
+	return resource.Scheme() == L"vscode-remote" ? resource.ToString()
+		: platform::uri::UriIdentityService::MakeComparisonKey(resource);
+}
 
 MarkerService::MarkerService(MarkerServiceLimits limits)
 	: m_limits(std::move(limits))
@@ -326,7 +327,7 @@ MarkerOperationResult MarkerService::Replace(const ReplaceMarkersRequest& reques
 			}))
 			: 0U;
 		const CollectionKey collectionKey { request.collection.owner.id, request.collection.owner.generation, request.collection.id };
-		const auto resourceKey = platform::uri::UriIdentityService::MakeComparisonKey(request.resource);
+		const auto resourceKey = ResourceKey(request.resource);
 		if (request.markers.empty()) {
 			const auto collection = m_collections.find(collectionKey);
 			const bool deletedResource = collection != m_collections.end() && collection->second.resources.find(resourceKey) != collection->second.resources.end();
@@ -395,7 +396,7 @@ MarkerOperationResult MarkerService::Delete(const DeleteMarkersRequest& request)
 		const CollectionKey collectionKey { request.collection.owner.id, request.collection.owner.generation, request.collection.id };
 		const auto collection = m_collections.find(collectionKey);
 		if (collection == m_collections.end()) return ResultLocked(EMarkerOperationStatus::NotApplicable);
-		const auto resourceKey = platform::uri::UriIdentityService::MakeComparisonKey(request.resource);
+		const auto resourceKey = ResourceKey(request.resource);
 		if (collection->second.resources.erase(resourceKey) == 0U) return ResultLocked(EMarkerOperationStatus::NotApplicable);
 		if (collection->second.resources.empty()) m_collections.erase(collection);
 		AdvanceRevisionLocked();
@@ -498,6 +499,7 @@ std::uint64_t MarkerService::Revision() const noexcept
 
 ProblemsSnapshot MarkerService::Snapshot(const ProblemsSnapshotQuery& query) const
 {
+	const auto requestedKey = query.resource ? std::optional(ResourceKey(*query.resource)) : std::nullopt;
 	std::scoped_lock lock(m_mutex, m_notificationMutex);
 	ProblemsSnapshot snapshot { .revision = m_revision, .stopped = m_stopped, .droppedNotificationCount = m_droppedNotificationCount };
 	if (m_stopped || (query.owner && !query.owner->IsValid()) || (query.collection && !query.collection->IsValid())) return snapshot;
@@ -506,7 +508,7 @@ ProblemsSnapshot MarkerService::Snapshot(const ProblemsSnapshotQuery& query) con
 		if (query.owner && identity.owner != *query.owner) continue;
 		if (query.collection && identity != *query.collection) continue;
 		for (const auto& resource : collection.second.resources) {
-			if (query.resource && !IsResourceMatch(resource.second.resource, *query.resource)) continue;
+			if (requestedKey && resource.first != *requestedKey) continue;
 			ProblemResourceSnapshot entry { resource.second.resource, identity, {} };
 			for (const auto& marker : resource.second.markers) {
 				if (query.maximumSeverity && static_cast<std::uint8_t>(marker.severity) > static_cast<std::uint8_t>(*query.maximumSeverity)) continue;
@@ -516,8 +518,8 @@ ProblemsSnapshot MarkerService::Snapshot(const ProblemsSnapshotQuery& query) con
 		}
 	}
 	std::sort(snapshot.resources.begin(), snapshot.resources.end(), [](const auto& left, const auto& right) {
-		const auto leftKey = platform::uri::UriIdentityService::MakeComparisonKey(left.resource);
-		const auto rightKey = platform::uri::UriIdentityService::MakeComparisonKey(right.resource);
+		const auto leftKey = ResourceKey(left.resource);
+		const auto rightKey = ResourceKey(right.resource);
 		return std::tie(leftKey, left.collection.owner.id, left.collection.owner.generation, left.collection.id)
 			< std::tie(rightKey, right.collection.owner.id, right.collection.owner.generation, right.collection.id);
 	});

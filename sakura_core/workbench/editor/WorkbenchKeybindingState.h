@@ -42,6 +42,8 @@ struct WorkbenchKeyFocusContext {
 	//! `terminalFocus`: a terminal instance, not merely its tabs list, owns the
 	//! keyboard focus.
 	const bool terminalFocus = false;
+	const std::string_view debugState = "inactive";
+	const bool editorTextFocus = false;
 };
 
 //! The action selected by the pending Ctrl+K chord.
@@ -240,14 +242,7 @@ public:
 			m_ctrlKChord.Begin(now, focusToken);
 			return { EWorkbenchKeyInputDecision::BeginOrRestartChordAndConsume, {} };
 		}
-		// A focused terminal instance sends every single-stroke binding to the
-		// shell unless its command is in terminal.integrated.commandsToSkipShell;
-		// chord prefixes still dispatch (terminal.integrated.allowChords). No
-		// direct command below is in VS Code's default list, and
-		// markdown.togglePreview's own `when` also requires !terminalFocus, which
-		// leaves Ctrl+Shift+V to the terminal's paste.
-		if (focus.terminalFocus) return {};
-		if (const auto commandId = DirectCommandId(virtualKey, modifiers);
+		if (const auto commandId = DirectCommandId(virtualKey, modifiers, focus);
 			!commandId.empty() && isCommandAvailable(commandId)) {
 			return { EWorkbenchKeyInputDecision::ExecuteStableCommandAndConsume, commandId };
 		}
@@ -255,8 +250,28 @@ public:
 	}
 
 	[[nodiscard]] static constexpr std::string_view DirectCommandId(std::uint32_t virtualKey,
-		WorkbenchKeyModifiers modifiers) noexcept
+		WorkbenchKeyModifiers modifiers, WorkbenchKeyFocusContext focus = {}) noexcept
 	{
+		// The debug lifecycle commands belong to VS Code's default
+		// terminal.integrated.commandsToSkipShell. F5 depends on the session state.
+		if (virtualKey == 0x74 && !modifiers.alt) { // VK_F5
+			if (modifiers.IsUnmodified()) {
+				if (focus.debugState == "inactive") return command_ids::DebugStart;
+				if (focus.debugState == "stopped") return command_ids::DebugContinue;
+			} else if (modifiers.shift && (focus.debugState == "initializing"
+				|| focus.debugState == "running" || focus.debugState == "stopped")) {
+				return modifiers.control ? command_ids::DebugRestart : command_ids::DebugStop;
+			}
+		}
+		// Other direct keys remain shell-owned, including Ctrl+Shift+V for paste.
+		if (focus.terminalFocus) return {};
+		if (virtualKey == 0x78 && modifiers.IsUnmodified() && focus.editorTextFocus) { // VK_F9
+			return command_ids::ToggleBreakpoint;
+		}
+		if (modifiers.control && modifiers.shift && !modifiers.alt) {
+			if (virtualKey == 'D') return command_ids::ShowDebug;
+			if (virtualKey == 'Y') return command_ids::ToggleDebugConsole;
+		}
 		if (virtualKey == static_cast<std::uint32_t>('V') && modifiers.control
 			&& modifiers.shift && !modifiers.alt) {
 			return command_ids::MarkdownTogglePreview;

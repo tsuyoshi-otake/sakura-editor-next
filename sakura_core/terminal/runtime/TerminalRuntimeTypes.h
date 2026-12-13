@@ -198,6 +198,8 @@ struct TerminalCreateRequest final {
 	TerminalPaneId paneId;
 	TerminalLaunchOptions launch;
 	std::optional<std::string> taskRunId;
+	//! Observes each task read once, before any tab is required to exist.
+	std::function<void(std::span<const std::uint8_t>)> taskOutput;
 };
 
 struct TerminalInstanceSnapshot final {
@@ -330,10 +332,6 @@ struct TerminalInstanceDrainResult final {
 	bool protocolInputPending{};
 	bool protocolInputRejected{};
 	std::size_t bytesDrained{};
-	//! Raw bytes drained this call, populated only for `Task` origin instances
-	//! so a task consumer (for example a problem collector) sees the same byte
-	//! stream the terminal parser consumed.
-	std::vector<std::uint8_t> drainedOutput;
 	TerminalScrollbackChange scrollbackChange;
 	std::vector<std::size_t> dirtyRows;
 	TerminalContentRevision contentRevision;

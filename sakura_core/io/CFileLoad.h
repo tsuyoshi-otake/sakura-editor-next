@@ -45,7 +45,11 @@ public:
 	void Prepare( const CFileLoad& other, size_t nOffsetBegin, size_t nOffsetEnd );
 
 	//	Jul. 26, 2003 ryoji BOM引数追加
-	ECodeType FileOpen( LPCWSTR, bool bBigFile, ECodeType, int, bool* pbBomExist = nullptr );		// 指定文字コードでファイルをオープンする
+	// A stable snapshot denies concurrent writers for the mapping lifetime and
+	// reports conversion failure separately from the normal end of input.
+	enum class OpenMode { Shared, StableSnapshot };
+	ECodeType FileOpen( LPCWSTR, bool bBigFile, ECodeType, int, bool* pbBomExist = nullptr,
+		OpenMode mode = OpenMode::Shared );
 	void FileClose( void );					// 明示的にファイルをクローズする
 
 	//! 1行データをロードする 順アクセス用

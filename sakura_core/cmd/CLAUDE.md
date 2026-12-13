@@ -29,6 +29,13 @@
 
 ### Landed file-command seam
 
+- For `F_FILEOPEN`, the legacy dispatch `BOOL` preserves macro behavior.
+  Workbench callers pass an explicit `FileOpenResult` output to
+  `CViewCommander::HandleCommand`. A cancelled picker, an intercepted command
+  and a failed load are distinct outcomes. `FileLoad` reports local completion.
+  Successful activation (`SLoadInfo::bOpened`) and a new editor accepting
+  the launch (`bDelegated`) each interrupt that local load. The latter reports
+  process hand-off only. The child owns its subsequent file read.
 - After undo/operation-block preparation and before the legacy switch,
   `CViewCommander::HandleCommand` offers the complete command to
   `CEditWnd::TryExecuteWorkingCopyFileCommand`. Preserve `originalCommand`,
@@ -39,16 +46,24 @@
   failure, and unsupported capability must not fall through to a second,
   destructive legacy implementation. Common post-dispatch finalization still
   runs.
-- `F_FILESAVEALL` remains a legacy process fan-out rather than one atomic
-  transaction. Each receiver gets `F_FILESAVE_QUIET` and re-enters the same
-  central seam; the sender's historical return does not claim aggregate save
-  success.
-- `F_FILE_REOPEN*` and `CAutoReloadAgent` remain legacy reload routes until a
-  production backend can stage/apply/finalize or roll back native state. Do not
-  route them to a typed Revert that can only return `Unsupported`, because that
-  would silently remove an existing operation. When the backend lands, translate
-  every encoding variant and no-confirm flag here and remove the direct reload
-  route in the same verified change.
+- Workbench `workbench.action.files.saveAll` (including the `F_FILESAVEALL`
+  menu alias) snapshots the current merged tab group. Independent windows
+  save only their own document. A receiver checks the target process and
+  group again after any modal dialog. Clean inputs are skipped, dirty
+  Untitled inputs use Save As, and the first cancellation or failure stops
+  further saves. Previously completed writes are retained. The direct
+  legacy macro and tray operations keep their historical quiet overwrite
+  semantics. See `WorkbenchSaveAll.*` and `EditorWorkingCopyCoordinator.*`.
+- The backing document can become modified before Editor Core observes the
+  change. Publish that transition before Save's clean-document check, using
+  the current model revision. A retained writable input behind a readonly
+  SENP tab must never be saved using the readonly input's identity.
+- `F_FILE_REOPEN*` keeps the decoder selected by the command and the macro's
+  no-confirm flag. Confirm a dirty reload in the commander before staging.
+  `CAutoReloadAgent` owns its own update prompt. Both enter the same typed
+  Revert transaction via `ReloadCurrentFile` and `ReopenWorkingCopy` (#451).
+  Legacy open hooks are specific to reopen. The palette's Revert File command
+  uses the loaded encoding and needs no legacy function code or prompt.
 
 ## Adding or Changing Commands
 

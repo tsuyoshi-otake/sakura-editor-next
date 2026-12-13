@@ -238,6 +238,28 @@ TEST(MarkdownRemoteImageFetcher, FetchesOneBoundedAnonymousImageResponse)
 	}
 }
 
+TEST(MarkdownRemoteImageFetcher, RemoteWorkspaceNeverUsesWindowsLoopbackOrImplicitRedirects)
+{
+	FakeRequestService service;
+	const auto fetch = [&](std::wstring_view url) {
+		return FetchStrictHttpsImage(service, platform::request::EProxySupport::Fallback, url,
+			nullptr, ImageDocumentOrigin::RemoteWorkspace);
+	};
+	for (const auto* url : { L"https://localhost:3000/a", L"https://LoCalHost./a",
+		L"https://preview.localhost/a", L"https://127.0.0.1/a", L"https://[::1]:3000/a",
+		L"https://127.1/a", L"https://2130706433/a", L"https://%6cocalhost/a" })
+		EXPECT_EQ(ERemoteImageFetchOutcome::InvalidUrl, fetch(url).outcome);
+	EXPECT_EQ(0, service.executeCount);
+	const auto* image = L"https://cdn.example.test:443/logo.png";
+	service.result = Response(200, L"image/png", image);
+	EXPECT_TRUE(fetch(image));
+	EXPECT_FALSE(service.lastRequest.allowRedirects);
+	service.result = Response(302, L"image/png", image);
+	EXPECT_EQ(ERemoteImageFetchOutcome::HttpStatusRejected, fetch(image).outcome);
+	service.result = Response(200, L"image/png", L"https://localhost/image.png");
+	EXPECT_EQ(ERemoteImageFetchOutcome::InvalidUrl, fetch(image).outcome);
+}
+
 TEST(MarkdownRemoteImageFetcher, RejectsEveryUnsafeTerminalResponse)
 {
 	FakeRequestService service;

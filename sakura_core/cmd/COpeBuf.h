@@ -50,8 +50,13 @@ public:
 
 	//操作
 	void ClearAll();							//!< 全要素のクリア
+	//! Retain all undo/redo blocks and both positions in an empty buffer until commit.
+	void SwapRevertHistory( COpeBuf& staged ) noexcept;
 	bool AppendOpeBlk( COpeBlk* pcOpeBlk );		//!< 操作ブロックの追加
 	void SetNoModified();						//!< 現在位置で無変更な状態になったことを通知
+	//! The old saved position no longer represents the external resource.
+	//! Keep all history, but no undo/redo position can claim a clean buffer.
+	void InvalidateNoModified() noexcept { m_nNoModifiedIndex = -1; }
 
 	//使用
 	COpeBlk* DoUndo( bool* pbModified );		//!< 現在のUndo対象の操作ブロックを返す

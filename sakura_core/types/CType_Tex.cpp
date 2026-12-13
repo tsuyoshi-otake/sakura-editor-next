@@ -23,7 +23,7 @@ void CType_Tex::InitTypeConfigImp(STypeConfig* pType)
 {
 	//名前と拡張子
 	wcscpy( pType->m_szTypeName, L"TeX" );
-	wcscpy( pType->m_szTypeExts, L"tex,ltx,sty,bib,log,blg,aux,bbl,toc,lof,lot,idx,ind,glo" );
+	wcscpy( pType->m_szTypeExts, L"tex,ltx,latex,sty,bib,log,blg,aux,bbl,toc,lof,lot,idx,ind,glo" );
 
 	//設定
 	pType->m_cLineComment.CopyTo( 0, L"%", -1 );				/* 行コメントデリミタ */
@@ -96,16 +96,13 @@ public:
 
 			\begin{slide}{slide_title} なら、slide_title をタイトルにするということ。
 			*/
-			if (0 == wcsncmp(L"begin", pTag, pTagEnd - pTag)) {
-				if (const wchar_t* pSlide = wcsstr(pTagEnd, L"{slide}")) {
-					pTitle = wmemchr(pSlide + 7, L'{', pLineEnd - pSlide);
-					pTitle = pTitle ? pTitle + 1 : pLineEnd;
-					pTitleEnd = wmemchr(pTitle, L'}', pLineEnd - pTitle);
-					pTitleEnd = pTitleEnd ? pTitleEnd : pLineEnd;
-					if (pTitle < pTitleEnd) {
-						depth = 0;
-					}
-				}
+			if (pTagEnd - pTag == 5 && wmemcmp(L"begin", pTag, 5) == 0
+				&& pTitleEnd - pTitle == 5 && wmemcmp(L"slide", pTitle, 5) == 0) {
+				const auto* start = std::find(pTitleEnd + 1, pLineEnd, L'{');
+				if (start == pLineEnd) return pTitleEnd;
+				pTitle = start + 1;
+				pTitleEnd = std::find(pTitle, pLineEnd, L'}');
+				if (pTitle < pTitleEnd && pTitleEnd != pLineEnd) depth = 0;
 			}
 		}
 		if (depth < 0) {
@@ -207,11 +204,11 @@ public:
 	{
 		const CLogicInt nLineCount = refDocLineMgr.GetLineCount();
 		for (CLogicInt nLineLen, nLineNumber = CLogicInt(0); nLineNumber < nLineCount; ++nLineNumber) {
-			const wchar_t* const pLine = refDocLineMgr.GetLine(nLineNumber)->GetDocLineStrWithEOL(&nLineLen);
-			const wchar_t* const pLineEnd = pLine + nLineLen;
-			if (! pLine) { // [EOF] のみの行。
+			const auto* pLine = CDocLine::GetDocLineStrWithEOL_Safe(refDocLineMgr.GetLine(nLineNumber), &nLineLen);
+			if (!pLine) { // [EOF] のみの行。
 				break;
 			}
+			const auto* pLineEnd = pLine + nLineLen;
 
 			const wchar_t *pTag      = nullptr; // \section{dddd} または \section*{dddd} の、s を指すポインタ。
 			const wchar_t *pTagEnd   = nullptr; // \section{dddd} または \section*{dddd} の、{ を指すポインタ。

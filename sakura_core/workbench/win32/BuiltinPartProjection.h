@@ -61,6 +61,9 @@ enum class BuiltinActiveSurface : std::uint8_t {
 	Terminal,
 	Problems,
 	Output,
+	RunAndDebug,
+	DebugConsole,
+	Ports,
 };
 
 //! HWND-free active logical surfaces for the native shell.

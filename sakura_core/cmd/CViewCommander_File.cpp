@@ -48,7 +48,7 @@
 #include "config/app_constants.h"
 
 /* 新規作成 */
-void CViewCommander::Command_FILENEW( void )
+bool CViewCommander::Command_FILENEW( void )
 {
 	/* 新たな編集ウィンドウを起動 */
 	SLoadInfo sLoadInfo;
@@ -56,8 +56,8 @@ void CViewCommander::Command_FILENEW( void )
 	sLoadInfo.eCharCode = CODE_NONE;
 	sLoadInfo.bViewMode = false;
 	std::wstring curDir = CSakuraEnvironment::GetDlgInitialDir();
-	CControlTray::OpenNewEditor( G_AppInstance(), m_pCommanderView->GetHwnd(), sLoadInfo, nullptr, false, curDir.c_str(), false );
-	return;
+	return CControlTray::OpenNewEditor( G_AppInstance(), m_pCommanderView->GetHwnd(), sLoadInfo,
+		L"-NEWUNTITLED", false, curDir.c_str(), false );
 }
 
 /* 新規作成（新しいウインドウで開く） */
@@ -83,14 +83,17 @@ void CViewCommander::Command_FILENEW_NEWWINDOW( void )
 	@date 2003.03.30 genta 「閉じて開く」から利用するために引数追加
 	@date 2004.10.09 genta 実装をCEditDocへ移動
 */
-void CViewCommander::Command_FILEOPEN( const WCHAR* filename, ECodeType nCharCode, bool bViewMode, const WCHAR* defaultName )
+CViewCommander::FileOpenResult CViewCommander::Command_FILEOPEN( const WCHAR* filename, ECodeType nCharCode, bool bViewMode, const WCHAR* defaultName )
 {
+	// CFilePath has a fixed capacity. Never open a truncated explicit path.
+	if (filename && wcslen(filename) >= _MAX_PATH) return FileOpenResult::Failed;
 	if( !IsValidCodeType(nCharCode) && nCharCode != CODE_AUTODETECT ){
 		nCharCode = CODE_AUTODETECT;
 	}
 	//ロード情報
 	SLoadInfo sLoadInfo(filename?filename:L"", nCharCode, bViewMode);
 	std::vector<std::wstring> files;
+	bool allDelegated = true;
 
 	//必要であれば「ファイルを開く」ダイアログ
 	if(!sLoadInfo.cFilePath.IsValidPath()){
@@ -118,7 +121,8 @@ void CViewCommander::Command_FILEOPEN( const WCHAR* filename, ECodeType nCharCod
 			&sLoadInfo,							//[out] ロード情報受け取り
 			files								//[out] ファイル名
 		);
-		if(!bDlgResult)return;
+		if (!bDlgResult) return FileOpenResult::Cancelled;
+		if (files.empty()) return FileOpenResult::Failed;
 
 		for(size_t i = 0; i < files.size(); i++ ){
 			if (files[i].length() >= _MAX_PATH){
@@ -127,7 +131,7 @@ void CViewCommander::Command_FILEOPEN( const WCHAR* filename, ECodeType nCharCod
 					LS(STR_ERR_FILEPATH_TOO_LONG),
 					files[i].c_str()
 				);
-				return;
+				return FileOpenResult::Failed;
 			}
 		}
 		sLoadInfo.cFilePath = files[0].c_str();
@@ -136,18 +140,22 @@ void CViewCommander::Command_FILEOPEN( const WCHAR* filename, ECodeType nCharCod
 		for( int i = 1; i < nSize; i++ ){
 			SLoadInfo sFilesLoadInfo = sLoadInfo;
 			sFilesLoadInfo.cFilePath = files[i].c_str();
-			CControlTray::OpenNewEditor(
+			if (!CControlTray::OpenNewEditor(
 				G_AppInstance(),
 				CEditWnd::getInstance()->GetHwnd(),
 				sFilesLoadInfo,
 				nullptr,
 				true
-			);
+			)) allDelegated = false;
 		}
 	}
 
 	//開く
-	GetDocument()->m_cDocFileOperation.FileLoad( &sLoadInfo );
+	// FileLoad reports local completion only. Activation and hand-off both
+	// interrupt the local load, but a failed child launch must remain visible.
+	const bool loaded = GetDocument()->m_cDocFileOperation.FileLoad( &sLoadInfo );
+	return allDelegated && (loaded || sLoadInfo.bOpened || sLoadInfo.bDelegated)
+		? FileOpenResult::Succeeded : FileOpenResult::Failed;
 }
 
 /*! 上書き保存
@@ -236,12 +244,14 @@ void CViewCommander::Command_FILECLOSE_OPEN( LPCWSTR filename, ECodeType nCharCo
 }
 
 //! ファイルの再オープン
-void CViewCommander::Command_FILE_REOPEN(
+bool CViewCommander::Command_FILE_REOPEN(
 	ECodeType	nCharCode,	//!< [in] 開き直す際の文字コード
 	bool		bNoConfirm	//!< [in] ファイルが更新された場合に確認を行わ「ない」かどうか。true:確認しない false:確認する
 )
 {
 	CEditDoc* pcDoc = GetDocument();
+	const auto revision = pcDoc->m_cDocLineMgr.GetTextRevision();
+	const std::wstring path = pcDoc->m_cDocFile.GetFilePath();
 	if( !bNoConfirm && fexist(pcDoc->m_cDocFile.GetFilePath()) && pcDoc->m_cDocEditor.IsModified() ){
 		int nDlgResult = MYMESSAGEBOX(
 			m_pCommanderView->GetHwnd(),
@@ -250,15 +260,10 @@ void CViewCommander::Command_FILE_REOPEN(
 			LS(STR_ERR_CEDITVIEW_CMD29),
 			pcDoc->m_cDocFile.GetFilePath()
 		);
-		if( IDOK == nDlgResult ){
-			//継続。下へ進む
-		}else{
-			return; //中断
-		}
+		if (nDlgResult != IDOK || revision != pcDoc->m_cDocLineMgr.GetTextRevision() ||
+			path != pcDoc->m_cDocFile.GetFilePath()) return false;
 	}
-
-	// 同一ファイルの再オープン
-	pcDoc->m_cDocFileOperation.ReloadCurrentFile( nCharCode );
+	return pcDoc->m_cDocFileOperation.ReloadCurrentFile(nCharCode);
 }
 
 /* 印刷 */

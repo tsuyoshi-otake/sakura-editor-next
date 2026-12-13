@@ -9,6 +9,7 @@
 #include "workbench/IWorkbenchTool.h"
 #include "workbench/decorations/FileDecorationModel.h"
 #include "workbench/rendering/FrameNativeSurfacePayloadAdapter.h"
+#include "remote/files/RemoteFiles.h"
 
 #include <Windows.h>
 
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -114,14 +116,43 @@ enum class ExplorerEditorActivationAction : unsigned char {
 	OpenNewEditor,
 };
 
+//! Ordered workspace entry. Only the absolute local path carries resource identity.
+struct ExplorerWorkspaceFolder {
+	std::wstring path;
+	std::wstring displayName;
+	[[nodiscard]] bool operator==(const ExplorerWorkspaceFolder&) const noexcept = default;
+};
+
+//! UI-thread callbacks bound to exactly one RemoteFiles connection. List may
+//! complete inline on rejection. Completion after cancellation is harmless.
+struct ExplorerRemoteOperations {
+	std::function<remote::RemoteFiles::Id(std::wstring, std::optional<remote::RemoteCursor>,
+		remote::RemoteFiles::PageCallback)> list;
+	std::function<void(remote::RemoteFiles::Id)> cancel;
+	std::function<void(std::vector<std::wstring>, remote::RemoteFiles::WatchCallback)> watch;
+	//! Create one exact, workspace-relative Linux path exclusively. A file
+	//! must use Write(nullopt) with empty content. A directory uses Mkdir.
+	std::function<remote::RemoteFiles::Id(std::wstring path, bool directory,
+		remote::RemoteFiles::MetadataCallback)> create;
+	//! Revalidate the exact listing version against this session. Rename
+	//! never replaces another entry. Remove is permanent and non-recursive.
+	std::function<remote::RemoteFiles::Id(std::wstring path, std::wstring newPath,
+		remote::RemoteVersion expected, remote::RemoteFiles::MetadataCallback)> rename;
+	std::function<remote::RemoteFiles::Id(std::wstring path, remote::RemoteVersion expected,
+		remote::RemoteFiles::ResultCallback)> remove;
+	//! Host confirmations may pump messages. Check editor conflicts again
+	//! at submission. An absent confirmation disables that operation.
+	std::function<bool(std::wstring_view path)> confirmRemove;
+	std::function<bool(std::wstring_view path, std::wstring_view newPath)> confirmRename;
+	std::function<void(remote::RemoteFiles::ResultCallback)> inspectUnconfirmed;
+};
+
 //! The empty Explorer welcome variants exposed by VS Code's ViewWelcome.
 enum class ExplorerWelcomeState : unsigned char {
 	NoFolder,
 	NoFolderWithEditors,
 	EmptyWorkspace,
-	//! A workspace has real folders, but this native projection has no multi-root
-	//! tree model. Keep the unsupported boundary explicit rather than claiming no
-	//! folder is open.
+	//! A workspace has folders that the local file provider cannot project.
 	WorkspaceWithFoldersUnsupported,
 };
 
@@ -198,7 +229,8 @@ struct ExplorerEditorActivationPlan final {
 //! Left workbench Explorer backed by a Win32 TreeView with native scrollbars
 //! suppressed and a VS Code-shaped overlay vertical scrollbar owned here.
 //!
-//! SetRoot only adds a root item. Child directories are enumerated on the one worker
+//! SetRoot shows a folder's children. SetWorkspaceFolders shows explicit root rows.
+//! Child directories are enumerated on the one worker
 //! thread when their item is expanded; refreshes restore expansion by filesystem path,
 //! files activate on single click or Enter, and reparse points are displayed as leaves.
 class CExplorerTool final : public IWorkbenchTool {
@@ -234,7 +266,20 @@ public:
 
 	//! Replaces the sole, window-local root. The same path is a no-op; an empty value clears the tree.
 	void SetRoot(std::wstring root);
+	//! Multiple roots have no implicit target. GetRoot returns empty in that mode.
+	void SetWorkspaceFolders(std::vector<ExplorerWorkspaceFolder> folders, std::wstring workspaceName = {});
+	//! Projects one Linux workspace. Local roots remain suspended until ClearRemoteRoot.
+	//! Activation paths are case-sensitive, slash-separated, workspace-relative names.
+	void SetRemoteRoot(std::wstring displayName, std::uint64_t epoch,
+		ExplorerRemoteOperations operations, FileActivationCallback activate);
+	void ClearRemoteRoot();
+	[[nodiscard]] bool IsRemote() const noexcept;
+	//! Follow the active Linux file without activating it or moving keyboard
+	//! focus. Superseded by user navigation or a replacement projection.
+	void RevealRemoteFile(std::uint64_t epoch, std::wstring_view path);
 	[[nodiscard]] const std::wstring& GetRoot() const noexcept;
+	[[nodiscard]] bool IsWorkspaceFolder(std::wstring_view path) const;
+	[[nodiscard]] std::wstring RelativePathLabel(std::wstring_view path) const;
 	//! Applies the Files ViewPane disclosure state. Project activation expands
 	//! the pane once; subsequent user-owned header clicks remain authoritative.
 	void SetFilesPaneExpanded(bool expanded);

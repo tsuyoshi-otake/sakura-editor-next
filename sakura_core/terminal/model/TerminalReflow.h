@@ -41,6 +41,8 @@ struct TerminalReflowLineMap final {
 // column count, plus the row/position maps the callers need.
 struct TerminalReflowRegionMap final {
 	std::size_t oldRowCount{};
+	// Coordinates count all output rows, even the prefix evicted during reflow.
+	std::size_t outputRowCount{};
 	std::vector<std::size_t> oldRowLine;         // per old row: its line index
 	std::vector<std::size_t> oldRowStreamBegin;  // per old row: first stream cell
 	std::vector<std::size_t> oldRowStreamLen;    // per old row: contributed cells
@@ -52,12 +54,14 @@ struct TerminalReflowRegionMap final {
 // is set the region's last row continues into the next region (the newest
 // history line continues on screen row 0), so the last output row of the
 // last line keeps `wrapped`.  `padAttributes` fills the trailing cells the
-// resize's blank padding used to carry.
+// resize's blank padding used to carry. A history limit keeps only the
+// newest compact rows. nullopt emits the complete mutable screen.
 [[nodiscard]] TerminalReflowRegionMap ReflowTerminalRows(
 	std::deque<TerminalRow> rows,
 	std::size_t newColumns,
 	const TerminalAttributes& padAttributes,
-	bool openEnd );
+	bool openEnd,
+	std::optional<std::size_t> historyLimit );
 
 // Maps (oldRow, oldColumn) to (newRowInRegion, newColumn) by the cell
 // offset inside its logical line (R3).  Returns false when the old row was
@@ -82,23 +86,23 @@ struct TerminalReflowRegionMap final {
 struct TerminalReflowLayout final {
 	TerminalReflowRegionMap history;
 	TerminalReflowRegionMap screen;
-	std::size_t oldHistoryRowCount{};
-	// Per reflowed screen row: the global row (scrollback + screen index
-	// space) it landed on, or npos when the row was dropped.
-	std::vector<std::size_t> screenNewRowGlobal;
-	// Rows evicted from the scrollback front after the region globals were
-	// assigned (limit enforcement); every global shifts down by this many.
+	// Each step owns its destination width, even if more resizes have
+	// happened by the time the pane consumes this layout.
+	std::size_t columns{};
+	// In [reflowed history | reflowed screen], moving the top screen rows
+	// to history preserves order. Only a prefix and a suffix can be lost.
+	std::size_t screenStart{};
 	std::size_t globalShift{};
-	static constexpr std::size_t npos = static_cast<std::size_t>(-1);
+	std::size_t retainedRows{}; // before any new blank padding
 
 	// Maps an old (global row, column) to the new (global row, column) by
 	// cell offset.  `boundary` selects half-open boundary semantics for
-	// selection ends; false is a cell position (cursor).  Returns false
-	// when the position's content is gone.
+	// selection ends; false is a cell position (cursor). Returns false
+	// for discarded content and writes the nearest retained edge so a
+	// partially discarded selection can be clipped without reversing it.
 	[[nodiscard]] bool MapPoint(
 		std::size_t oldGlobalRow,
 		std::size_t column,
-		std::size_t newColumns,
 		std::size_t& newGlobalRow,
 		std::size_t& newColumn,
 		bool boundary = false ) const noexcept;

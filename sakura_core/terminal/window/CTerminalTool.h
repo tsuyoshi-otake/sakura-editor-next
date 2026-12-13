@@ -11,6 +11,7 @@
 #include "TerminalTabPresentation.h"
 #include "terminal/window/TerminalAgentPresence.h"
 #include "terminal/window/TerminalGroupLayout.h"
+#include "terminal/window/TerminalLink.h"
 #include "workbench/IWorkbenchTool.h"
 #include "theme/CThemeService.h"
 #include "terminal/window/TerminalPaneLayout.h"
@@ -24,6 +25,11 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace remote {
+struct RemoteSessionSnapshot;
+struct RemoteTerminalStatus;
+}
 
 namespace terminal {
 
@@ -42,6 +48,9 @@ struct TerminalPanelActions {
 	//! Executes a stable workbench command ID (`workbench.action.tasks.*`) for the
 	//! Terminal menu's task entries. Empty means the host has no command surface.
 	std::function<void(std::string_view)> runCommand;
+	//! Optional host confirmation for sending already published remote paths.
+	//! With no override the native Yes/No prompt defaults to No.
+	std::function<bool(std::wstring_view)> confirmRemotePaste;
 };
 
 enum class TerminalWorkspaceResetOutcome : std::uint8_t {
@@ -207,6 +216,24 @@ public:
 	void DetachNativeFrameRuntime() noexcept;
 
 	void SetWorkingDirectory( std::wstring workingDirectory );
+	//! A Linux PTY belongs to one verified connection epoch. A disconnected
+	//! remote panel stays offline until an explicit bind or leave-remote.
+	//! The optional backend factories are used by isolated runtime fixtures.
+	using RemoteBackendFactory = std::function<std::unique_ptr<ITerminalBackend>(
+		const remote::RemoteSessionSnapshot&, std::shared_ptr<remote::RemoteTerminalStatus>)>;
+	[[nodiscard]] bool BindRemoteWorkspace( const remote::RemoteSessionSnapshot& connected,
+		RemoteBackendFactory factory = {}, RemoteBackendFactory taskFactory = {} );
+	//! Only a verified, current connection may supply the task service's
+	//! runtime. Instance IDs are scoped to this runtime and connection epoch.
+	[[nodiscard]] std::shared_ptr<CTerminalRuntimeService> RemoteTaskRuntime( std::uint64_t epoch ) const;
+	[[nodiscard]] std::optional<std::uint64_t> AttachRemoteTaskTerminal( std::uint64_t epoch,
+		TerminalInstanceId instanceId, std::wstring_view label, bool reveal,
+		bool closeOnExit = false, bool revealOnFailure = false );
+	void DisconnectRemoteWorkspace();
+	void ReturnToLocalWorkspace();
+	//! Resolves an explicit live remote IPv4 loopback forwarding lease in
+	//! the current window. This callback must never start a tunnel.
+	void SetRemotePortResolver( TerminalRemotePortResolver resolve );
 	//! Switches the terminal projection between process-local workspace slots
 	//! keyed by WorkspaceContextSnapshot::workspaceIdentityKey. Live runtime
 	//! instances are detached and reattached by typed coordinates; a failed
@@ -231,6 +258,11 @@ public:
 	//! moving keyboard focus. Used when a persisted-visible panel is restored.
 	[[nodiscard]] bool EnsureSessionStarted();
 	[[nodiscard]] std::optional<std::uint64_t> AddTerminal();
+	//! Project an existing run. The caller reveals the panel only after this
+	//! succeeds, so activating a first task never launches an interactive shell.
+	[[nodiscard]] std::optional<std::uint64_t> AttachTaskTerminal( TerminalInstanceId instanceId,
+		std::wstring_view label, bool reveal, bool closeOnExit = false, bool revealOnFailure = false );
+	void SetTaskFailureRevealSink( std::function<void()> sink );
 	//! VS Code's createTerminal({ cwd }) + sendText: opens a new terminal group
 	//! started in `workingDirectory` (the default directory when empty) and
 	//! queues `input` to its shell. nullopt when no terminal was created or its

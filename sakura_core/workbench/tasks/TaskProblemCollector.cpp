@@ -16,6 +16,7 @@
 #include <limits>
 #include <mutex>
 #include <span>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -132,6 +133,117 @@ const char* MarkerOperationStatusName(const problems::EMarkerOperationStatus sta
 	return lines;
 }
 
+//! One parser per Linux PTY. Chunks can end inside UTF-8, CRLF, a colour
+//! sequence or an OSC hyperlink. Never publish control-string payloads.
+class RemoteTaskText final {
+public:
+	std::string Feed(std::span<const std::uint8_t> bytes, bool final)
+	{
+		if (!bytes.empty()) m_pending.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+		std::size_t length = m_pending.size();
+		if (!final && length) {
+			auto lead = length - 1;
+			while (lead && length - lead < 4 && (m_pending[lead] & 0xc0) == 0x80) --lead;
+			const auto first = static_cast<unsigned char>(m_pending[lead]);
+			const auto expected = first >= 0xf0 ? 4U : first >= 0xe0 ? 3U : first >= 0xc2 ? 2U : 1U;
+			if (length - lead < expected) length = lead;
+		}
+		if (!length) return {};
+		std::wstring decoded(length, L'\0');
+		const int size = static_cast<int>(length);
+		int count = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, m_pending.data(), size, decoded.data(), size);
+		if (!count) {
+			// Replacement characters are acceptable for display, never for a
+			// file identity. The collector will decline this run's markers.
+			invalidUtf8 = true;
+			count = ::MultiByteToWideChar(CP_UTF8, 0, m_pending.data(), size, decoded.data(), size);
+		}
+		m_pending.erase(0, length);
+		std::size_t written = 0;
+		for (int i = 0; i < count; ++i) {
+			const auto c = decoded[i];
+			if (m_escape == State::String || m_escape == State::StringEscape) {
+				const bool end = c == L'\a' || c == 0x9c || (m_escape == State::StringEscape && c == L'\\');
+				m_escape = end ? State::Text : c == 0x1b ? State::StringEscape : State::String;
+				continue;
+			}
+			if (c == 0x1b) { m_escape = State::Escape; continue; }
+			if (c == 0x9b) { m_escape = State::Csi; continue; }
+			if (c == 0x9d || c == 0x90 || c == 0x98 || c == 0x9e || c == 0x9f) {
+				m_escape = State::String;
+				continue;
+			}
+			if (c == L'\r' || c == L'\n') {
+				m_escape = State::Text;
+				if (c == L'\r' || !m_return) decoded[written++] = L'\n';
+				m_return = c == L'\r';
+				continue;
+			}
+			if (m_escape == State::Escape) {
+				if (c == L'[') m_escape = State::Csi;
+				else if (c == L']' || c == L'P' || c == L'X' || c == L'^' || c == L'_') m_escape = State::String;
+				else if (c >= 0x30) m_escape = State::Text;
+				continue;
+			}
+			if (m_escape == State::Csi) {
+				if (c >= 0x40 && c <= 0x7e) m_escape = State::Text;
+				continue;
+			}
+			if ((c < 0x20 && c != L'\t') || (c >= 0x7f && c <= 0x9f)) continue;
+			m_return = false;
+			decoded[written++] = c;
+		}
+		return ToUtf8(std::wstring_view(decoded).substr(0, written));
+	}
+
+	bool invalidUtf8 = false;
+
+private:
+	enum class State { Text, Escape, Csi, String, StringEscape };
+	State m_escape = State::Text;
+	std::string m_pending;
+	bool m_return = false;
+};
+
+//! Split a decoded stream on UTF-8 boundaries within OutputService's payload
+//! limit. Do not insert line breaks at chunk boundaries.
+bool AppendRemoteText(output::IOutputService& service, std::string_view text)
+{
+	while (!text.empty()) {
+		auto size = (std::min)(text.size(), output::OutputServiceLimits{}.maximumPayloadBytes);
+		while (size && size < text.size() && (text[size] & 0xc0) == 0x80) --size;
+		if (!size) return false;
+		output::OutputTextMutationRequest request;
+		request.operation.operationId = NextOutputOperationId();
+		request.owner = { std::string(kTasksOutputOwnerId), kTasksOutputOwnerGeneration };
+		request.channelId = kTasksOutputChannelId;
+		request.text.assign(text.substr(0, size));
+		if (!service.AppendOutput(request).Succeeded()) return false;
+		text.remove_prefix(size);
+	}
+	return true;
+}
+
+std::string RemoteLogField(std::wstring_view value)
+{
+	const auto bytes = ToUtf8(value.substr(0, 1024));
+	RemoteTaskText cleaner;
+	auto result = cleaner.Feed({ reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size() }, true);
+	std::replace(result.begin(), result.end(), '\n', ' ');
+	return result;
+}
+
+std::string RemoteRunResult(ETaskExecutionRunState state, std::uint32_t exitCode)
+{
+	switch (state) {
+	case ETaskExecutionRunState::Exited: return "exited with code " + std::to_string(exitCode);
+	case ETaskExecutionRunState::Failed: return "failed";
+	case ETaskExecutionRunState::Cancelled: return "cancelled";
+	case ETaskExecutionRunState::Closed: return "closed";
+	default: return "invalid terminal state";
+	}
+}
+
 /*!
 	@brief One task run's output -> matcher -> markers pipeline.
 
@@ -144,6 +256,7 @@ const char* MarkerOperationStatusName(const problems::EMarkerOperationStatus sta
 class CTaskProblemCollector final : public ITaskRunObserver {
 public:
 	CTaskProblemCollector(
+		std::uint64_t runId,
 		TaskConfigurationDefinition definition,
 		std::vector<ProblemMatcherDefinition> matchers,
 		problems::MarkerService& markers,
@@ -157,6 +270,11 @@ public:
 		, m_workspaceRoot(DeriveTaskWorkspaceRootUri(m_definition))
 		, m_collectionId(SanitizeStableId("task." + ToUtf8(m_definition.label)))
 	{
+		if (m_workspaceRoot && m_workspaceRoot->Scheme() == L"vscode-remote") {
+			m_remote.emplace();
+			m_runId = runId;
+			m_outputFailed = !EnsureTasksOutputChannel(m_output).Succeeded();
+		}
 		// Generations are minted at run start, not terminal delivery: a stale
 		// run whose terminal callback lands after a newer run must still fence
 		// below the newer run's generation. Matchers sharing an owner mint
@@ -175,24 +293,39 @@ public:
 	void OnOutput(const std::span<const std::uint8_t> bytes) noexcept override
 	{
 		try {
-			const std::lock_guard lock(m_mutex);
+			std::unique_lock lock(m_mutex);
 			if (m_terminalSeen) return;
-			const auto remaining = kMaximumCapturedOutputBytes - m_buffer.size();
-			if (bytes.size() <= remaining) {
-				m_buffer.insert(m_buffer.end(), bytes.begin(), bytes.end());
+			const auto count = (std::min)(bytes.size(), kMaximumCapturedOutputBytes - m_captured);
+			if (count != bytes.size()) m_truncated = true;
+			if (!count) return;
+			m_captured += count;
+			const auto accepted = bytes.first(count);
+			if (!m_remote) {
+				m_buffer.insert(m_buffer.end(), accepted.begin(), accepted.end());
 				return;
 			}
-			if (remaining != 0) m_buffer.insert(m_buffer.end(), bytes.begin(), bytes.begin() + remaining);
+			const auto decoded = m_remote->Feed(accepted, false);
+			if (!m_matchers.empty() && !m_remote->invalidUtf8) {
+				m_buffer.insert(m_buffer.end(), decoded.begin(), decoded.end());
+			}
+			m_pendingText += decoded;
+			if (m_pendingText.size() < 16 * 1024 && decoded.find('\n') == std::string::npos) return;
+			std::string text;
+			text.swap(m_pendingText);
+			m_needsNewline = text.back() != '\n';
+			lock.unlock();
+			if (!m_outputFailed && !AppendRemoteText(m_output, text)) m_outputFailed = true;
+		}
+		catch (...) {
+			const std::lock_guard lock(m_mutex);
 			m_truncated = true;
 		}
-		catch (...) { m_truncated = true; }
 	}
 
 	void OnTerminal(
-		const ETaskExecutionRunState /*terminalState*/, std::uint32_t /*exitCode*/,
-		const std::wstring& /*diagnostic*/) noexcept override
+		const ETaskExecutionRunState terminalState, std::uint32_t exitCode,
+		const std::wstring& diagnostic) noexcept override
 	{
-		std::vector<std::string> lines;
 		bool truncated = false;
 		{
 			const std::lock_guard lock(m_mutex);
@@ -200,15 +333,43 @@ public:
 			m_terminalSeen = true;
 			truncated = m_truncated;
 		}
-		try { lines = SplitOutputLines(m_buffer); }
+		try {
+			if (m_remote) {
+				m_pendingText += m_remote->Feed({}, true);
+				if (!m_pendingText.empty()) m_needsNewline = m_pendingText.back() != '\n';
+				if (m_needsNewline) m_pendingText.push_back('\n');
+				if (m_outputFailed || !AppendRemoteText(m_output, m_pendingText)) {
+					ReportFailure("remote output delivery failed");
+				}
+				std::string summary = "task #" + std::to_string(m_runId) + " '" +
+					RemoteLogField(m_definition.label) + "': " + RemoteRunResult(terminalState, exitCode);
+				if (!diagnostic.empty()) summary += " " + RemoteLogField(diagnostic);
+				(void)AppendTasksOutputLine(m_output, summary);
+			}
+			if (truncated) {
+				ReportFailure("output capture was truncated; reported problems may be incomplete");
+				if (m_remote) return;
+			}
+			if (m_matchers.empty()) return;
+			if (m_remote && m_remote->invalidUtf8) {
+				ReportFailure("problem matcher failed: InvalidUtf8Line");
+				return;
+			}
+			if (m_remote && std::count(m_buffer.begin(), m_buffer.end(), '\n')
+					> static_cast<std::ptrdiff_t>(ProblemMatcherEngineLimits{}.maximumLines)) {
+				ReportFailure("problem matcher failed: MaximumLinesExceeded");
+				return;
+			}
+			ApplyMatchers(SplitOutputLines(m_buffer));
+		}
 		catch (...) {
 			ReportFailure("output capture could not be materialized");
-			return;
 		}
-		if (truncated) {
-			ReportFailure("output capture was truncated; reported problems may be incomplete");
-		}
+	}
 
+private:
+	void ApplyMatchers(const std::vector<std::string>& lines)
+	{
 		std::map<std::string, std::vector<const ProblemMatcherDefinition*>> byOwner;
 		for (const auto& matcher : m_matchers) {
 			auto ownerId = ToUtf8(matcher.owner);
@@ -224,7 +385,6 @@ public:
 		}
 	}
 
-private:
 	void ApplyOwner(
 		const std::string& ownerId,
 		const std::uint64_t generation,
@@ -236,8 +396,10 @@ private:
 			// removes this owner's previous collections entirely, which is
 			// upstream's changeOne/remove pair for resources the rerun no
 			// longer reports, and a stale generation can never write back.
+			if (m_remote && !m_generations->IsCurrent(ownerId, generation)) return;
 			const auto previous = m_generations->Resources(ownerId);
 			std::vector<platform::uri::Uri> delivered;
+			std::unordered_set<std::wstring> deliveredKeys;
 			std::size_t failures = 0;
 			for (const auto* matcher : matchers) {
 				ProblemMatcherRunContext context;
@@ -252,16 +414,14 @@ private:
 					continue;
 				}
 				for (const auto& request : outcome.replacements) {
+					if (m_remote && !m_generations->IsCurrent(ownerId, generation)) return;
 					const auto result = m_markers.Replace(request);
 					if (!result.Succeeded()) {
 						ReportFailure("marker replacement failed: "
 							+ std::string(MarkerOperationStatusName(result.status)));
 						continue;
 					}
-					if (std::ranges::none_of(delivered, [&request](const auto& uri) {
-						return platform::uri::UriIdentityService::MakeComparisonKey(uri)
-							== platform::uri::UriIdentityService::MakeComparisonKey(request.resource);
-					})) {
+					if (deliveredKeys.insert(problems::MarkerService::ResourceKey(request.resource)).second) {
 						delivered.push_back(request.resource);
 					}
 				}
@@ -274,17 +434,9 @@ private:
 			// delivered but this run did not get an explicit empty replace.
 			// The first such call is also what adopts the new generation for a
 			// zero-match run, which is what clears the prior markers.
-			const auto deliveredKeys = [&delivered] {
-				std::vector<std::wstring> keys;
-				keys.reserve(delivered.size());
-				for (const auto& uri : delivered) {
-					keys.push_back(platform::uri::UriIdentityService::MakeComparisonKey(uri));
-				}
-				return keys;
-			}();
 			for (const auto& uri : previous) {
-				const auto key = platform::uri::UriIdentityService::MakeComparisonKey(uri);
-				if (std::ranges::find(deliveredKeys, key) != deliveredKeys.end()) continue;
+				const auto key = problems::MarkerService::ResourceKey(uri);
+				if (deliveredKeys.contains(key)) continue;
 				const problems::ReplaceMarkersRequest remove {
 					.collection = { { ownerId, generation }, m_collectionId },
 					.resource = uri,
@@ -312,6 +464,12 @@ private:
 
 	std::mutex m_mutex;
 	std::vector<std::uint8_t> m_buffer;
+	std::size_t m_captured{};
+	std::optional<RemoteTaskText> m_remote;
+	std::string m_pendingText;
+	std::uint64_t m_runId{};
+	std::atomic<bool> m_outputFailed{};
+	bool m_needsNewline{};
 	bool m_terminalSeen{};
 	bool m_truncated{};
 	TaskConfigurationDefinition m_definition;
@@ -369,6 +527,13 @@ std::uint64_t CTaskMarkerGenerationBook::Next(const std::string_view ownerId)
 	return book.generation;
 }
 
+bool CTaskMarkerGenerationBook::IsCurrent(const std::string_view ownerId, const std::uint64_t generation) const
+{
+	const std::lock_guard lock(m_mutex);
+	const auto found = m_owners.find(ownerId);
+	return found != m_owners.end() && found->second.generation == generation;
+}
+
 std::vector<platform::uri::Uri> CTaskMarkerGenerationBook::Resources(const std::string_view ownerId) const
 {
 	const std::lock_guard lock(m_mutex);
@@ -388,6 +553,13 @@ void CTaskMarkerGenerationBook::Commit(
 std::optional<platform::uri::Uri> DeriveTaskWorkspaceRootUri(const TaskConfigurationDefinition& definition)
 {
 	if (!definition.sourceUri) return std::nullopt;
+	if (definition.sourceUri->Scheme() == L"vscode-remote"
+		|| (definition.folderUri && definition.folderUri->Scheme() == L"vscode-remote")) {
+		if (!definition.folderUri) return std::nullopt;
+		const auto artifact = ResolveRemoteTaskFile(*definition.folderUri, kTasksArtifactSuffix.substr(1));
+		if (!artifact || artifact->ToString() != definition.sourceUri->ToString()) return std::nullopt;
+		return definition.folderUri;
+	}
 	std::wstring text = definition.sourceUri->ToString();
 	if (text.size() <= kTasksArtifactSuffix.size()
 		|| text.compare(text.size() - kTasksArtifactSuffix.size(), kTasksArtifactSuffix.size(), kTasksArtifactSuffix) != 0) {
@@ -402,15 +574,25 @@ std::optional<platform::uri::Uri> DeriveTaskWorkspaceRootUri(const TaskConfigura
 TaskRunObserverFactory MakeTaskRunObserverFactory(
 	problems::MarkerService& markers,
 	output::IOutputService& output,
-	std::shared_ptr<CTaskMarkerGenerationBook> generations)
+	std::shared_ptr<CTaskMarkerGenerationBook> generations,
+	std::optional<RemoteTaskObservation> remote)
 {
-	return [&markers, &output, generations = std::move(generations)](
-		const std::uint64_t /*runId*/, const TaskConfigurationDefinition& definition) -> std::shared_ptr<ITaskRunObserver> {
-		if (definition.problemMatchers.empty()) return {};
+	return [&markers, &output, generations = std::move(generations), remote = std::move(remote)](
+		const std::uint64_t runId, const TaskConfigurationDefinition& definition) -> std::shared_ptr<ITaskRunObserver> {
+		if (!generations) return {};
+		if (remote) {
+			if (!remote->epoch || remote->epoch != definition.generation
+				|| remote->folderUri.Scheme() != L"vscode-remote") return {};
+			const auto root = DeriveTaskWorkspaceRootUri(definition);
+			if (!root || root->ToString() != remote->folderUri.ToString()) return {};
+		}
+		else if (definition.problemMatchers.empty()
+			|| (definition.sourceUri && definition.sourceUri->Scheme() == L"vscode-remote")
+			|| (definition.folderUri && definition.folderUri->Scheme() == L"vscode-remote")) return {};
 		std::vector<ProblemMatcherDefinition> matchers;
 		matchers.reserve(definition.problemMatchers.size());
 		for (const auto& name : definition.problemMatchers) {
-			const auto resolved = BuiltinProblemMatchers::Resolve(name);
+			const auto resolved = BuiltinProblemMatchers::Resolve(name, remote.has_value());
 			if (!resolved.Succeeded()) {
 				// The catalog already flags an unknown name, so Start rejects
 				// such a task before this factory ever runs. Keep the guard so
@@ -424,7 +606,7 @@ TaskRunObserverFactory MakeTaskRunObserverFactory(
 		}
 		try {
 			return std::make_shared<CTaskProblemCollector>(
-				definition, std::move(matchers), markers, output, generations);
+				runId, definition, std::move(matchers), markers, output, generations);
 		}
 		catch (...) {
 			return {};

@@ -228,6 +228,9 @@ public:
 	void Unsubscribe(MarkerSubscriptionId subscriptionId) noexcept;
 
 	[[nodiscard]] static bool IsValidStableId(std::string_view value) noexcept;
+	//! Marker producers, queries and views must agree on resource identity.
+	//! Linux authorities and drive-like path components retain their exact case.
+	[[nodiscard]] static std::wstring ResourceKey(const platform::uri::Uri& resource);
 
 private:
 	struct CollectionKey final {

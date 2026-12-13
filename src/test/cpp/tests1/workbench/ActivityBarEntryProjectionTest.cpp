@@ -45,6 +45,20 @@ TEST(ActivityBarEntryProjection, ProjectsTheRequestedSideBarLocation)
 	EXPECT_TRUE(panel.empty());
 }
 
+TEST(ActivityBarEntryProjection, DefaultPrimaryBarFollowsVSCodeNavigationOrder)
+{
+	const std::array expected{
+		layout::ids::viewContainer::Explorer, layout::ids::viewContainer::Search,
+		layout::ids::viewContainer::SourceControl, layout::ids::viewContainer::RunAndDebug,
+		layout::ids::viewContainer::Extensions,
+	};
+	const layout::WorkbenchContributionRegistry registry;
+	const ActivityBarProjectionOptions options{ .renderableBuiltins = expected };
+	const auto entries = ProjectActivityBarEntries(registry.Snapshot(), options);
+	ASSERT_EQ(expected.size(), entries.size());
+	for (std::size_t i = 0; i < expected.size(); ++i) EXPECT_EQ(expected[i], entries[i].id);
+}
+
 TEST(ActivityBarEntryProjection, ExtensionContributedContainersSitBelowSourceControl)
 {
 	// The declared orders are the ones the shipped packages carry, and every one

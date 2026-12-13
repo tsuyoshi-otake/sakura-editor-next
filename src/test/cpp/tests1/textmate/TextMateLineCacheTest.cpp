@@ -350,11 +350,38 @@ TEST_F(TextMateLineCacheTest, BudgetSplitsResolutionAcrossCalls)
 	harness.lines = MakeCLines(300);
 	TextMateLineCache cache;
 	cache.Reset(harness.lines.size());
+	EXPECT_EQ(cache.StoredLineCount(), 0u);
 	EXPECT_EQ(cache.EnsureResolved(299, 128, harness.tokenizer.InitialState(),
 		LineText(harness.lines), Tokenizer(harness)).tokenized, 128u);
-	EXPECT_LT(cache.FirstInvalidLine(), cache.LineCount());
+	EXPECT_EQ(cache.StoredLineCount(), 128u);
+	EXPECT_EQ(cache.FirstInvalidLine(), 128u);
+	EXPECT_FALSE(cache.Entry(299).hasTokens);
+	EXPECT_EQ(cache.GetTokens(299), nullptr);
+
+	// Edits in the unvisited suffix must not allocate through the edit.
+	cache.AcceptChange(250, 1, 1);
+	cache.AcceptChange(128, 0, 1);
+	cache.AcceptChange(200, 1, 0);
+	EXPECT_EQ(cache.StoredLineCount(), 128u);
+	EXPECT_EQ(cache.LineCount(), 300u);
 	EXPECT_EQ(cache.EnsureResolved(299, 100000, harness.tokenizer.InitialState(),
 		LineText(harness.lines), Tokenizer(harness)).tokenized, 172u);
+	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
+
+	// Replace across the cached boundary. The remaining suffix still has
+	// to resolve from the last surviving state, including the last line.
+	cache.Reset(1'000'000);
+	EXPECT_EQ(cache.StoredLineCount(), 0u);
+	EXPECT_TRUE(cache.IsInvalid(999'999));
+	cache.EnsureResolved(299, 128, harness.tokenizer.InitialState(),
+		LineText(harness.lines), Tokenizer(harness));
+	cache.AcceptChange(100, 999'900, 200);
+	EXPECT_EQ(cache.LineCount(), 300u);
+	EXPECT_EQ(cache.StoredLineCount(), 100u);
+	EXPECT_EQ(cache.FirstInvalidLine(), 100u);
+	EXPECT_EQ(cache.EnsureResolved(299, 200, harness.tokenizer.InitialState(),
+		LineText(harness.lines), Tokenizer(harness)).tokenized, 200u);
+	EXPECT_TRUE(cache.HasTokens(299));
 	EXPECT_EQ(cache.FirstInvalidLine(), cache.LineCount());
 }
 

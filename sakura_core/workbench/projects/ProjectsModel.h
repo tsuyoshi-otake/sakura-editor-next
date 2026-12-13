@@ -41,6 +41,7 @@ struct ProjectsTexts final {
 	std::wstring loadingGit{ L"Loading Git..." };
 	std::wstring noGit{ L"No Git" };
 	std::wstring gitUnavailable{ L"Git unavailable" };
+	std::wstring disconnected{ L"Disconnected" };
 	std::wstring repositoriesFormat{ L"{0}+ repositories" };
 	std::wstring branchesFormat{ L"{0} branches" };
 	std::wstring hideLinkedWorktrees{ L"Hide linked worktrees" };
@@ -201,9 +202,14 @@ struct ProjectsProjection final {
 	std::optional<std::size_t> selectedRowIndex;
 };
 
-//! Projects are stable catalog entries. Every Project can expose a passive Git
-//! summary, while only the active Project receives actionable worktree children.
-//! A preferred Project row is the one of `preferredProjectIndex` when given
+//! A URI alone never identifies the active remote account or root.
+[[nodiscard]] std::optional<std::size_t> CurrentProjectIndex(std::span<const ProjectEntry> projects,
+	const config::WorkspaceContextSnapshot& workspace,
+	const std::optional<remote::RemoteProjectIdentity>& connectedRemote);
+
+//! Local Projects can expose a passive Git summary. Only the active local
+//! Project receives children from the Windows worktree and agent providers.
+//! A preferred Project row is the one of preferredProjectIndex when given
 //! (#416: a moved Project stays selected), otherwise the first Project row.
 [[nodiscard]] ProjectsProjection ProjectProjects(
 	std::span<const ProjectEntry> projects,
@@ -216,7 +222,8 @@ struct ProjectsProjection final {
 	const ProjectsTexts& texts = {},
 	std::span<const ProjectAgentEntry> agents = {},
 	std::wstring_view preferredAgentIdentity = {},
-	std::optional<std::size_t> preferredProjectIndex = std::nullopt);
+	std::optional<std::size_t> preferredProjectIndex = std::nullopt,
+	const std::optional<remote::RemoteProjectIdentity>& connectedRemote = std::nullopt);
 
 //! #411: the Sessions View's rows. Loading with no sessions yet says
 //! loadingSessions, Ready with none says noSessions, and Unavailable says

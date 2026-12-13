@@ -55,22 +55,25 @@ private:
 
 	// -- -- -- -- 以下、コマンド処理関数群 -- -- -- -- //
 public:
+	enum class FileOpenResult { NotApplicable, Cancelled, Failed, Succeeded };
+
 	BOOL HandleCommand(
 		EFunctionCode	nCommand,
 		bool			bRedraw,
 		LPARAM			lparam1,
 		LPARAM			lparam2,
 		LPARAM			lparam3,
-		LPARAM			lparam4
+		LPARAM			lparam4,
+		FileOpenResult*	openResult = nullptr
 	);
 
 	/* ファイル操作系 */
-	void Command_FILENEW( void );				/* 新規作成 */
+	bool Command_FILENEW( void );				/* 新規作成 */
 	void Command_FILENEW_NEWWINDOW( void );		/* 新規作成（タブで開く版） */
 	/* ファイルを開く */
 	// Oct. 2, 2001 genta マクロ用に機能拡張
 	// Mar. 30, 2003 genta 引数追加
-	void Command_FILEOPEN(
+	FileOpenResult Command_FILEOPEN(
 		const WCHAR*	filename		= nullptr,
 		ECodeType		nCharCode		= CODE_AUTODETECT,
 		bool			bViewMode	= false,
@@ -88,7 +91,7 @@ public:
 	void Command_FILECLOSE_OPEN( LPCWSTR filename = nullptr,
 		ECodeType nCharCode = CODE_AUTODETECT, bool bViewMode = false );
 
-	void Command_FILE_REOPEN( ECodeType nCharCode, bool bNoConfirm );		/* 再オープン */	//Dec. 4, 2002 genta 引数追加
+	bool Command_FILE_REOPEN( ECodeType nCharCode, bool bNoConfirm );		/* 再オープン */	//Dec. 4, 2002 genta 引数追加
 
 	void Command_PRINT( void );					/* 印刷*/
 	void Command_PRINT_PREVIEW( void );			/* 印刷プレビュー*/

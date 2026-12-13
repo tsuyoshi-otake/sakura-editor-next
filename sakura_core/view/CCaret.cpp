@@ -661,8 +661,10 @@ void CCaret::ShowCaretPosInfo()
 {
 	// Marker-navigation/session state and the `statusbar.currentProblem` entry
 	// track the caret even while the legacy status fields are suppressed.
-	GetEditWnd().OnEditorCaretMoved();
-	if (!GetEditWnd().HasActiveEditorInput()) return;
+	auto* window = GetEditWndPtr();
+	if (!window) return;
+	window->OnEditorCaretMoved();
+	if (!window->ShowsDocumentEditor()) return;
 
 	//必要なインターフェース
 	const CLayoutMgr* pLayoutMgr=&m_pEditDoc->m_cLayoutMgr;
@@ -673,7 +675,8 @@ void CCaret::ShowCaretPosInfo()
 	}
 
 	// ステータスバーハンドルを取得
-	HWND hwndStatusBar = GetEditWnd().m_cStatusBar.GetStatusHwnd();
+	auto& statusBar = window->m_cStatusBar;
+	const bool hasStatusBar = statusBar.GetStatusHwnd() != nullptr;
 
 	// カーソル位置の文字列を取得
 	const CLayout*	pcLayout;
@@ -683,7 +686,7 @@ void CCaret::ShowCaretPosInfo()
 	// -- -- -- -- 文字コード情報 -> pszCodeName -- -- -- -- //
 	const WCHAR* pszCodeName;
 	CNativeW cmemCodeName;
-	if (hwndStatusBar) {
+	if (hasStatusBar) {
 		WCHAR szCodeName[100];
 		CCodePage::GetNameNormal(szCodeName, m_pEditDoc->GetDocumentEncoding());
 		cmemCodeName.AppendString(szCodeName);
@@ -783,7 +786,7 @@ void CCaret::ShowCaretPosInfo()
 	// -- -- -- --  ステータス情報を書き出す -- -- -- -- //
 	//
 	// ウィンドウ右上に書き出す
-	if( !hwndStatusBar ){
+	if (!hasStatusBar) {
 		WCHAR	szText[64];
 		WCHAR	szFormat[64];
 		WCHAR	szLeft[64];
@@ -834,7 +837,7 @@ void CCaret::ShowCaretPosInfo()
 			szLeft,
 			szRight
 		);
-		GetEditWnd().PrintMenubarMessage( szText );
+		window->PrintMenubarMessage( szText );
 	}
 	// ステータスバーに状態を書き出す
 	else{
@@ -849,16 +852,16 @@ void CCaret::ShowCaretPosInfo()
 		}
 
 		WCHAR szFontSize[16];
-		if( const double nZoomPercentage = GetEditWnd().GetFontZoom() * 100.0; nZoomPercentage < 5.0 ){
+		if( const double nZoomPercentage = window->GetFontZoom() * 100.0; nZoomPercentage < 5.0 ){
 			auto_snprintf_s(szFontSize, std::size(szFontSize), LS( STR_STATUS_FONTZOOM_1 ), nZoomPercentage );
 		}else{
 			auto_snprintf_s(szFontSize, std::size(szFontSize), LS( STR_STATUS_FONTZOOM_0 ), nZoomPercentage );
 		}
 
-		auto& statusBar = GetEditWnd().m_cStatusBar;
 		// SB_SETTEXT メッセージでステータスバーに文字列を設定する度に再描画が行われるのを防ぐ為に
 		// 設定時にパートのRECTを取得し最後にまとめて再描画を行う
-		HWND hWnd = statusBar.GetStatusHwnd();
+		const auto hWnd = statusBar.GetStatusHwnd();
+		if (!hWnd) return;
 		RECT updatedRect = { 0 };
 		auto setStatusText = [&](int nIndex, int nOption, const WCHAR* pszText) {
 			bool ret = statusBar.SetStatusText(nIndex, nOption, pszText);
@@ -880,7 +883,7 @@ void CCaret::ShowCaretPosInfo()
 		setStatusText( nIndex++, SBT_OWNERDRAW, L"" );
 		setStatusText( nIndex++, 0,             szInsMode );
 		setStatusText( nIndex++, 0,             szFontSize );
-		GetEditWnd().LayoutStatusBarParts();
+		window->LayoutStatusBarParts();
 		::GetClientRect(hWnd, &updatedRect);
 		::SendMessage(hWnd, WM_SETREDRAW, TRUE, 0);
 		InvalidateRect(hWnd, &updatedRect, FALSE);

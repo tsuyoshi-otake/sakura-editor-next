@@ -10,8 +10,9 @@ Explorer surface's own behavior and its recorded divergences from VS Code.
 
 ## Context Menu
 
-- `BuildExplorerContextMenuRows` is the only authority for the menu's contents
-  and order. It reproduces upstream `MenuId.ExplorerContext` sorting —
+- `BuildExplorerContextMenuRows` owns the local menu and
+  `BuildRemoteExplorerContextMenuRows` owns the Linux menu. Both follow
+  upstream `MenuId.ExplorerContext` sorting —
   `navigation` first, remaining groups lexicographic, one separator between
   adjacent non-empty groups — restricted to the eight commands
   `RegisterExplorerCommands` implements. The native projection renders rows and
@@ -33,7 +34,7 @@ legacy behavior:
 - `navigation`: Open to Side (`explorer.openToSide`), Open With...
   (`explorer.openWith`).
 - `2_workspace`: Add Folder to Workspace / Remove Folder from Workspace on
-  roots (multi-root workspace management is not implemented).
+  roots (the Explorer follows workspace changes, these menu actions are absent).
 - `3_compare`: Compare with Selected / Select for Compare / Compare Selected.
 - `5_cutcopypaste`: Cut / Copy / Paste.
 - `5b_importexport`: Download / Upload (web/remote-only upstream).
@@ -44,16 +45,15 @@ legacy behavior:
 Each of these must appear in its upstream group/order when implemented; adding
 one means extending the model and its tests, not patching the projection.
 
-- **Writable precondition is not yet modeled.** Upstream grays New File/New
-  Folder/Rename/Paste through `ExplorerResourceWritableContext` (a non-writable
-  filesystem provider). This provider serves the local Win32 filesystem only,
-  which registers as writable, so the model has no `writable` input yet. Add
-  the input when a read-only provider exists; do not pre-invent a context key
-  that can never be false.
+- **Writable precondition.** Upstream grays New File/New Folder/Rename/Paste
+  through `ExplorerResourceWritableContext`. The local Win32 provider registers
+  as writable. Remote rows require the corresponding provider callbacks and
+  destructive actions require a versioned selection and confirmation. Server
+  permission checks remain authoritative.
 
 ## File-Operation Executors (2026-08-13, #146)
 
-The eight commands' native executors live in `CEditWnd` (`ExecuteExplorer*` /
+The eight local commands' native executors live in `CEditWnd` (`ExecuteExplorer*` /
 `CommitExplorerRename` / `CommitExplorerCreate`), writing through a
 window-owned lazy `platform::filesystem::IFileService`. The confirmation
 wording model is `ExplorerDeleteConfirmation.h` and the relative-label/name
@@ -163,24 +163,110 @@ Recorded divergences of this flow (omit, don't fake):
       foreground, so a screen capture would read whatever window is on top.
       `ExplorerTool.FolderRenameBoxKeepsItsColumnWhileTheTreeScrolls` covers
       the three scroll gestures above.
-- **The tree's top level is the open folder's children, not the folder itself
-  (2026-08-20).** VS Code renders a root row only for a multi-root workspace, one
-  row per root folder; with a single open folder the file view's pane header names
-  it and the tree below lists its contents. This fork's multi-root boundary is the
-  explicit `WorkspaceWithFoldersUnsupported` gate, so no case where a root row
-  would be correct exists today. `PopulateRoot` therefore synthesizes the workspace
-  root as a `Node` with a null `item` and enumerates it straight into `TVI_ROOT`.
-  - A null `item` is that node and only that node. Every path that reads
-    `TreeView_GetItemState` skips it, `ApplyResult` maps it to `TVI_ROOT` and reads
-    its children through `TreeView_GetRoot`, and `InsertNode` no longer infers
-    root-ness from `TVI_ROOT` -- every inserted row is a descendant.
-  - Callers that address the root as a resource -- the empty-area context menu and
-    create-from-selection with nothing selected -- resolve `workspaceRootNodeId`
-    rather than the tree's first row, which is now an unrelated child.
+- **The top level follows the workspace snapshot (#452).** A single open
+  folder uses the pane header and an item-less `Node` whose children occupy
+  `TVI_ROOT`. For compatibility with the single-root behavior required by #452,
+  this also applies to a saved workspace with one folder. VS Code's
+  `ExplorerView.doSetTreeInput` (build 69047191fc) uses explicit root rows for
+  all saved workspaces, including one-folder workspaces.
+  - `SetWorkspaceFolders` projects multiple local folders in descriptor order,
+    using each display name or its folder name. `ReconcileWorkspaceFolders`
+    retains subtrees by path through reorder and rename, expands the first five
+    roots initially and expands newly added roots as VS Code does. Removing a
+    selected root clears its selection. A new generation cancels the previous
+    inline edit and drops queued activations and obsolete enumeration results.
+  - `workspaceRootNodeId` and `GetRoot()` identify a sole folder. With several
+    roots, create-from-selection requires an explicit item and empty space has
+    no implicit resource. Root rename/delete protection includes a nested
+    workspace folder shown as a descendant of another. Relative labels use
+    the longest matching root and its configured name.
+  - One worker owns all folder watches. Directory notifications complete on
+    that worker's alertable wait and coalesce into the existing refresh timer.
+    Cancellation drains each pending completion before releasing its buffer.
+    `ExplorerTool.Workspace*` exercises native row order, path selection,
+    refresh, label editing and queued activation when a folder is removed.
   - `TVS_LINESATROOT` is on. It is what gives a *top-level* row its disclosure
     column, and carries no lines while `TVS_HASLINES` is off; without it the tree's
     new top level would have no room for a twistie. Verified 2026-08-20 on x64
     Debug: a top-level folder expands from a chevron click and enumerates lazily.
+- **Remote Explorer (#318 G1).** `SetRemoteRoot` projects one Linux workspace
+  into the same single-folder view. The connection supplies the epoch, display
+  label, asynchronous `RemoteFiles::List` and cancellation callbacks, and a
+  dedicated activation handler. `ClearRemoteRoot` restores the suspended
+  local workspace and its watches. Supplying an unavailable projection keeps
+  the remote pane visible on disconnect. The composition root clears or
+  replaces that projection before destroying its file service.
+  - Resource identity inside the projection is the exact Linux relative path
+    within that connection. The root is the empty string. Windows lookup,
+    case folding, decoration matching, URI conversion, edits, shell commands,
+    and Windows filesystem watches cannot service these resources. A separate callback
+    receives preview and pinned opens. Refresh restarts enumeration and
+    restores disclosed folders and selection by exact path as pages arrive.
+  - The Linux agent returns bounded pages with one-use cursors. Unlike VS
+    Code's local directory enumeration, the view exposes a localized load-more
+    row for the next page, keeping each operation bounded. Loading, empty,
+    permission denied, and unavailable are distinct states. Non-Unicode names,
+    overlong paths, links and unsupported types are reported and skipped. Only regular files
+    with one link are opened. A status row has no resource id.
+  - Explicit refresh, projection changes, and close detach the old callback
+    target before cancelling its reads. UI-thread completions also check the
+    request and connection epoch. `ExplorerTool.Remote*` covers late replies,
+    cancellation, page selection and case-sensitive activation.
+  - `RevealRemoteFile` follows the [default VS Code selection behavior](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/contrib/files/browser/files.contribution.ts#L463-L473)
+    for a newly adopted Linux file. The projection owns the pending path
+    and parent. Reuse a pending page, expand only the exact-case ancestors
+    and select without activating. Navigation, failed pages and a different
+    projection supersede the request. The Linux agent has no lookup by row
+    index. Stop at the existing eight-page automatic limit per directory
+    and leave further pages to Load More. This implements the default only.
+    `explorer.autoReveal` overrides and exclusions are not supported here.
+    Verify with `ExplorerTool.RemoteReveal*`.
+  - The active files pane watches at most 128 listed Linux directories.
+    Reconcile the actual expansion state after programmatic TVM_EXPAND as
+    TVIS_EXPANDEDONCE can suppress the parent notification. A single pending
+    poll at one-second intervals drains bounded inotify hints. Preserve the
+    previous rows on failure. Oversized prefixes (over eight pages) and
+    repeated overflow require manual refresh.
+  - **Exclusive creation (#462).** The two Files title commands resolve the
+    selected folder, a selected file's parent, or the sole root. In a remote
+    tree the label edit records the node id and exact path. Directory replies
+    wait until the provisional row is removed. A cancelled edit sends nothing.
+    The host binds `ExplorerRemoteOperations::create` to `RemoteFiles::Mkdir`
+    or `Write` with no expected version and empty bytes. Existing files cannot
+    be overwritten. Only a matching acknowledgement can pin a new file or
+    select a folder. A lost acknowledgement displays an unknown outcome and
+    never retries automatically. Refresh reuses the bounded directory
+    reconciliation even without a watch, retaining the old rows on failure.
+    See `ExplorerTool.RemoteCreate*` for targeting, cancellation and failure.
+  - **Remote changes (#462).** F2 invokes `renameFile` on the selected row.
+    Shift+Delete invokes `deleteFile`. The remote context menu also offers
+    these actions and the two create commands on directories. It uses the
+    same registry titles. The selected Linux resource goes directly to
+    `ExplorerRemoteOperations` because the local command argument parser
+    only accepts Windows resources. Shell reveal and clipboard path commands
+    have no remote executor here.
+    - A menu, edit or confirmation can pump messages. Capture the row id,
+      parent id, path, type and opaque version at entry. Reconcile returned
+      directory pages before committing an edit. Recheck the projection and
+      all captured fields after each modal boundary, including changes to
+      an existing row's version. A replaced projection detaches its owner.
+      The host checks for busy or open resources and confirms the exact
+      remote URI. `RemoteFiles` checks the version against the session and
+      path. Concurrent external changes can race the Linux version check.
+    - Only one mutation can be pending. Successful operations reconcile the
+      affected parent with the same eight-page limit as watch refreshes.
+      Failure preserves the old rows. Unknown outcomes require an explicit
+      refresh and never cause an automatic retry. Coverage lives in
+      `ExplorerToolRemoteMutation.*` and `ExplorerTool.RemoteMenu*`.
+  - **Divergence.** VS Code supports nested creation. Linux creation and
+    rename accept one POSIX segment because there is no multi-directory
+    transaction. The agent lacks trash, recursive deletion and undo. VS Code
+    can map plain Delete to permanent removal without a trash provider. Here
+    plain Delete does nothing to avoid irreversible loss. Removal requires
+    Shift+Delete or the permanent menu item, confirmation and a regular file
+    or empty folder. Rename also asks for confirmation because external
+    replacement cannot be excluded atomically. Existing destinations are
+    never overwritten.
 - **The pane header is a real disclosure control (2026-08-20).** `PaintHeader`
   draws a `chevron-down`/`chevron-right` twistie at the header's left edge, using
   the same 6/12/22 DIP geometry as the Outline header `CViewContainerHost` draws
@@ -228,12 +314,9 @@ Recorded divergences of this flow (omit, don't fake):
   fails after a click would fake the capability. A future implementation must
   add the provider and virtual-workspace boundary first; only then may its
   conditional ViewWelcome contribution appear.
-- **Multi-root Explorer remains an explicit unsupported boundary.** A saved
-  workspace with one or more folders cannot be collapsed to a fabricated single
-  TreeView root, so the tool shows `WorkspaceWithFoldersUnsupported` with no
-  action instead of falsely saying that no folder is open. A future real
-  multi-root tree model must replace this state; it must not map it to the
-  no-folder welcome content.
+- A workspace whose folders cannot all be projected as local paths keeps the
+  `WorkspaceWithFoldersUnsupported` boundary. Do not drop a remote descriptor
+  or choose a different default root when a provider is unavailable.
 
 ### File icons are the real `vs-seti` theme (2026-08-19, #196)
 

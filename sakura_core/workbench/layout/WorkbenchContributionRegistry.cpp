@@ -138,15 +138,15 @@ WorkbenchContributionRegistry::WorkbenchContributionRegistry()
 	const SupportedViewContainerLocations panel{ EViewContainerLocation::Panel };
 	addContainer(ids::viewContainer::Explorer, "Explorer", EViewContainerLocation::Sidebar, 10, sideBars, "files");
 	addContainer(ids::viewContainer::Search, "Search", EViewContainerLocation::Sidebar, 20, sideBars, "search");
-	addContainer(ids::viewContainer::RunAndDebug, "Run and Debug", EViewContainerLocation::Sidebar, 30, sideBars, "debug-alt");
-	addContainer(ids::viewContainer::SourceControl, "Source Control", EViewContainerLocation::Sidebar, 40, sideBars, "source-control");
+	addContainer(ids::viewContainer::SourceControl, "Source Control", EViewContainerLocation::Sidebar, 30, sideBars, "source-control");
+	addContainer(ids::viewContainer::RunAndDebug, "Run and Debug", EViewContainerLocation::Sidebar, 40, sideBars, "debug-alt");
 	addContainer(ids::viewContainer::Extensions, "Extensions", EViewContainerLocation::Sidebar,
 		kExtensionsViewContainerOrder, sideBars, "extensions");
 	addContainer(ids::viewContainer::Problems, "Problems", EViewContainerLocation::Panel, 10, panel);
 	addContainer(ids::viewContainer::Output, "Output", EViewContainerLocation::Panel, 20, panel);
-	addContainer(ids::viewContainer::Terminal, "Terminal", EViewContainerLocation::Panel, 30, panel);
-	addContainer(ids::viewContainer::Ports, "Ports", EViewContainerLocation::Panel, 40, panel);
-	addContainer(ids::viewContainer::DebugConsole, "Debug Console", EViewContainerLocation::Panel, 50, panel);
+	addContainer(ids::viewContainer::DebugConsole, "Debug Console", EViewContainerLocation::Panel, 30, panel);
+	addContainer(ids::viewContainer::Terminal, "Terminal", EViewContainerLocation::Panel, 40, panel);
+	addContainer(ids::viewContainer::Ports, "Ports", EViewContainerLocation::Panel, 50, panel);
 
 	addView(ids::view::Explorer, ids::viewContainer::Explorer, "Explorer", 10);
 	addView(ids::view::Outline, ids::viewContainer::Explorer, "Outline", 20);
