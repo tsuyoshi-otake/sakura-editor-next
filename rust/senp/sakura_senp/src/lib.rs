@@ -4299,6 +4299,24 @@ mod tests {
     }
 
     #[test]
+    fn publisher_policy_verifies_signed_package_only_with_the_matching_key() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        fixture(&source);
+        let package = temp.path().join("signed.senp");
+        let policy = |seed: [u8; 32]| {
+            let public_key = ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .to_bytes();
+            TrustPolicy::PublisherKeys(BTreeMap::from([("sakura.builtin".to_owned(), public_key)]))
+        };
+        pack_directory(&source, &package, Some([1; 32])).unwrap();
+        assert!(verify_package(&package, &policy([1; 32])).unwrap().signed);
+        let error = verify_package(&package, &policy([2; 32])).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidSignature);
+    }
+
+    #[test]
     fn publisher_policy_rejects_unsigned_package() {
         let temp = TempDir::new().unwrap();
         let source = temp.path().join("source");

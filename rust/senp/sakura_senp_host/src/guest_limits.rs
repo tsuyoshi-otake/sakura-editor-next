@@ -5,9 +5,9 @@
 //! limiter instead charges every approved growth against store-wide sums.
 //!
 //! Charges are final once approved and are never refunded. The failure
-//! callbacks carry no size, and wasmtime 49.0.6 also calls them WITHOUT a
+//! callbacks carry no size, and wasmtime 48.0.11 also calls them WITHOUT a
 //! preceding approval: `table_grow_failed` when the new table size overflows
-//! (`src/runtime/vm/table.rs:642-647`, reachable through `Table::grow` and
+//! (`src/runtime/vm/table.rs:620-627`, reachable through `Table::grow` and
 //! 64-bit table indices) and `memory_grow_failed` when a 1-byte-page memory
 //! would exceed its index range (`src/runtime/vm/memory.rs:643-648`;
 //! `allow_growth_to` is always true for 64 KiB pages). A refund keyed to the
@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn real_engine_unapproved_table_failure_keeps_the_charge() {
         // An overflowing size reaches table_grow_failed without a preceding
-        // table_growing call (table.rs:642-647). A refund keyed to the last
+        // table_growing call (table.rs:620-627). A refund keyed to the last
         // approval would hand back the 1,000,000-element grant made before it.
         let engine = Engine::new(&Config::new()).unwrap();
         let mut store = limited_store(&engine);
