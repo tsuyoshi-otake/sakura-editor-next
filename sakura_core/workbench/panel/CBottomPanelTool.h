@@ -153,8 +153,8 @@ struct OutputViewTitleLayout final {
 //! Right-aligned in upstream's ViewTitle order: the filter widget first
 //! (FilterViewPane unshifts it before the menu actions), then Switch Output
 //! (order 1), then the actions. The selector keeps at most half of what the
-//! actions leave; the filter takes up to its maximum from the rest and is
-//! hidden when even its minimum does not fit.
+//! actions leave when sharing the title, or up to its full width when the
+//! filter moves to the body. Zero filter width signals the need for a body row.
 [[nodiscard]] constexpr OutputViewTitleLayout CalculateOutputViewTitleLayout(
 	int left, int right, const OutputViewTitleMetrics& metrics, bool filterInHeader) noexcept
 {
@@ -162,7 +162,7 @@ struct OutputViewTitleLayout final {
 	OutputViewTitleLayout layout{};
 	layout.actionsLeft = (std::max)(left, right - metrics.actionWidth * metrics.actionCount);
 	const int selectorRight = (std::max)(left, layout.actionsLeft - metrics.selectorGap);
-	layout.selectorWidth = (std::max)(0, (std::min)(metrics.selectorWidth, (selectorRight - left) / 2));
+	layout.selectorWidth = (std::max)(0, (std::min)(metrics.selectorWidth, (selectorRight - left) / (filterInHeader ? 2 : 1)));
 	layout.selectorLeft = selectorRight - layout.selectorWidth;
 	if (filterInHeader) {
 		const int filterRight = layout.selectorLeft - metrics.filterMargin;

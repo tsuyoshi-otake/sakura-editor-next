@@ -728,9 +728,10 @@ the shared `platform::security::VerifyGitHubCliTrust` primitive behind its
 injected `detail::GhExecutableGate` seam: a resolved gh.exe that fails the
 signature or organization check is refused as `Unavailable` and receives no
 invocation at all, even though the fixed `gh auth status --json hosts` query
-forwards no token. It accepts the
-measured `2.93.0` contract exactly, and
-constructs either `--version` or one fixed `gh api --method GET --include`
+forwards no token. Accounts does not check the CLI version.
+`CGhToolPolicy` accepts GitHub CLI 2.93.0 or later. New versions must still pass
+the same publisher, identity and response checks.
+It constructs either `--version` or one fixed `gh api --method GET --include`
 invocation. Repository identity and path segments are validated separately;
 extensions never provide flags, cwd, stdin, headers, executable paths, or
 environment values. `GhAmbientEnvironmentRemovals()` in `GhToolPolicy` is the

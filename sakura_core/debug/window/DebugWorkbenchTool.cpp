@@ -11,6 +11,7 @@
 
 #include "CSelectLang.h"
 #include "debug/runtime/LocalDebugService.h"
+#include "workbench/controls/CInputBoxGeometry.h"
 #include "workbench/layout/WorkbenchIds.h"
 
 #include <CommCtrl.h>
@@ -137,6 +138,8 @@ private:
 	theme::ThemePalette palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
 	theme::CThemeFont chrome;
 	theme::CThemeFont text;
+	RECT expressionFrame{};
+	int expressionLineHeight{};
 	HBRUSH background{};
 	unsigned dpi = 96;
 	bool closed = false;
@@ -175,6 +178,7 @@ private:
 	{
 		(void)chrome.Recreate(theme::ThemeFontKind::Chrome, dpi);
 		(void)text.Recreate(theme::ThemeFontKind::Editor, dpi);
+		if (IsConsole()) expressionLineHeight = workbench::controls::MeasureTextLineHeight(window, text.Get());
 		for (int i = 1; i < Count; ++i) {
 			if (!controls[i]) continue;
 			const auto font = (i == Transcript || i == Expression) ? text.Get() : chrome.Get();
@@ -204,7 +208,7 @@ private:
 			}
 		} else {
 			if (!add(Transcript, L"EDIT", ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_TABSTOP)
-				|| !add(Expression, L"EDIT", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL)) return false;
+				|| !add(Expression, L"EDIT", WS_TABSTOP | ES_AUTOHSCROLL)) return false;
 			::SendMessageW(controls[Transcript], EM_SETLIMITTEXT, 0, 0);
 			::SendMessageW(controls[Expression], EM_SETLIMITTEXT, 16384, 0);
 		}
@@ -237,7 +241,11 @@ private:
 			place(Stop, (third + gap) * 2 + gap, top, width - (third + gap) * 2, row);
 			top += row + gap;
 		}
-		if (IsConsole() && width >= Scale(420)) {
+		if (IsConsole()) ::ShowWindow(controls[Session], displayed.sessions.empty() ? SW_HIDE : SW_SHOWNA);
+		if (IsConsole() && displayed.sessions.empty()) {
+			place(Status, gap, top + gap, width, row);
+			top += row + gap;
+		} else if (IsConsole() && width >= Scale(420)) {
 			const int selector = (std::min)(width / 2, Scale(320));
 			place(Session, gap, top, selector, row * 9);
 			place(Status, selector + 2 * gap, top, width - selector - gap, row + gap);
@@ -251,7 +259,11 @@ private:
 		if (IsConsole()) {
 			const int inputTop = (std::max)(0, height - row - gap);
 			place(Transcript, gap, top, width, inputTop - top - gap);
-			place(Expression, gap, inputTop, width, row);
+			expressionFrame = { gap, inputTop, gap + width, inputTop + row };
+			const auto line = workbench::controls::CenterSingleLineEditor(
+				expressionFrame, expressionLineHeight, Scale(5), Scale(16));
+			place(Expression, line.left, line.top, line.right - line.left, line.bottom - line.top);
+			::InvalidateRect(window, nullptr, TRUE);
 			return;
 		}
 		int remaining = (std::max)(0, height - top - header * 3 - row - gap * 2);
@@ -528,7 +540,10 @@ private:
 		} else {
 			RenderSidebar(next, relabel);
 		}
+		const bool sessionVisibilityChanged = IsConsole() && (relabel ||
+			displayed.sessions.empty() != next.sessions.empty());
 		displayed = std::move(next);
+		if (sessionVisibilityChanged) Arrange();
 	}
 
 	bool IsCurrent() const
@@ -659,6 +674,8 @@ private:
 				self->Arrange();
 				return 0;
 			case WM_COMMAND:
+				if (LOWORD(wParam) == Expression && (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS))
+					::InvalidateRect(hwnd, &self->expressionFrame, TRUE);
 				if (LOWORD(wParam) > 0 && LOWORD(wParam) < Count && lParam &&
 					reinterpret_cast<HWND>(lParam) == self->controls[LOWORD(wParam)]) {
 					self->Command(static_cast<Control>(LOWORD(wParam)), HIWORD(wParam));
@@ -676,15 +693,32 @@ private:
 					RECT rect{};
 					::GetClientRect(hwnd, &rect);
 					::FillRect(reinterpret_cast<HDC>(wParam), &rect, self->background);
+					if (self->IsConsole()) {
+						const auto dc = reinterpret_cast<HDC>(wParam);
+						const auto brush = static_cast<HBRUSH>(::GetStockObject(DC_BRUSH));
+						const auto previous = ::SetDCBrushColor(dc, self->palette.inputBackground.ToColorRef());
+						::FillRect(dc, &self->expressionFrame, brush);
+						const bool focused = ::GetFocus() == self->controls[Expression];
+						::SetDCBrushColor(dc, (focused ? self->palette.accent : self->palette.inputBorder).ToColorRef());
+						::FrameRect(dc, &self->expressionFrame, brush);
+						::SetDCBrushColor(dc, previous);
+					}
 					return TRUE;
 				}
 				break;
+			// Owner-drawn buttons erase with this brush before WM_DRAWITEM.
+			case WM_CTLCOLORBTN:
 			case WM_CTLCOLORLISTBOX:
 			case WM_CTLCOLOREDIT:
 			case WM_CTLCOLORSTATIC:
 				if (self->background) {
 					const auto dc = reinterpret_cast<HDC>(wParam);
 					::SetTextColor(dc, self->palette.primaryText.ToColorRef());
+					if (self->IsConsole() && reinterpret_cast<HWND>(lParam) == self->controls[Expression]) {
+						::SetBkColor(dc, self->palette.inputBackground.ToColorRef());
+						::SetDCBrushColor(dc, self->palette.inputBackground.ToColorRef());
+						return reinterpret_cast<LRESULT>(::GetStockObject(DC_BRUSH));
+					}
 					::SetBkColor(dc, self->Background());
 					return reinterpret_cast<LRESULT>(self->background);
 				}

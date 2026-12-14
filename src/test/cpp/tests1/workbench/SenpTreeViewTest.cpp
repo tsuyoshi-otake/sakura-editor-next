@@ -436,7 +436,9 @@ protected:
 		case 10: self.UnbindVisual(l ? SenpExtensionActivationState::Unsupported
 			: SenpExtensionActivationState::Preparing); DispatchTreeMessages(); return 1;
 		case 11:
-			self.probeDiagnostic = l ? SenpGitHubCliDiagnostic::ExecutableMissing : SenpGitHubCliDiagnostic::None;
+		case 12:
+			self.probeDiagnostic = !l ? SenpGitHubCliDiagnostic::None
+				: w == 11 ? SenpGitHubCliDiagnostic::ExecutableMissing : SenpGitHubCliDiagnostic::VersionTooOld;
 			self.UnbindVisual(SenpExtensionActivationState::Unsupported); DispatchTreeMessages(); return 1;
 		}
 		return 0;
@@ -510,7 +512,7 @@ TEST_F(SenpDeclaredTreeViewsTest, UnsupportedDoesNotOfferGitHubGuideForOtherExte
 	EXPECT_FALSE(::GetWindowLongPtrW(::GetDlgItem(declaredBody->Window(), 3), GWL_STYLE) & WS_VISIBLE);
 }
 
-TEST_F(SenpDeclaredTreeViewsTest, OnlyVerifiedMissingGitHubCliAddsAnUpdatingDiagnostic)
+TEST_F(SenpDeclaredTreeViewsTest, ShowsTheCurrentGitHubDiagnosticAndClearsItOnRecovery)
 {
 	auto diagnostic = SenpGitHubCliDiagnostic::None;
 	CreateDeclaration(L"sakura-github-actions", [&] { return diagnostic; });
@@ -518,12 +520,26 @@ TEST_F(SenpDeclaredTreeViewsTest, OnlyVerifiedMissingGitHubCliAddsAnUpdatingDiag
 	DispatchTreeMessages();
 	ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Unsupported));
 	const auto unsupported = std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_VIEW_UNSUPPORTED));
-	const auto missing = std::wstring(CSelectLang::LoadStringW(STR_WORKBENCH_VIEW_GITHUB_CLI_MISSING));
 	EXPECT_EQ(unsupported, Status());
-	diagnostic = SenpGitHubCliDiagnostic::ExecutableMissing;
-	ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Unsupported));
-	EXPECT_EQ(unsupported + L"\n" + missing, Status());
-	EXPECT_TRUE(::GetWindowLongPtrW(::GetDlgItem(declaredBody->Window(), 3), GWL_STYLE) & WS_VISIBLE);
+	for (const auto [value, resource] : {
+		std::pair{ SenpGitHubCliDiagnostic::ExecutableMissing, STR_WORKBENCH_VIEW_GITHUB_CLI_MISSING },
+		std::pair{ SenpGitHubCliDiagnostic::VersionTooOld, STR_WORKBENCH_TREE_TOKEN_UNSUPPORTED_VERSION },
+		std::pair{ SenpGitHubCliDiagnostic::TimedOut, STR_WORKBENCH_TREE_TOKEN_TIMED_OUT },
+		std::pair{ SenpGitHubCliDiagnostic::Unavailable, STR_WORKBENCH_TREE_TOKEN_TOOL_UNAVAILABLE },
+		std::pair{ SenpGitHubCliDiagnostic::Untrusted, STR_WORKBENCH_VIEW_GITHUB_CLI_UNTRUSTED },
+		std::pair{ SenpGitHubCliDiagnostic::ProbeFailed, STR_WORKBENCH_VIEW_GITHUB_CLI_PROBE_FAILED },
+		std::pair{ SenpGitHubCliDiagnostic::SignInRequired, STR_WORKBENCH_VIEW_GITHUB_CLI_SIGN_IN },
+		std::pair{ SenpGitHubCliDiagnostic::Reauthenticate, STR_WORKBENCH_VIEW_GITHUB_CLI_REAUTH },
+		std::pair{ SenpGitHubCliDiagnostic::Checking, STR_WORKBENCH_VIEW_GITHUB_CLI_CHECKING } }) {
+		diagnostic = value;
+		ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Unsupported));
+		const auto message = Status();
+		EXPECT_FALSE(message.empty());
+		EXPECT_EQ(std::wstring(CSelectLang::LoadStringW(resource)), message);
+		if (value == SenpGitHubCliDiagnostic::VersionTooOld) EXPECT_NE(std::wstring::npos, message.find(L"2.93.0"));
+		if (value == SenpGitHubCliDiagnostic::SignInRequired) EXPECT_NE(std::wstring::npos, message.find(L"gh auth login"));
+		EXPECT_TRUE(::GetWindowLongPtrW(::GetDlgItem(declaredBody->Window(), 3), GWL_STYLE) & WS_VISIBLE);
+	}
 	diagnostic = SenpGitHubCliDiagnostic::None;
 	ASSERT_TRUE(declarations->Pump(SenpExtensionActivationState::Unsupported));
 	EXPECT_EQ(unsupported, Status());

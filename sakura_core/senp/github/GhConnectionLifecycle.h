@@ -26,6 +26,11 @@ enum class GhConnectionState : std::uint8_t {
 	Connected,
 	ReauthenticationRequired,
 	Unavailable,
+	ToolMissing,
+	ToolUntrusted,
+	ToolVersionTooOld,
+	ToolProbeFailed,
+	TimedOut,
 };
 
 enum class GhConnectionTerminal : std::uint8_t {

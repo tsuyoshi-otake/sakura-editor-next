@@ -43,6 +43,41 @@ std::wstring StatusText(Activation state)
 	}
 	return Localized(STR_WORKBENCH_VIEW_UNAVAILABLE, L"This view is unavailable.");
 }
+std::wstring GitHubDiagnosticText(SenpGitHubCliDiagnostic diagnostic)
+{
+	using Diagnostic = SenpGitHubCliDiagnostic;
+	switch (diagnostic) {
+	case Diagnostic::ExecutableMissing:
+		return Localized(STR_WORKBENCH_VIEW_GITHUB_CLI_MISSING,
+			L"GitHub CLI was not found. Install it or check PATH.");
+	case Diagnostic::VersionTooOld:
+		return Localized(STR_WORKBENCH_TREE_TOKEN_UNSUPPORTED_VERSION,
+			L"GitHub CLI is too old. Update to 2.93.0 or later and restart the editor.");
+	case Diagnostic::TimedOut:
+		return Localized(STR_WORKBENCH_TREE_TOKEN_TIMED_OUT,
+			L"GitHub timed out. Check your network and proxy settings.");
+	case Diagnostic::Unavailable:
+		return Localized(STR_WORKBENCH_TREE_TOKEN_TOOL_UNAVAILABLE,
+			L"Cannot connect to GitHub. Check your network and run gh auth status.");
+	case Diagnostic::Untrusted:
+		return Localized(STR_WORKBENCH_VIEW_GITHUB_CLI_UNTRUSTED,
+			L"Cannot verify the signature of gh.exe. Install the official GitHub CLI.");
+	case Diagnostic::ProbeFailed:
+		return Localized(STR_WORKBENCH_VIEW_GITHUB_CLI_PROBE_FAILED,
+			L"Cannot read the GitHub CLI version. Run gh --version and reinstall the CLI if it fails.");
+	case Diagnostic::SignInRequired:
+		return Localized(STR_WORKBENCH_VIEW_GITHUB_CLI_SIGN_IN,
+			L"Sign in to GitHub. Run gh auth login in a terminal.");
+	case Diagnostic::Reauthenticate:
+		return Localized(STR_WORKBENCH_VIEW_GITHUB_CLI_REAUTH,
+			L"Your GitHub account needs authentication again. Run gh auth login in a terminal.");
+	case Diagnostic::Checking:
+		return Localized(STR_WORKBENCH_VIEW_GITHUB_CLI_CHECKING,
+			L"Checking the GitHub connection...");
+	case Diagnostic::None: break;
+	}
+	return StatusText(Activation::Unsupported);
+}
 std::wstring RetryText() { return Localized(STR_WORKBENCH_TREE_RETRY, L"Retry"); }
 std::wstring DetailsText() { return Localized(STR_WORKBENCH_VIEW_DETAILS, L"Details"); }
 //! The localized display tables for host failure reasons and provider-message
@@ -87,11 +122,11 @@ std::pair<std::array<std::wstring, tree::kTreeFailureReasonCount>,
 	tokens[static_cast<std::size_t>(tree::TreeTokenText::InvalidRequest)] =
 		Localized(STR_WORKBENCH_TREE_TOKEN_INVALID_REQUEST, L"The GitHub request was invalid.");
 	tokens[static_cast<std::size_t>(tree::TreeTokenText::ToolUnavailable)] =
-		Localized(STR_WORKBENCH_TREE_TOKEN_TOOL_UNAVAILABLE, L"The GitHub tool is unavailable. Check the account connection.");
+		GitHubDiagnosticText(SenpGitHubCliDiagnostic::Unavailable);
 	tokens[static_cast<std::size_t>(tree::TreeTokenText::UnsupportedVersion)] =
-		Localized(STR_WORKBENCH_TREE_TOKEN_UNSUPPORTED_VERSION, L"The GitHub tool answered with an unsupported version.");
+		GitHubDiagnosticText(SenpGitHubCliDiagnostic::VersionTooOld);
 	tokens[static_cast<std::size_t>(tree::TreeTokenText::TimedOut)] =
-		Localized(STR_WORKBENCH_TREE_TOKEN_TIMED_OUT, L"The GitHub request timed out.");
+		GitHubDiagnosticText(SenpGitHubCliDiagnostic::TimedOut);
 	tokens[static_cast<std::size_t>(tree::TreeTokenText::Cancelled)] =
 		Localized(STR_WORKBENCH_TREE_TOKEN_CANCELLED, L"The request was cancelled.");
 	tokens[static_cast<std::size_t>(tree::TreeTokenText::TooLarge)] =
@@ -134,7 +169,8 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 		layout::EViewContainerLocation location{ layout::EViewContainerLocation::Sidebar };
 		Activation rendered{ Activation::Stopped };
 		unsigned int dpi{ 96 };
-		bool mounted{}, closed{}, visible{}, posted{}, explicitRetry{}, hover{}, detailsHover{}, showingTree{}, githubCliMissing{};
+		bool mounted{}, closed{}, visible{}, posted{}, explicitRetry{}, hover{}, detailsHover{}, showingTree{};
+		SenpGitHubCliDiagnostic githubDiagnostic{ SenpGitHubCliDiagnostic::None };
 		~Slot() { Close(); }
 		COLORREF Surface() const noexcept
 		{ return (location == layout::EViewContainerLocation::Panel ? palette.bottomPanel : palette.sideBar).ToColorRef(); }
@@ -145,21 +181,17 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 			return owner && (owner->extensionId == L"sakura-github-actions"
 				|| owner->extensionId == L"sakura-github-pull-requests");
 		}
-		bool MissingGitHubCli() const noexcept
+		SenpGitHubCliDiagnostic GitHubDiagnostic() const noexcept
 		{
 			const auto owner = cohort.lock();
-			if (!owner || !HasGitHubGuide() || !owner->githubCliDiagnostic) return false;
-			try { return owner->githubCliDiagnostic() == SenpGitHubCliDiagnostic::ExecutableMissing; }
-			catch (...) { return false; }
+			if (!owner || !HasGitHubGuide() || !owner->githubCliDiagnostic) return SenpGitHubCliDiagnostic::None;
+			try { return owner->githubCliDiagnostic(); }
+			catch (...) { return SenpGitHubCliDiagnostic::None; }
 		}
 		std::wstring MessageText() const
 		{
-			auto text = StatusText(rendered);
-			if (rendered == Activation::Unsupported && githubCliMissing) {
-				text.append(L"\n").append(Localized(STR_WORKBENCH_VIEW_GITHUB_CLI_MISSING,
-					L"GitHub CLI was not found. Install it or check PATH."));
-			}
-			return text;
+			return githubDiagnostic == SenpGitHubCliDiagnostic::None
+				? StatusText(rendered) : GitHubDiagnosticText(githubDiagnostic);
 		}
 		void Fault() noexcept
 		{
@@ -278,9 +310,10 @@ struct CSenpDeclaredTreeViews::Impl final : std::enable_shared_from_this<Impl> {
 				current->SetVisible(visible);
 			}
 			const bool treeVisible = current != nullptr;
-			const bool missing = !treeVisible && state == Activation::Unsupported && MissingGitHubCli();
-			const bool changed = rendered != state || showingTree != treeVisible || githubCliMissing != missing;
-			rendered = state; showingTree = treeVisible; githubCliMissing = missing;
+			const auto diagnostic = !treeVisible && state == Activation::Unsupported
+				? GitHubDiagnostic() : SenpGitHubCliDiagnostic::None;
+			const bool changed = rendered != state || showingTree != treeVisible || githubDiagnostic != diagnostic;
+			rendered = state; showingTree = treeVisible; githubDiagnostic = diagnostic;
 			if (changed) {
 				::SetWindowTextW(message, MessageText().c_str());
 				LayoutChildren();

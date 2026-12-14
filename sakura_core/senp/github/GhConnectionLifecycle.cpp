@@ -260,6 +260,12 @@ std::optional<AccountCandidate> SelectAccount(const std::vector<std::uint8_t>& b
 	const auto hosts = root->find(L"hosts");
 	const auto* hostObject = hosts == root->end() ? nullptr : std::get_if<Json::Object>(&hosts->second.Value());
 	if (!hostObject) return std::nullopt;
+	// A successful "gh auth status --hostname ... --json hosts" returns
+	// {"hosts":{}} when the CLI has no signed-in accounts.
+	if (hostObject->empty()) {
+		authenticationRequired = true;
+		return std::nullopt;
+	}
 	const auto foundHost = hostObject->find(hostname);
 	const auto* accounts = foundHost == hostObject->end() ? nullptr : std::get_if<Json::Array>(&foundHost->second.Value());
 	if (!accounts || accounts->size() > 32) return std::nullopt;
@@ -511,8 +517,19 @@ GhConnectionOperationResult CGhConnectionLifecycle::Complete(
 				m_state = GhConnectionState::Connected;
 			} else if (terminal == GhConnectionTerminal::AuthenticationRequired) {
 				m_state = GhConnectionState::Disconnected;
+			} else if (terminal == GhConnectionTerminal::UnsupportedVersion) {
+				m_state = GhConnectionState::ToolVersionTooOld;
+			} else if (terminal == GhConnectionTerminal::TimedOut) {
+				m_state = GhConnectionState::TimedOut;
 			} else {
-				m_state = GhConnectionState::Unavailable;
+				// The terminal alone conflates an absent CLI with a refused signature.
+				// Report only the probe that belongs to this settled attempt.
+				switch (probe.Status()) {
+				case GhToolAvailability::NotInstalled: m_state = GhConnectionState::ToolMissing; break;
+				case GhToolAvailability::UntrustedExecutable: m_state = GhConnectionState::ToolUntrusted; break;
+				case GhToolAvailability::ProbeFailed: m_state = GhConnectionState::ToolProbeFailed; break;
+				default: m_state = GhConnectionState::Unavailable; break;
+				}
 			}
 		}
 		snapshot = SnapshotLocked();

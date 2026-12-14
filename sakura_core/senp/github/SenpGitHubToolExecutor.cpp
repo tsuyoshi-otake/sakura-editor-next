@@ -32,6 +32,11 @@ EControlSenpAccountState ToAccountState(const GhConnectionState state) noexcept
 	case GhConnectionState::ReauthenticationRequired:
 		return EControlSenpAccountState::ReauthenticationRequired;
 	case GhConnectionState::Unavailable: return EControlSenpAccountState::Unavailable;
+	case GhConnectionState::ToolMissing: return EControlSenpAccountState::ToolMissing;
+	case GhConnectionState::ToolUntrusted: return EControlSenpAccountState::ToolUntrusted;
+	case GhConnectionState::ToolVersionTooOld: return EControlSenpAccountState::ToolVersionTooOld;
+	case GhConnectionState::ToolProbeFailed: return EControlSenpAccountState::ToolProbeFailed;
+	case GhConnectionState::TimedOut: return EControlSenpAccountState::TimedOut;
 	default: return EControlSenpAccountState::Unknown;
 	}
 }

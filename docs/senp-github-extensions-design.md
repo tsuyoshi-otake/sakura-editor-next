@@ -411,7 +411,8 @@ tokenはshowしない。network timeoutをsigned-outに変換しない。
 
 接続状態は`Unknown / Checking / Disconnected / SigningIn / Connected /
 ReauthenticationRequired / Unavailable`。最初のtoken欠如はCheckingの途中にあり得る。
-不完全な初期snapshotから自動logout・再loginを開始しない。
+不完全な初期snapshotから自動logout・再loginを開始しない。正常に完了した`gh auth status --hostname github.com --json hosts`が
+`{"hosts":{}}`を返した場合は、サインイン済みのアカウントがないと判断する。不正なJSONや`hosts`の欠落は認証要求に変換しない。
 接続UIを閉じる・cancel・期限切れ・拒否・host終了は全て有限の操作結果を返す。
 
 | 接続操作の分岐 | 操作結果と安定した接続状態 |
@@ -419,7 +420,7 @@ ReauthenticationRequired / Unavailable`。最初のtoken欠如はCheckingの途�
 | 既存認証の検証成功 / login後の本人照合成功 | Succeeded → Connected、新grantを発行 |
 | 認証情報なしと確認 | AuthenticationRequired → Disconnected。ユーザー操作までloginしない |
 | login拒否・cancel・code期限切れ | Cancelled / Failed → 旧Connectedを維持、旧接続なしならDisconnected |
-| 検証中のnetwork timeout・gh未導入・未知CLI形式 | TimedOut / Unsupported → Unavailable。最後に確認したidentityは参考情報として保持 |
+| 既存接続がないときのタイムアウト・CLI未導入・署名拒否・旧版・バージョン取得失敗 | `TimedOut` / `ToolMissing` / `ToolUntrusted` / `ToolVersionTooOld` / `ToolProbeFailed` を区別する。原因を特定できない失敗は `Unavailable` |
 | 接続済みtokenが401、再評価でも無効と確認 | AuthenticationRequired → ReauthenticationRequired、grant停止 |
 | 明示的な接続解除 | Succeeded → Disconnected、grant/cache失効 |
 | 接続候補の切替中に失敗 | 新candidateを破棄し旧接続を維持。旧接続も無効ならReauthenticationRequired |
@@ -473,11 +474,13 @@ CLI token自体のGitHub権限を縮小した保証ではない。
   一つのmonotonic deadline、キャンセル時の子孫終了を共通runnerが所有する。
 
 調査環境は`gh 2.93.0 (2026-05-27)`。この版でまずcontract fixtureを固定し、
-対応範囲は実測で広げる。将来の全versionを無検証で互換と判定しない。
+2.103.3でもアカウント照会、REST GET、PR・Issues・Actionsの表示を確認した。
 参考実装は[cli/cli v2.93.0](https://github.com/cli/cli/tree/v2.93.0)。
 
 T03ではこの境界を`CGhToolPolicy`として実装した。PATH検出は絶対path候補だけを使い、
-versionは2.93.0の測定済み形式を厳密に解析する。read argvは`api`、明示hostname、
+versionは数値で比較し、2.93.0以上を許可する。新しい版でも署名、アカウント、応答形式の検証を維持する。
+接続が成立しないときは、確定した原因をQueryAccountの状態で返す。未確認と認証要求を区別し、
+標準エラー出力や認証情報は渡さない。read argvは`api`、明示hostname、
 `GET`、include、固定API version header、検証済みrepository endpointだけで構成する。
 ambientのtoken、host/repository、debug、pager、browser/editor、forced TTY、socket、config sourceは
 共通runnerの環境除去で子へ継承しない。T04の接続候補が採用したconfig/tokenを明示的に渡すまでは、

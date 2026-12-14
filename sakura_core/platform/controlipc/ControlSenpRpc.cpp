@@ -145,7 +145,7 @@ bool IsOperation(std::uint8_t operation) noexcept
 
 bool IsAccountState(std::uint8_t state) noexcept
 {
-	return state <= static_cast<std::uint8_t>(EControlSenpAccountState::Unavailable);
+	return state <= static_cast<std::uint8_t>(EControlSenpAccountState::TimedOut);
 }
 
 bool IsStatus(std::uint8_t status) noexcept

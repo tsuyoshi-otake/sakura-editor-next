@@ -97,15 +97,24 @@ private:
 
 class ToolPlatform final : public IGhToolPlatform {
 public:
+	explicit ToolPlatform(GhToolAvailability failure = GhToolAvailability::Available) : m_failure(failure) {}
 	std::optional<GhToolResolution> ResolveExecutable() const override
 	{
+		if (m_failure == GhToolAvailability::NotInstalled) return std::nullopt;
 		return GhToolResolution{ L"C:/Tools/gh.exe", GhToolDiscovery::SearchPath };
 	}
-	bool VerifyExecutableTrust(const std::wstring&) const override { return true; }
-	GhProcessOutcome Run(const GhProcessInvocation&, HANDLE) const override
+	bool VerifyExecutableTrust(const std::wstring&) const override { return m_failure != GhToolAvailability::UntrustedExecutable; }
+	GhProcessOutcome Run(const GhProcessInvocation& invocation, HANDLE) const override
 	{
+		EXPECT_EQ(std::vector<std::wstring>{ L"--version" }, invocation.Arguments());
+		if (m_failure == GhToolAvailability::TimedOut) return { EBoundedProcessStatus::TimedOut, -1, {}, {} };
+		if (m_failure == GhToolAvailability::ProbeFailed) return { EBoundedProcessStatus::Succeeded, 0, Bytes("unknown"), {} };
+		if (m_failure == GhToolAvailability::UnsupportedVersion)
+			return { EBoundedProcessStatus::Succeeded, 0, Bytes("gh version 2.92.9 (old)\n"), {} };
 		return { EBoundedProcessStatus::Succeeded, 0, Bytes("gh version 2.93.0 (2026-05-27)\n"), {} };
 	}
+private:
+	GhToolAvailability m_failure;
 };
 
 class ProfileSource final : public ISenpGitHubProfileSource {
@@ -591,6 +600,32 @@ TEST(SenpGitHubToolExecutor, SeparatesAnUnadoptedProfileFromASignedOutOne)
 		fixture.Executor().QueryAccount(L"profile-1", signedOut));
 	EXPECT_EQ(0, signedOut.AccountGeneration());
 	EXPECT_EQ(EControlSenpAccountState::Disconnected, signedOut.AccountState());
+}
+
+TEST(SenpGitHubToolExecutor, PublishesTheFailedProbeReasonWithoutAccountAuthority)
+{
+	CSenpToolGrants grants(std::make_shared<Authority>());
+	Fixture fixture;
+	for (const auto [failure, state] : {
+		std::pair{ GhToolAvailability::NotInstalled, EControlSenpAccountState::ToolMissing },
+		std::pair{ GhToolAvailability::UntrustedExecutable, EControlSenpAccountState::ToolUntrusted },
+		std::pair{ GhToolAvailability::UnsupportedVersion, EControlSenpAccountState::ToolVersionTooOld },
+		std::pair{ GhToolAvailability::ProbeFailed, EControlSenpAccountState::ToolProbeFailed },
+		std::pair{ GhToolAvailability::TimedOut, EControlSenpAccountState::TimedOut } }) {
+		auto tool = std::make_shared<ToolPlatform>(failure);
+		auto platform = std::make_shared<CWindowsGhConnectionPlatform>(tool, L"C:/Sakura");
+		auto lifecycle = std::make_shared<CGhConnectionLifecycle>(platform, grants, L"profile-1", L"C:/Profiles/gh");
+		fixture.Profiles().SetLifecycle(lifecycle);
+		auto attempt = lifecycle->Begin(L"github.com", std::nullopt);
+		ASSERT_TRUE(attempt);
+		const auto probe = CGhToolPolicy(tool, L"C:/Sakura").Probe(nullptr);
+		ASSERT_EQ(failure, probe.Status());
+		(void)lifecycle->Complete(std::move(*attempt), probe, nullptr);
+		ControlSenpRpcResponse response;
+		ASSERT_EQ(EControlSenpRpcStatus::Succeeded, fixture.Executor().QueryAccount(L"profile-1", response));
+		EXPECT_EQ(0, response.AccountGeneration());
+		EXPECT_EQ(state, response.AccountState());
+	}
 }
 
 TEST(SenpGitHubToolExecutor, RefusesAReadBeforeAnAccountOrWorkspaceExists)

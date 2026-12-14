@@ -19,7 +19,6 @@
 namespace senp::github {
 namespace {
 
-constexpr std::uint32_t kSupportedMajor = 2, kSupportedMinor = 93, kSupportedPatch = 0;
 constexpr std::uint32_t kProbeTimeoutMilliseconds = 5000;
 constexpr std::uint32_t kReadTimeoutMilliseconds = 30000;
 constexpr std::size_t kProbeOutputBytes = 16u * 1024u;
@@ -273,7 +272,8 @@ GhToolVersion::GhToolVersion(const std::uint32_t major, const std::uint32_t mino
 	const std::uint32_t patch) noexcept : m_major(major), m_minor(minor), m_patch(patch) {}
 bool GhToolVersion::Supported() const noexcept
 {
-	return m_major == kSupportedMajor && m_minor == kSupportedMinor && m_patch == kSupportedPatch;
+	// Minimum 2.93.0. Every patch release of 2.93 meets the floor.
+	return m_major > 2 || (m_major == 2 && m_minor >= 93);
 }
 
 GhToolResolution::GhToolResolution(std::wstring executablePath, const GhToolDiscovery source) noexcept :

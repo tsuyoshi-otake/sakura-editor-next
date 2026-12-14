@@ -957,6 +957,27 @@ TEST(SenpControlToolReads, AnswersTheAccountFenceWithoutNamingAnOwnerOrAGrant)
 	EXPECT_EQ(0, broker->Issued());
 }
 
+TEST(SenpControlToolReads, PreservesToolDiagnosticsAcrossTheAccountQuery)
+{
+	for (const auto [wire, state] : {
+		std::pair{ EControlSenpAccountState::ToolMissing, SenpToolAccountState::ToolMissing },
+		std::pair{ EControlSenpAccountState::ToolUntrusted, SenpToolAccountState::ToolUntrusted },
+		std::pair{ EControlSenpAccountState::ToolVersionTooOld, SenpToolAccountState::ToolVersionTooOld },
+		std::pair{ EControlSenpAccountState::ToolProbeFailed, SenpToolAccountState::ToolProbeFailed },
+		std::pair{ EControlSenpAccountState::TimedOut, SenpToolAccountState::TimedOut } }) {
+		auto broker = std::make_shared<Broker>();
+		broker->SetAccountState(wire);
+		broker->SetAccountGeneration(0);
+		CFixedEndpointReader reader;
+		CSenpControlToolReads reads(Options(broker), reader);
+		reads.RefreshAccount();
+		ASSERT_TRUE(reads.WaitForSettled(kSettle));
+		EXPECT_EQ(state, reads.Account().State());
+		EXPECT_EQ(0, reads.Account().Generation());
+		EXPECT_EQ(0, broker->Issued());
+	}
+}
+
 TEST(SenpControlToolReads, ReportsTheFenceTheControlSideNamesWithoutCollapsingIt)
 {
 	auto broker = std::make_shared<Broker>();

@@ -13,7 +13,11 @@
 | GitHub 视图 | 「无法显示此视图。请在“扩展”中检查该扩展的状态。」 | [显示“无法显示此视图”](#显示无法显示此视图) |
 | GitHub 视图 | 「未检测到 GitHub CLI。请安装或检查 PATH。」 | [找不到 GitHub CLI](#找不到-github-cli) |
 | “帐户” | 「未检测到 GitHub CLI（请检查安装和 PATH）。」 | [找不到 GitHub CLI](#找不到-github-cli) |
-| GitHub 视图 | 「GitHub 工具以不受支持的版本响应。」 | [GitHub CLI 版本不匹配](#github-cli-版本不匹配) |
+| GitHub 视图 | 「GitHub CLI 版本过低。请更新到 2.93.0 或更高版本并重启编辑器。」 | [GitHub CLI 版本不匹配](#github-cli-版本不匹配) |
+| GitHub 视图 | 「无法读取 GitHub CLI 版本。请运行 gh --version，若失败请重新安装。」 | [GitHub CLI 版本不匹配](#github-cli-版本不匹配) |
+| GitHub 视图 | 「无法验证 gh.exe 的签名。请安装官方 GitHub CLI。」 | [找不到 GitHub CLI](#找不到-github-cli) |
+| GitHub 视图 | 「请在终端中运行 gh auth login 登录 GitHub。」 | [未登录 GitHub](#未登录-github) |
+| GitHub 视图 | 「GitHub 需要重新验证身份。请在终端中再次运行 gh auth login。」 | [未登录 GitHub](#未登录-github) |
 | “帐户” | 「GitHub CLI 没有帐户」 | [未登录 GitHub](#未登录-github) |
 
 “帐户”默认是活动栏（Activity Bar，界面边缘竖排的图标）最下方的图标。如果将 `workbench.activityBar.location` 设置为 `top` 或 `bottom`，它位于标题栏中。“帐户”菜单只显示状态，选择其中的项目不会执行任何操作。每次打开菜单时，应用会在后台检查状态，检查结果在下一次打开菜单时显示。更改 Git 或 GitHub CLI 的状态后，请打开菜单 2 次进行确认。
@@ -22,7 +26,7 @@
 
 提供 GitHub 视图的扩展目前无法提供该视图。原因不止一个，请按以下顺序检查。
 
-1. 如果同一个视图中还显示「未检测到 GitHub CLI。请安装或检查 PATH。」，请前往[找不到 GitHub CLI](#找不到-github-cli)。
+1. 请按照“详细信息”中的说明检查 GitHub CLI 的安装位置和签名。
 2. 打开“扩展”，检查提供该视图的扩展的状态。
 3. 如果能找到 GitHub CLI，请检查[GitHub CLI 版本不匹配](#github-cli-版本不匹配)。
 
@@ -37,7 +41,7 @@
 
 处理方法：
 
-1. 从 [GitHub CLI 2.93.0 发布页面](https://github.com/cli/cli/releases/tag/v2.93.0)获取 Windows 安装程序（64 位 Windows 使用 `gh_2.93.0_windows_amd64.msi`）并运行。GitHub 视图只使用此版本。原因请参阅[GitHub CLI 版本不匹配](#github-cli-版本不匹配)。
+1. 从 [GitHub CLI 发布页面](https://github.com/cli/cli/releases)下载并运行 Windows 安装程序。有关支持的版本，请参阅[GitHub CLI 版本不匹配](#github-cli-版本不匹配)。
 2. 重新启动 Sakura Editor NEXT。
 3. 打开“帐户”2 次，确认「未检测到 GitHub CLI」已消失。
 
@@ -50,7 +54,7 @@
 
 ## GitHub CLI 版本不匹配
 
-GitHub 视图使用的 GitHub CLI 只有 2.93.0 版本。比它新或旧的版本都不会被使用。“帐户”不检查版本，因此即使“帐户”中显示了帐户，也可能只有视图失败。
+GitHub 视图需要 GitHub CLI 2.93.0 或更高版本。“帐户”不检查版本，因此即使版本过低，也可能显示帐户名。
 
 1. 在终端中运行以下命令。
 
@@ -58,11 +62,13 @@ GitHub 视图使用的 GitHub CLI 只有 2.93.0 版本。比它新或旧的版�
    gh --version
    ```
 
-2. 确认第 1 行是否以 `gh version 2.93.0` 开头。
-3. 如果不是，请从 [GitHub CLI 2.93.0 发布页面](https://github.com/cli/cli/releases/tag/v2.93.0)获取 Windows 安装程序并重新安装。
+2. 检查第 1 行中 `gh version` 后的版本号是否为 `2.93.0` 或更高版本。
+3. 若版本过低或无法读取，请从[官方发布页面](https://github.com/cli/cli/releases)下载 Windows 安装程序并更新。
 4. 重新启动 Sakura Editor NEXT。
 
-如果用 `winget upgrade` 等方式自动更新 GitHub CLI，版本会变成 2.93.0 以外的版本，GitHub 视图将无法使用。
+如果 `gh --version` 的结果与提示不一致，请运行 `where.exe gh`，检查终端使用的程序与 Program Files 中的 `gh.exe` 是否相同。
+
+如果连接失败，请运行 `gh auth status` 并检查网络和代理设置。
 
 ## 找不到 Git
 
@@ -126,6 +132,7 @@ GitHub 视图不使用 `GH_TOKEN` 或 `GITHUB_TOKEN` 等环境变量中的令牌
 
 ## 官方说明
 
+- [GitHub CLI 2.103.3 发布](https://github.com/cli/cli/releases/tag/v2.103.3)
 - [GitHub CLI 2.93.0 发布](https://github.com/cli/cli/releases/tag/v2.93.0)
 - [安装 GitHub CLI](https://github.com/cli/cli#installation)
 - [下载 Git for Windows](https://git-scm.com/download/win)

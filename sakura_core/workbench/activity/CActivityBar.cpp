@@ -7,6 +7,7 @@
 #include "StdAfx.h"
 
 #include "workbench/activity/CActivityBar.h"
+#include "CSelectLang.h"
 #include "workbench/IconMetrics.h"
 #include "workbench/icons/CCodiconFont.h"
 #include "workbench/icons/CodiconsActivityIcons.h"
@@ -24,6 +25,7 @@
 #include <exception>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace workbench {
 namespace {
@@ -293,7 +295,8 @@ void CActivityBar::SetPalette(const ActivityBarPalette& palette) noexcept
 void CActivityBar::SetEntries(std::vector<ActivityBarEntry> entries)
 {
 	// A container the user was dragging may not exist any more.
-	m_model.SetEntries(std::move(entries));
+	const auto label = CSelectLang::LoadStringW(STR_WORKBENCH_ACTIVITY_ADDITIONAL_VIEWS);
+	m_model.SetEntries(std::move(entries), label.empty() ? L"Additional Views" : std::wstring(label));
 	m_dropInsertionIndex.reset();
 	if (!m_captureItem.empty() && !m_model.Contains(m_captureItem)) {
 		m_captureItem.clear();
@@ -307,6 +310,7 @@ void CActivityBar::SetEntries(std::vector<ActivityBarEntry> entries)
 void CActivityBar::SetSelectedItem(std::string_view containerId) noexcept
 {
 	m_model.SetSelectedItem(containerId);
+	UpdateTooltipRects();
 	Invalidate();
 }
 
@@ -322,6 +326,7 @@ void CActivityBar::SetItemEnabled(std::string_view containerId, bool enabled) no
 	if (index == ActivityBarModel::kNoIndex) return;
 	const bool oldEnabled = m_model.IsEnabled(containerId);
 	m_model.SetEnabled(containerId, enabled);
+	UpdateTooltipRects();
 	if (oldEnabled != enabled) {
 		accessibility::RaiseEnabledChanged(*this, static_cast<int>(index), oldEnabled, enabled);
 	}
@@ -356,7 +361,10 @@ bool CActivityBar::Invoke(std::string_view containerId) noexcept
 {
 	const auto requested = m_model.Invoke(containerId);
 	if (requested.empty()) return false;
-	accessibility::RaiseInvoked(*this, static_cast<int>(m_model.IndexOf(requested)));
+	const auto index = m_model.IndexOf(requested);
+	accessibility::RaiseInvoked(*this, static_cast<int>(index));
+	if (requested == activity::kOverflowActivityId) return ShowOverflowMenu();
+	if (m_model.GetButton(index).IsGlobalAction()) return InvokeGlobalAction(requested);
 	return InvokeRequest(requested);
 }
 
@@ -509,13 +517,7 @@ LRESULT CActivityBar::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 		SetHoverFromPoint(point);
 		Invalidate();
 		if (m_model.HitTest(point.x, point.y) != captured) return 0;
-		accessibility::RaiseInvoked(*this, static_cast<int>(m_model.IndexOf(captured)));
-		const auto index = m_model.IndexOf(captured);
-		if (index != ActivityBarModel::kNoIndex && m_model.GetButton(index).IsGlobalAction()) {
-			static_cast<void>(InvokeGlobalAction(captured));
-		} else {
-			static_cast<void>(InvokeRequest(captured));
-		}
+		static_cast<void>(Invoke(captured));
 		return 0;
 	}
 	case WM_CAPTURECHANGED:
@@ -559,10 +561,10 @@ void CActivityBar::RebuildTooltips()
 	}
 
 	m_tooltipLabels.clear();
-	m_tooltipLabels.reserve(m_model.GetButtonCount());
-	for (std::size_t index = 0; index < m_model.GetButtonCount(); ++index) {
-		m_tooltipLabels.emplace_back(m_model.GetButton(index).label);
-	}
+	// Keep the last tool registered with empty bounds while the menu is absent.
+	m_tooltipLabels.reserve(m_model.Entries().size() + 1);
+	for (const auto& entry : m_model.Entries()) m_tooltipLabels.push_back(entry.label);
+	m_tooltipLabels.push_back(m_model.OverflowLabel());
 	::SendMessageW(m_tooltip, TTM_SETMAXTIPWIDTH, 0, ScaleDip(240, m_model.GetDpi()));
 	for (std::size_t index = 0; index < m_tooltipLabels.size(); ++index) {
 		TOOLINFOW tool{};
@@ -580,7 +582,7 @@ void CActivityBar::UpdateTooltipRects() noexcept
 {
 	if (m_tooltip == nullptr || !::IsWindow(m_tooltip)) return;
 	::SendMessageW(m_tooltip, TTM_SETMAXTIPWIDTH, 0, ScaleDip(240, m_model.GetDpi()));
-	for (std::size_t index = 0; index < m_model.GetButtonCount(); ++index) {
+	for (std::size_t index = 0; index < m_tooltipLabels.size(); ++index) {
 		const auto bounds = m_model.GetButton(index).bounds;
 		TOOLINFOW tool{};
 		tool.cbSize = sizeof(tool);
@@ -688,7 +690,7 @@ void CActivityBar::Paint() noexcept
 
 	::SetBkMode(buffer, TRANSPARENT);
 	EnsureIconFont();
-	for (std::size_t index = 0; index < m_model.GetButtonCount(); ++index) {
+	for (const auto index : m_model.RenderedIndices()) {
 		const auto button = m_model.GetButton(index);
 		RECT bounds{ button.bounds.left, button.bounds.top, button.bounds.right, button.bounds.bottom };
 		if (bounds.bottom <= bounds.top || bounds.right <= bounds.left) continue;
@@ -819,6 +821,42 @@ bool CActivityBar::InvokeGlobalAction(std::string_view actionId) noexcept
 	}
 }
 
+bool CActivityBar::ShowOverflowMenu() noexcept
+try {
+	if (!m_window || !m_model.HasOverflow()) return false;
+	const auto bounds = m_model.GetButton(m_model.Entries().size()).bounds;
+	const bool above = m_location == ActivityBarLocation::Bottom;
+	POINT anchor{ bounds.left, above ? bounds.top : bounds.bottom };
+	if (!::ClientToScreen(m_window, &anchor)) return false;
+
+	// The menu pumps messages. Preserve IDs rather than positions, and reject a
+	// selection if the owner or its entry disappeared while the menu was open.
+	const auto lifetime = m_accessibilityLifetime;
+	std::vector<std::string> ids;
+	const std::unique_ptr<std::remove_pointer_t<HMENU>, decltype(&::DestroyMenu)> menu(::CreatePopupMenu(), ::DestroyMenu);
+	if (!menu) return false;
+	for (std::size_t i = 0; i < m_model.Entries().size(); ++i) {
+		if (!m_model.IsOverflowed(i)) continue;
+		const auto button = m_model.GetButton(i);
+		ids.emplace_back(button.id);
+		std::wstring title;
+		for (const auto ch : button.label) {
+			if (ch == L'&') title += L'&';
+			title += ch;
+		}
+		if (button.badge) title += L" (" + activity::FormatActivityBarBadge(button.badge->Number()) + L")";
+		const UINT flags = MF_STRING | (button.enabled ? MF_ENABLED : MF_GRAYED) | (button.selected ? MF_CHECKED : 0);
+		if (!::AppendMenuW(menu.get(), flags, ids.size(), title.c_str())) return false;
+	}
+	if (ids.empty()) return false;
+	const auto command = ::TrackPopupMenuEx(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN
+		| (above ? TPM_BOTTOMALIGN : TPM_TOPALIGN), anchor.x, anchor.y, m_window, nullptr);
+	if (!lifetime->IsAlive() || command <= 0 || static_cast<std::size_t>(command) > ids.size()) return false;
+	return Invoke(ids[command - 1]);
+} catch (const std::exception&) {
+	return false;
+}
+
 bool CActivityBar::ShowLocationContextMenu(POINT screenPoint) noexcept
 {
 	if (!m_onLocationRequest || m_window == nullptr) return false;
@@ -944,34 +982,31 @@ bool CActivityBar::HandleNavigationKey(WPARAM key) noexcept
 		const auto focused = m_model.GetFocusedItem();
 		if (!focused.empty()) accessibility::RaiseFocusChanged(*this, static_cast<int>(m_model.IndexOf(focused)));
 	}
-	if (!invoked.empty()) accessibility::RaiseInvoked(*this, static_cast<int>(m_model.IndexOf(invoked)));
-	const auto index = m_model.IndexOf(invoked);
-	if (index != ActivityBarModel::kNoIndex && m_model.GetButton(index).IsGlobalAction()) {
-		static_cast<void>(InvokeGlobalAction(invoked));
-	} else {
-		static_cast<void>(InvokeRequest(invoked));
-	}
+	if (!invoked.empty()) static_cast<void>(Invoke(invoked));
 	return true;
 }
 
 int CActivityBar::AccessibilityChildCount(int parentId) const noexcept
 {
-	return parentId == -1 ? static_cast<int>(m_model.GetButtonCount()) : 0;
+	return parentId == -1 ? static_cast<int>(m_model.RenderedIndices().size()) : 0;
 }
 
 int CActivityBar::AccessibilityChildAt(int parentId, int index) const noexcept
 {
-	return parentId == -1 && index >= 0 && index < static_cast<int>(m_model.GetButtonCount()) ? index : -1;
+	const auto& rendered = m_model.RenderedIndices();
+	return parentId == -1 && index >= 0 && index < static_cast<int>(rendered.size())
+		? static_cast<int>(rendered[index]) : -1;
 }
 
 int CActivityBar::AccessibilityParent(int nodeId) const noexcept
 {
-	return nodeId >= 0 && nodeId < static_cast<int>(m_model.GetButtonCount()) ? -1 : -2;
+	return nodeId >= 0 && nodeId < static_cast<int>(m_model.GetButtonCount())
+		&& m_model.GetButton(nodeId).visible ? -1 : -2;
 }
 
 accessibility::CustomUiAutomationNode CActivityBar::AccessibilityNode(int nodeId) const
 {
-	if (nodeId < 0 || nodeId >= static_cast<int>(m_model.GetButtonCount())) return {};
+	if (AccessibilityParent(nodeId) != -1) return {};
 	const auto button = m_model.GetButton(static_cast<std::size_t>(nodeId));
 	return {
 		nodeId,
@@ -996,13 +1031,13 @@ int CActivityBar::AccessibilityFocusedNode() const noexcept
 
 bool CActivityBar::AccessibilityInvoke(int nodeId) noexcept
 {
-	if (nodeId < 0 || nodeId >= static_cast<int>(m_model.GetButtonCount())) return false;
+	if (AccessibilityParent(nodeId) != -1) return false;
 	return Invoke(m_model.IdAt(static_cast<std::size_t>(nodeId)));
 }
 
 void CActivityBar::AccessibilitySetFocus(int nodeId) noexcept
 {
-	if (nodeId < 0 || nodeId >= static_cast<int>(m_model.GetButtonCount())) return;
+	if (AccessibilityParent(nodeId) != -1) return;
 	m_model.SetFocusedItem(m_model.IdAt(static_cast<std::size_t>(nodeId)));
 	Invalidate();
 }

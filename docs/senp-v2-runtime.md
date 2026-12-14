@@ -135,7 +135,7 @@ Tree/document/commandへ反映し、派生処理がなければ明示的に`Fini
 ## GitHub CLIの閉じたprocess policy（T03）
 
 `CGhToolPolicy`は`WindowsExecutableResolver`で相対PATHとcurrent directoryを無視し、
-検出した絶対`gh.exe`へ`--version`を直接渡す。対応contractは実測した2.93.0だけで、
+検出した絶対`gh.exe`へ`--version`を直接渡す。バージョン番号を数値で比較し、2.93.0以上を許可する。
 未導入、未知形式、未対応version、起動失敗、timeout、cancel、出力超過を別のterminalにする。
 
 repository readはhostname、owner、repository、最大16個のASCII path segmentを検証してから、

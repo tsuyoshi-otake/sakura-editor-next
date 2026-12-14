@@ -125,7 +125,7 @@ TEST(GhToolPolicy, ReportsMissingMalformedAndUnsupportedVersionsExplicitly)
 	EXPECT_EQ(GhToolAvailability::ProbeFailed, policy.Probe(nullptr).Status());
 }
 
-TEST(GhToolPolicy, AcceptsOnlyTheMeasuredCliContractVersion)
+TEST(GhToolPolicy, AcceptsTheMinimumCliVersion)
 {
 	auto platform = std::make_shared<FakePlatform>();
 	const auto probe = Policy(platform).Probe(nullptr);
@@ -136,6 +136,31 @@ TEST(GhToolPolicy, AcceptsOnlyTheMeasuredCliContractVersion)
 	EXPECT_EQ(0U, probe.Version()->Patch());
 	ASSERT_EQ(1U, platform->Invocations().size());
 	EXPECT_EQ(std::vector<std::wstring>{ L"--version" }, platform->Invocations()[0].Arguments());
+}
+
+TEST(GhToolPolicy, ComparesVersionNumbersAgainstTheInclusiveMinimum)
+{
+	auto platform = std::make_shared<FakePlatform>();
+	const auto policy = Policy(platform);
+	platform->SetOutcome({ EBoundedProcessStatus::Succeeded, 0,
+		Bytes("gh version 2.103.3 (2026-10-26)\nhttps://github.com/cli/cli/releases/tag/v2.103.3\n"), {} });
+	const auto probe = policy.Probe(nullptr);
+	ASSERT_EQ(GhToolAvailability::Available, probe.Status());
+	ASSERT_TRUE(probe.Version());
+	EXPECT_EQ(103U, probe.Version()->Minor());
+	EXPECT_EQ(3U, probe.Version()->Patch());
+	for (const auto version : { "2.93.1", "2.94.0", "2.103.4", "3.0.0", "10.0.0" }) {
+		SCOPED_TRACE(version);
+		platform->SetOutcome({ EBoundedProcessStatus::Succeeded, 0,
+			Bytes(std::string("gh version ") + version + " (newer)\n"), {} });
+		EXPECT_EQ(GhToolAvailability::Available, policy.Probe(nullptr).Status());
+	}
+	for (const auto version : { "1.999.999", "2.9.99", "2.92.999" }) {
+		SCOPED_TRACE(version);
+		platform->SetOutcome({ EBoundedProcessStatus::Succeeded, 0,
+			Bytes(std::string("gh version ") + version + " (older)\n"), {} });
+		EXPECT_EQ(GhToolAvailability::UnsupportedVersion, policy.Probe(nullptr).Status());
+	}
 }
 
 TEST(GhToolPolicy, RejectsAnExecutableThatFailsPublisherVerificationWithoutInvokingIt)
@@ -289,12 +314,12 @@ TEST(GhToolPolicy, RequiresAnAvailableProbeAndPreservesEveryProcessTerminal)
 {
 	auto platform = std::make_shared<FakePlatform>();
 	auto policy = Policy(platform);
-	platform->SetOutcome({ EBoundedProcessStatus::Succeeded, 0, Bytes("gh version 3.0.0 (future)\n"), {} });
+	platform->SetOutcome({ EBoundedProcessStatus::Succeeded, 0, Bytes("gh version 2.92.9 (old)\n"), {} });
 	const auto unsupported = policy.Probe(nullptr);
 	EXPECT_EQ(GhRepositoryReadStatus::UnsupportedVersion,
 		policy.ReadRepository(unsupported, Read(), nullptr).Status());
 
-	platform->SetOutcome({ EBoundedProcessStatus::Succeeded, 0, Bytes("gh version 2.93.0 (supported)\n"), {} });
+	platform->SetOutcome({ EBoundedProcessStatus::Succeeded, 0, Bytes("gh version 3.0.0 (supported)\n"), {} });
 	const auto supported = policy.Probe(nullptr);
 	platform->SetThrowOnRun(true);
 	EXPECT_EQ(GhRepositoryReadStatus::LaunchFailed,

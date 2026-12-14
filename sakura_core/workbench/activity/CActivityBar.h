@@ -192,6 +192,7 @@ private:
 	[[nodiscard]] bool InvokeRequest(std::string_view containerId) noexcept;
 	[[nodiscard]] bool InvokeGlobalAction(std::string_view actionId) noexcept;
 	[[nodiscard]] bool ShowLocationContextMenu(POINT screenPoint) noexcept;
+	[[nodiscard]] bool ShowOverflowMenu() noexcept;
 	[[nodiscard]] bool HandleNavigationKey(WPARAM key) noexcept;
 	void SetHoverFromPoint(POINT point) noexcept;
 	//! True once the pointer has left the system drag threshold while a button is held.

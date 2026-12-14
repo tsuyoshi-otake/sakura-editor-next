@@ -68,7 +68,8 @@ Control IPCには既存Hello後のSENP専用要求・応答を追加し、OSが�
 拒否・例外・不正応答はsession破棄と一つの終端応答を伴い、自動再生成しない。43件のIPC/grant検証と
 3,961件のinventory照合が合格。Controlの具体的なpackage authority/brokerとEditor clientは続く結合工程で、
 handler未構成時はUnsupportedVersionを返す。
-T03はPATHの相対/CWD候補を拒否して絶対`gh.exe`だけを検出し、実測した2.93.0を厳密に選択する。
+T03はPATHの相対/CWD候補を拒否して絶対`gh.exe`だけを検出し、当初は実測した2.93.0だけを許可した。
+その後、2.103.3で動作を確認し、2.93.0以上を受け入れる下限判定に変更した。
 拡張が渡せるのは検証済みhost/repository/path segmentだけで、実行argvは固定REST GET、
 ambient token・host/repository・debug・pager・browser・editor・TTY/socket/config overrideは子環境から除く。
 `GhToolPolicy.*:BoundedProcessRunner.*:GitCommandRunner.*`の21件、3,871件のinventory、no-op buildが合格した。

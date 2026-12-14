@@ -377,18 +377,32 @@ TEST(ControlSenpRpc, RoundTripsTheAccountAnswerAndRefusesAnUnusableOne)
 	EXPECT_EQ(4, decoded->AccountGeneration());
 	EXPECT_EQ(EControlSenpAccountState::ReauthenticationRequired, decoded->AccountState());
 
+	for (const auto state : { EControlSenpAccountState::ToolMissing, EControlSenpAccountState::ToolUntrusted,
+		EControlSenpAccountState::ToolVersionTooOld, EControlSenpAccountState::ToolProbeFailed,
+		EControlSenpAccountState::TimedOut }) {
+		ControlSenpRpcResponse refused;
+		refused.SetStatus(EControlSenpRpcStatus::Succeeded);
+		refused.SetAccountState(state);
+		const auto wire = EncodeControlSenpRpcResponse(refused);
+		ASSERT_TRUE(wire);
+		const auto parsed = DecodeControlSenpRpcResponse(*wire);
+		ASSERT_TRUE(parsed);
+		EXPECT_EQ(0, parsed->AccountGeneration());
+		EXPECT_EQ(state, parsed->AccountState());
+	}
+
 	auto negative = answered;
 	negative.SetAccountGeneration(-1);
 	EXPECT_FALSE(EncodeControlSenpRpcResponse(negative));
 
 	auto foreignState = answered;
-	foreignState.SetAccountState(static_cast<EControlSenpAccountState>(9));
+	foreignState.SetAccountState(static_cast<EControlSenpAccountState>(11));
 	EXPECT_FALSE(EncodeControlSenpRpcResponse(foreignState));
 
 	// The state is the last byte on the wire. A value outside the enum must be
 	// refused rather than cast into a state the editor would then act on.
 	auto badState = *encoded;
-	badState.back() = 9;
+	badState.back() = 11;
 	EXPECT_FALSE(DecodeControlSenpRpcResponse(badState));
 }
 

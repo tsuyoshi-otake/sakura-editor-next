@@ -63,6 +63,33 @@ protected:
 	HWND parent{};
 };
 
+TEST_F(DebugWorkbenchWindowTest, SidebarButtonsEraseWithTheThemeBeforeOwnerDraw)
+{
+	LocalDebugService service;
+	DebugWorkbenchTool sidebar(service, DebugSurface::RunAndDebug);
+	ASSERT_TRUE(sidebar.Create(parent));
+	sidebar.Layout({ 0, 0, 350, 640 }, 96);
+	const auto button = ::FindWindowExW(sidebar.GetHwnd(), nullptr, L"BUTTON", nullptr);
+	ASSERT_NE(nullptr, button);
+	const auto screen = ::GetDC(button);
+	const auto dc = ::CreateCompatibleDC(screen);
+	const auto pixel = ::CreateCompatibleBitmap(screen, 1, 1);
+	::ReleaseDC(button, screen);
+	const auto previous = ::SelectObject(dc, pixel);
+	for (const auto mode : { theme::ThemeMode::Dark, theme::ThemeMode::Light }) {
+		const auto palette = theme::CThemeService::PaletteFor(mode);
+		sidebar.SetPalette(palette);
+		sidebar.SetVisible(true);
+		::SetPixel(dc, 0, 0, RGB(255, 0, 255));
+		::SendMessageW(button, WM_ERASEBKGND, reinterpret_cast<WPARAM>(dc), 0);
+		EXPECT_EQ(palette.sideBar.ToColorRef(), ::GetPixel(dc, 0, 0));
+		sidebar.SetVisible(false);
+	}
+	::SelectObject(dc, previous);
+	::DeleteObject(pixel);
+	::DeleteDC(dc);
+}
+
 TEST_F(DebugWorkbenchWindowTest, BreakpointBelongsToTheServiceAndTheCorrectView)
 {
 	LocalDebugService service;
@@ -153,6 +180,28 @@ private:
 	std::string pending;
 	int& closed;
 };
+
+TEST_F(DebugWorkbenchWindowTest, ConsoleShowsTheEmptyStateOnceAndRevealsTheFirstSession)
+{
+	int closed = 0;
+	LocalDebugService service([&] { return std::make_unique<EarlyOutputAdapter>(1, closed); });
+	DebugWorkbenchTool console(service, DebugSurface::Console);
+	ASSERT_TRUE(console.Create(parent));
+	console.Layout({ 0, 0, 760, 260 }, 96);
+	console.SetVisible(true);
+	const auto selector = ::GetDlgItem(console.GetHwnd(), 6);
+	const auto status = ::GetDlgItem(console.GetHwnd(), 7);
+	ASSERT_NE(nullptr, selector);
+	ASSERT_NE(nullptr, status);
+	EXPECT_EQ(0L, ::GetWindowLongW(selector, GWL_STYLE) & WS_VISIBLE);
+	EXPECT_FALSE(ControlText(status).empty());
+	DebugWorkbenchTool sidebar(service, DebugSurface::RunAndDebug);
+	sidebar.SetLaunchSource(Source);
+	ASSERT_TRUE(sidebar.StartSelected());
+	console.Refresh();
+	EXPECT_NE(0L, ::GetWindowLongW(selector, GWL_STYLE) & WS_VISIBLE);
+	EXPECT_EQ(1, ::SendMessageW(selector, CB_GETCOUNT, 0, 0));
+}
 
 TEST_F(DebugWorkbenchWindowTest, SwitchingAndHidingTheConsoleDoesNotRestartOrMixSessions)
 {

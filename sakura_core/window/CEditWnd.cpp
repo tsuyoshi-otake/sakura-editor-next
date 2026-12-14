@@ -7055,8 +7055,25 @@ bool CEditWnd::InitializeSenpWindowExtensions()
 		senp::EffectRuntimeFactory{},
 		[this] {
 			using Diagnostic = workbench::SenpGitHubCliDiagnostic;
-			if (!m_accountDiscoveryService) return Diagnostic::None;
-			return m_accountDiscoveryService->GitHubCliExecutableMissing()
+			// Read the settled control-side check. Accounts only searches PATH,
+			// while the control side prefers the Program Files installation.
+			using State = workbench::editor::SenpToolAccountState;
+			if (m_senpToolReads) {
+				switch (m_senpToolReads->Account().State()) {
+				case State::ToolMissing: return Diagnostic::ExecutableMissing;
+				case State::ToolUntrusted: return Diagnostic::Untrusted;
+				case State::ToolVersionTooOld: return Diagnostic::VersionTooOld;
+				case State::ToolProbeFailed: return Diagnostic::ProbeFailed;
+				case State::TimedOut: return Diagnostic::TimedOut;
+				case State::Disconnected: return Diagnostic::SignInRequired;
+				case State::ReauthenticationRequired: return Diagnostic::Reauthenticate;
+				case State::Checking: return Diagnostic::Checking;
+				case State::Unavailable: return Diagnostic::Unavailable;
+				case State::Connected:
+				case State::Unknown: return Diagnostic::None;
+				}
+			}
+			return m_accountDiscoveryService && m_accountDiscoveryService->GitHubCliExecutableMissing()
 				? Diagnostic::ExecutableMissing : Diagnostic::None;
 		});
 	m_senpWindowExtensionsActive = true;

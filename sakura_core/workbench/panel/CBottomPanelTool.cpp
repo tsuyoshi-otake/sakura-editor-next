@@ -8,6 +8,7 @@
 #include "workbench/panel/CBottomPanelTool.h"
 #include "CSelectLang.h"
 #include "debug/window/DebugWorkbenchTool.h"
+#include "workbench/controls/CInputBoxGeometry.h"
 #include "workbench/controls/COverlayScrollbar.h"
 #include "workbench/explorer/ExplorerFileIcon.h"
 #include "workbench/icons/CSetiFont.h"
@@ -338,8 +339,9 @@ struct CBottomPanelTool::Impl {
 	//! (smart-scroll click lock) and the include-match highlight decorations.
 	HMODULE outputRichEditModule = nullptr;
 	RECT terminalHeaderBounds{};
-	RECT problemsHeaderBounds{};
-	RECT outputHeaderBounds{};
+	RECT filterFrame{};
+	RECT findFrame{};
+	int inputLineHeight{};
 	RECT bounds{};
 	unsigned int dpi = kDefaultDpi;
 	theme::ThemePalette palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
@@ -365,7 +367,6 @@ struct CBottomPanelTool::Impl {
 	//! `problems.action.showMultilineMessage`/`showSinglelineMessage` state;
 	//! upstream's MarkersView multiline default is true.
 	bool problemsMultiline = true;
-	bool problemsFilterInHeader = true;
 	//! Set while the tool itself rewrites the filter input, so the resulting
 	//! EN_CHANGE is not mistaken for the user typing.
 	bool problemsFilterUpdating = false;
@@ -456,12 +457,13 @@ struct CBottomPanelTool::Impl {
 		const bool viewAction = IsProblemsViewActionId(id) || IsOutputViewActionId(id);
 		const bool activeTab = tab && activeContainerId == buttonContainerId;
 		const bool pressed = (item.itemState & ODS_SELECTED) != 0;
-		const HBRUSH background = (activeTab || pressed || viewAction) ? raisedBrush : panelBrush;
+		const HBRUSH background = (activeTab || pressed) ? raisedBrush : panelBrush;
 		if (background) ::FillRect(item.hDC, &item.rcItem, background);
-		// The button's own height is the header height: LayoutChildren places
-		// every header cell at the top of the row with the row's full height.
-		FillHeaderRule(item.hDC, item.rcItem, item.rcItem.bottom - item.rcItem.top, dpi,
-			palette.border.ToColorRef());
+		// The filter action follows its edit into the body on narrow panels.
+		if (id != kProblemsFilterButton || filterFrame.top < Scale(kPanelHeaderHeightDip, dpi)) {
+			FillHeaderRule(item.hDC, item.rcItem, item.rcItem.bottom - item.rcItem.top, dpi,
+				palette.border.ToColorRef());
+		}
 
 		if (action) {
 			const int centerX = (item.rcItem.left + item.rcItem.right) / 2;
@@ -762,21 +764,9 @@ struct CBottomPanelTool::Impl {
 		if (!window) return;
 		const int width = std::max(0L, bounds.right - bounds.left);
 		const int height = std::max(0L, bounds.bottom - bounds.top);
-		// The Output view's filter widget follows the same upstream rule as
-		// Problems: it stays in the view title while the pane is wide enough
-		// and drops into a body row below 600x100. The find widget is always a
-		// body row. The selector row budget below is those body rows' height.
 		const bool outputActivePage = IsActivePageAttached() && activeContainerId == containerIds::Output;
-		const int contentEstimate = std::max(0,
-			height - std::min(height, Scale(kPanelHeaderHeightDip, dpi)));
-		outputFilterInHeader = !(width < Scale(kProblemsFilterWidthDipThreshold, dpi)
-			&& contentEstimate > Scale(kProblemsFilterHeightDipThreshold, dpi));
-		const int outputRowsDip = (outputActivePage && !outputFilterInHeader
-				? kProblemsFilterRowHeightDip : 0)
-			+ (outputActivePage && outputFindVisible ? kOutputFindRowHeightDip : 0);
-		const auto vertical = CalculateBottomPanelVerticalLayout(
-			height, Scale(kPanelHeaderHeightDip, dpi), Scale(outputRowsDip, dpi));
-		const int headerHeight = vertical.headerHeight;
+		const bool problemsActive = IsActivePageAttached() && activeContainerId == containerIds::Problems;
+		const int headerHeight = std::min(height, Scale(kPanelHeaderHeightDip, dpi));
 		const int actionWidth = Scale(30, dpi);
 		::SetWindowPos(window, nullptr, bounds.left, bounds.top, width, height,
 			SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW | SWP_NOCOPYBITS);
@@ -797,6 +787,13 @@ struct CBottomPanelTool::Impl {
 				child, left, top, std::max(0, childWidth), std::max(0, childHeight), visible };
 		};
 
+		filterFrame = findFrame = {};
+		const auto placeInput = [&](HWND edit, int left, int top, int w, int h) {
+			auto& frame = edit == outputFindEdit ? findFrame : filterFrame;
+			frame = { left, top, left + w, top + h };
+			const auto line = controls::CenterSingleLineEditor(frame, inputLineHeight, Scale(5, dpi), Scale(16, dpi));
+			place(edit, line.left, line.top, line.right - line.left, line.bottom - line.top);
+		};
 		int commonActionLeft = width;
 		const auto placeAction = [&](HWND button, bool visible) {
 			if (!button) return;
@@ -827,26 +824,38 @@ struct CBottomPanelTool::Impl {
 			desiredTabWidthTotal += Scale(desired, dpi);
 			++remainingTabs;
 		}
-		const int minimumTabArea = std::min(commonActionLeft, desiredTabWidthTotal + Scale(20, dpi));
-		// The Output view title needs its filter, selector and actions at their
-		// upstream sizes (#422); a 260 DIP region left the filter about 70 DIP.
-		const int desiredToolbarWidth = outputActivePage
-			? OutputViewTitlePreferredWidth(OutputTitleMetrics(), outputFilterInHeader)
-			: Scale(260, dpi);
-		const int toolbarWidth = std::min(desiredToolbarWidth,
-			std::max(0, commonActionLeft - minimumTabArea));
+		// FilterViewPane's width rule alone cannot account for the native tab
+		// strip. Also move the edit to the body when the actual title cannot
+		// accommodate it. Decide before allocating the find row or placing HWNDs.
+		const int room = std::max(0, commonActionLeft - desiredTabWidthTotal - Scale(20, dpi));
+		const bool preferHeader = !(width < Scale(kProblemsFilterWidthDipThreshold, dpi)
+			&& height - headerHeight > Scale(kProblemsFilterHeightDipThreshold, dpi));
+		const auto metrics = OutputTitleMetrics();
+		const int viewActionWidth = Scale(28, dpi);
+		const int filterBadgeWidth = problemsView.visibleMarkers != problemsView.totalMarkers
+			? Scale(110, dpi) : 0;
+		const int problemsExtras = viewActionWidth * 2 + filterBadgeWidth + Scale(8, dpi);
+		const bool problemsFilterInHeader = preferHeader && room >= problemsExtras + metrics.filterMinimumWidth;
+		outputFilterInHeader = preferHeader && CalculateOutputViewTitleLayout(0, room, metrics, true).filterWidth > 0;
+		const int filterRowHeight = Scale(kProblemsFilterRowHeightDip, dpi);
+		const int outputRows = (outputActivePage && !outputFilterInHeader ? filterRowHeight : 0)
+			+ (outputActivePage && outputFindVisible ? Scale(kOutputFindRowHeightDip, dpi) : 0);
+		const auto vertical = CalculateBottomPanelVerticalLayout(height, headerHeight, outputRows);
+
+		int toolbarWidth = std::min(Scale(260, dpi), room);
+		if (outputActivePage) {
+			// Leave the actions and a usable selector even when tabs must shrink.
+			const int minimum = metrics.actionWidth * metrics.actionCount + metrics.selectorGap + Scale(64, dpi);
+			toolbarWidth = std::min(OutputViewTitlePreferredWidth(metrics, outputFilterInHeader),
+				std::max(room, std::min(minimum, commonActionLeft / 2)));
+		} else if (problemsActive) {
+			toolbarWidth = problemsFilterInHeader ? std::min(room, problemsExtras + Scale(200, dpi))
+				: std::min(viewActionWidth, commonActionLeft);
+		}
 		const int toolbarLeft = std::max(0, commonActionLeft - toolbarWidth);
 		terminalHeaderBounds = IsActivePageAttached() && activeContainerId == containerIds::Terminal
 			&& toolbarWidth > 0 && headerHeight > 0
 			? RECT{ toolbarLeft, 0, commonActionLeft, headerHeight } : RECT{};
-		// VS Code's view-title area: the Problems view's filter widget and
-		// Collapse All action share the same physical row as the tabs, using the
-		// region the terminal toolbar uses when Terminal is the active page.
-		problemsHeaderBounds = RECT{ toolbarLeft, 0, commonActionLeft, headerHeight };
-		// The Output view's title actions occupy the same physical view-title
-		// region: channel selector, filter widget, Clear Output, the scroll
-		// lock toggle, and the `...` menu, in upstream's ViewTitle order.
-		outputHeaderBounds = RECT{ toolbarLeft, 0, commonActionLeft, headerHeight };
 
 		int remainingWidth = std::min(toolbarLeft, desiredTabWidthTotal);
 		int tabLeft = 0;
@@ -878,74 +887,42 @@ struct CBottomPanelTool::Impl {
 				sharedPages->SetPageVisible(containerId, false);
 			}
 		}
-		// Problems view chrome. Upstream's FilterViewPane keeps the filter widget
-		// in the view title while the pane is wide enough; below 600x100 it drops
-		// into a 44px row at the top of the body.
-		const bool problemsActive = IsActivePageAttached() && activeContainerId == containerIds::Problems;
-		problemsFilterInHeader = !(width < Scale(kProblemsFilterWidthDipThreshold, dpi)
-			&& vertical.contentHeight > Scale(kProblemsFilterHeightDipThreshold, dpi));
-		const int viewActionWidth = Scale(28, dpi);
-		const int filterBadgeWidth = problemsView.visibleMarkers != problemsView.totalMarkers
-			? Scale(110, dpi) : 0;
-		const int filterRowHeight = Scale(kProblemsFilterRowHeightDip, dpi);
-		const int filterRowTop = vertical.contentTop;
-		const int treeTop = problemsFilterInHeader ? vertical.contentTop : vertical.contentTop + filterRowHeight;
-		const int treeHeight = std::max(0, vertical.contentTop + vertical.contentHeight - treeTop);
+		// Each HWND must appear once in the deferred positioning transaction.
+		// A hide followed by a show of the same edit can leave it hidden.
+		const int bodyFilterHeight = std::min(filterRowHeight, vertical.contentHeight);
+		const int treeTop = vertical.contentTop + (problemsFilterInHeader ? 0 : bodyFilterHeight);
+		const int treeHeight = vertical.contentTop + vertical.contentHeight - treeTop;
 		const bool problemsEmpty = problemsActive
 			&& problemsView.emptyState != win32::EProblemsViewEmptyState::None;
-		if (problemsActive && !::IsRectEmpty(&problemsHeaderBounds)) {
-			// Collapse All is a view-title action (MenuId.ViewTitle, 'navigation').
-			const int headerLeft = static_cast<int>(problemsHeaderBounds.left);
-			int actionRight = static_cast<int>(problemsHeaderBounds.right);
-			place(problemsCollapseAllButton, std::max(headerLeft, actionRight - viewActionWidth),
-				0, std::min(viewActionWidth, actionRight - headerLeft), headerHeight, true);
-			actionRight -= viewActionWidth;
-			if (problemsFilterInHeader) {
-				int widgetRight = actionRight;
-				place(problemsFilterButton, std::max(headerLeft, widgetRight - viewActionWidth),
-					0, viewActionWidth, headerHeight, true);
-				widgetRight -= viewActionWidth;
-				const int badgeWidth = std::min(filterBadgeWidth, std::max(0, widgetRight - headerLeft));
-				place(problemsFilterBadge, widgetRight - badgeWidth, 0, badgeWidth, headerHeight,
-					badgeWidth > 0);
-				widgetRight -= badgeWidth;
-				const int editHeight = Scale(24, dpi);
-				const int editTop = std::max(0, (headerHeight - editHeight) / 2);
-				place(problemsFilterEdit, headerLeft + Scale(4, dpi), editTop,
-					std::max(0, widgetRight - headerLeft - Scale(8, dpi)), editHeight, true);
-			} else {
-				place(problemsFilterEdit, 0, 0, 0, 0, false);
-				place(problemsFilterBadge, 0, 0, 0, 0, false);
-				place(problemsFilterButton, 0, 0, 0, 0, false);
-			}
+		if (problemsActive) {
+			const int collapseLeft = std::max(toolbarLeft, commonActionLeft - viewActionWidth);
+			place(problemsCollapseAllButton, collapseLeft, 0, commonActionLeft - collapseLeft, headerHeight);
+			const int rowTop = problemsFilterInHeader ? 0 : vertical.contentTop;
+			const int rowHeight = problemsFilterInHeader ? headerHeight : bodyFilterHeight;
+			const int left = problemsFilterInHeader ? toolbarLeft + Scale(4, dpi) : Scale(8, dpi);
+			const int right = problemsFilterInHeader ? collapseLeft : width;
+			const int buttonLeft = std::max(0, right - viewActionWidth);
+			place(problemsFilterButton, buttonLeft, rowTop, right - buttonLeft, rowHeight);
+			const int badgeRight = std::max(0, buttonLeft - (problemsFilterInHeader ? 0 : Scale(4, dpi)));
+			const int badgeWidth = std::min(filterBadgeWidth, std::max(0, badgeRight - left - metrics.filterMinimumWidth));
+			place(problemsFilterBadge, badgeRight - badgeWidth, rowTop, badgeWidth, rowHeight, badgeWidth > 0);
+			const int editHeight = std::min(Scale(24, dpi), rowHeight);
+			const int padding = problemsFilterInHeader ? Scale(4, dpi) : 0;
+			placeInput(problemsFilterEdit, left, rowTop + (rowHeight - editHeight) / 2,
+				std::max(0, badgeRight - badgeWidth - padding - left), editHeight);
 		} else {
 			place(problemsCollapseAllButton, 0, 0, 0, 0, false);
 			place(problemsFilterEdit, 0, 0, 0, 0, false);
 			place(problemsFilterBadge, 0, 0, 0, 0, false);
 			place(problemsFilterButton, 0, 0, 0, 0, false);
 		}
-		if (problemsActive && !problemsFilterInHeader) {
-			// The filter widget in the body row: input, badge, funnel (right-aligned).
-			int widgetRight = width;
-			const int editHeight = Scale(24, dpi);
-			const int editTop = filterRowTop + std::max(0, (filterRowHeight - editHeight) / 2);
-			place(problemsFilterButton, std::max(0, widgetRight - viewActionWidth), filterRowTop,
-				viewActionWidth, filterRowHeight, true);
-			widgetRight -= viewActionWidth + Scale(4, dpi);
-			const int badgeWidth = std::min(filterBadgeWidth, widgetRight);
-			place(problemsFilterBadge, std::max(0, widgetRight - badgeWidth), filterRowTop,
-				badgeWidth, filterRowHeight, badgeWidth > 0);
-			widgetRight -= badgeWidth;
-			place(problemsFilterEdit, Scale(8, dpi), editTop, std::max(0, widgetRight - Scale(8, dpi)),
-				editHeight, true);
-		}
 		place(problemsTree, 0, treeTop, width, treeHeight, problemsActive && !problemsEmpty);
 		if (problemsActive) {
 			// Empty-state message centered in the content region, with the
 			// "Clear Filters" action under the filtered-variant text.
 			const int messageHeight = Scale(24, dpi);
-			const int centerY = vertical.contentTop + vertical.contentHeight / 2;
-			place(problemsEmptyMessage, 0, centerY - messageHeight, width, messageHeight, problemsEmpty);
+			const int centerY = treeTop + treeHeight / 2;
+			place(problemsEmptyMessage, 0, std::max(treeTop, centerY - messageHeight), width, messageHeight, problemsEmpty);
 			place(problemsClearFilters,
 				std::max(0, width / 2 - Scale(60, dpi)), centerY + Scale(4, dpi), Scale(120, dpi),
 				Scale(26, dpi), problemsEmpty && problemsView.emptyState == win32::EProblemsViewEmptyState::Filtered);
@@ -953,40 +930,28 @@ struct CBottomPanelTool::Impl {
 			place(problemsEmptyMessage, 0, 0, 0, 0, false);
 			place(problemsClearFilters, 0, 0, 0, 0, false);
 		}
-		// Output view chrome. Upstream's view-title row carries the channel
-		// selector first, then Clear Output, the auto-scroll lock, and the `...`
-		// actions menu; the filter widget sits between the selector and the
-		// actions while the pane is wide enough.
-		if (outputActivePage && !::IsRectEmpty(&outputHeaderBounds)) {
-			const int headerLeft = static_cast<int>(outputHeaderBounds.left);
-			const int headerRight = static_cast<int>(outputHeaderBounds.right);
-			const auto metrics = OutputTitleMetrics();
-			const auto title = CalculateOutputViewTitleLayout(headerLeft, headerRight, metrics, outputFilterInHeader);
-			int actionRight = headerRight;
+		// Output title order: filter (when it fits), selector, then actions.
+		const auto title = CalculateOutputViewTitleLayout(toolbarLeft, commonActionLeft, metrics, outputFilterInHeader);
+		if (outputActivePage && toolbarWidth > 0 && headerHeight > 0) {
+			int actionRight = commonActionLeft;
 			const auto placeViewAction = [&](HWND button) {
-				place(button, std::max(headerLeft, actionRight - metrics.actionWidth), 0,
-					std::min(metrics.actionWidth, actionRight - headerLeft), headerHeight, true);
-				actionRight -= metrics.actionWidth;
+				const int left = std::max(toolbarLeft, actionRight - metrics.actionWidth);
+				place(button, left, 0, actionRight - left, headerHeight, actionRight > left);
+				actionRight = left;
 			};
 			placeViewAction(outputMoreActionsButton);
 			placeViewAction(outputScrollLockButton);
 			placeViewAction(outputClearButton);
-			const int selectorEditHeight = Scale(22, dpi);
+			RECT selector{};
+			::GetWindowRect(outputSelector, &selector);
+			const int selectorEditHeight = selector.bottom - selector.top;
 			// A dropdown combo's window height bounds its dropped list, not the
 			// edit field; the field top-aligns inside the rect.
 			place(outputSelector, title.selectorLeft,
 				std::max(0, (headerHeight - selectorEditHeight) / 2), title.selectorWidth,
 				std::max(selectorEditHeight, Scale(240, dpi)), title.selectorWidth > 0);
-			if (outputFilterInHeader && title.filterWidth > 0) {
-				const int editHeight = Scale(24, dpi);
-				place(outputFilterEdit, title.filterLeft, std::max(0, (headerHeight - editHeight) / 2),
-					title.filterWidth, editHeight, true);
-			} else {
-				place(outputFilterEdit, 0, 0, 0, 0, false);
-			}
 		} else {
 			place(outputSelector, 0, 0, 0, 0, false);
-			place(outputFilterEdit, 0, 0, 0, 0, false);
 			place(outputClearButton, 0, 0, 0, 0, false);
 			place(outputScrollLockButton, 0, 0, 0, 0, false);
 			place(outputMoreActionsButton, 0, 0, 0, 0, false);
@@ -994,14 +959,18 @@ struct CBottomPanelTool::Impl {
 		// Body rows beneath the header: the filter widget when it dropped out
 		// of the title, then the find widget while it is open.
 		int outputBodyTop = vertical.contentTop;
-		if (outputActivePage && !outputFilterInHeader && vertical.outputSelectorHeight > 0) {
-			const int rowHeight = std::min(Scale(kProblemsFilterRowHeightDip, dpi),
-				vertical.outputSelectorHeight);
-			const int editHeight = Scale(24, dpi);
-			place(outputFilterEdit, Scale(8, dpi),
-				outputBodyTop + std::max(0, (rowHeight - editHeight) / 2),
-				std::max(0, width - Scale(16, dpi)), editHeight, true);
-			outputBodyTop += rowHeight;
+		if (outputActivePage && outputFilterInHeader) {
+			const int editHeight = std::min(Scale(24, dpi), headerHeight);
+			placeInput(outputFilterEdit, title.filterLeft, (headerHeight - editHeight) / 2,
+				title.filterWidth, editHeight);
+		} else if (outputActivePage && bodyFilterHeight > 0) {
+			const int editHeight = std::min(Scale(24, dpi), bodyFilterHeight);
+			placeInput(outputFilterEdit, Scale(8, dpi),
+				outputBodyTop + (bodyFilterHeight - editHeight) / 2,
+				std::max(0, width - Scale(16, dpi)), editHeight);
+			outputBodyTop += bodyFilterHeight;
+		} else {
+			place(outputFilterEdit, 0, 0, 0, 0, false);
 		}
 		if (outputActivePage && outputFindVisible
 			&& vertical.outputSelectorHeight - (outputBodyTop - vertical.contentTop) > 0) {
@@ -1010,8 +979,8 @@ struct CBottomPanelTool::Impl {
 			const int editHeight = Scale(24, dpi);
 			const int editTop = outputBodyTop + std::max(0, (rowHeight - editHeight) / 2);
 			const int countWidth = Scale(96, dpi);
-			place(outputFindEdit, Scale(8, dpi), editTop,
-				std::max(0, width - countWidth - Scale(20, dpi)), editHeight, true);
+			placeInput(outputFindEdit, Scale(8, dpi), editTop,
+				std::max(0, width - countWidth - Scale(20, dpi)), editHeight);
 			place(outputFindCount, std::max(0, width - countWidth - Scale(8, dpi)),
 				outputBodyTop, countWidth, rowHeight, true);
 			outputBodyTop += rowHeight;
@@ -1760,6 +1729,13 @@ struct CBottomPanelTool::Impl {
 			::RemoveWindowSubclass(hwnd, OutputTextSubclassProc, subclassId);
 			return ::DefSubclassProc(hwnd, message, wParam, lParam);
 		}
+		if (message == WM_STYLECHANGING && lParam) {
+			// DarkMode::setDarkRichEdit reapplies native edges on theme changes.
+			// The panel owns the separator. Keep scrolling and other style changes.
+			auto& style = *reinterpret_cast<STYLESTRUCT*>(lParam);
+			if (wParam == static_cast<WPARAM>(GWL_STYLE)) style.styleNew &= ~WS_BORDER;
+			if (wParam == static_cast<WPARAM>(GWL_EXSTYLE)) style.styleNew &= ~WS_EX_CLIENTEDGE;
+		}
 		if (message == WM_SETFONT) {
 			// The body is an editor surface: whatever font a sender passes (the
 			// panel host sends its chrome font to every descendant before each
@@ -2155,6 +2131,11 @@ void CBottomPanelTool::Layout(const RECT& contentRect, unsigned int dpi)
 		m_impl->ApplyFont(m_impl->problemsEmptyMessage);
 		m_impl->ApplyFont(m_impl->problemsClearFilters);
 		m_impl->ApplyFont(m_impl->outputSelector);
+		m_impl->inputLineHeight = controls::MeasureTextLineHeight(m_impl->window, m_impl->font.Get());
+		// The closed selection and the rows in the popup have separate heights.
+		::SendMessageW(m_impl->outputSelector, CB_SETITEMHEIGHT, 0, Scale(26, m_impl->dpi));
+		::SendMessageW(m_impl->outputSelector, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1),
+			std::max(m_impl->inputLineHeight, Scale(18, m_impl->dpi)));
 		m_impl->ApplyFont(m_impl->outputFilterEdit);
 		m_impl->ApplyFont(m_impl->outputFindEdit);
 		m_impl->ApplyFont(m_impl->outputFindCount);
@@ -2710,6 +2691,12 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 		return 0;
 	}
 	case WM_COMMAND:
+		if (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS) {
+			const auto edit = reinterpret_cast<HWND>(lParam);
+			if (edit == impl.outputFindEdit) ::InvalidateRect(window, &impl.findFrame, FALSE);
+			if (edit == impl.outputFilterEdit || edit == impl.problemsFilterEdit)
+				::InvalidateRect(window, &impl.filterFrame, FALSE);
+		}
 		switch (LOWORD(wParam)) {
 		case kTerminalButton: (void)self->RequestContainerSelection(containerIds::Terminal); return 0;
 		case kProblemsButton: (void)self->RequestContainerSelection(containerIds::Problems); return 0;
@@ -2799,7 +2786,8 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 		if (lParam != 0) {
 			const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
 			const int saved = item.hDC ? ::SaveDC(item.hDC) : 0;
-			if (IsPanelTabId(item.CtlID) || IsPanelActionId(item.CtlID)) {
+			if (IsPanelTabId(item.CtlID) || IsPanelActionId(item.CtlID)
+				|| IsProblemsViewActionId(item.CtlID) || IsOutputViewActionId(item.CtlID)) {
 				impl.DrawOwnerButton(item);
 				if (saved != 0) ::RestoreDC(item.hDC, saved);
 				return TRUE;
@@ -2824,6 +2812,13 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 	case WM_CTLCOLOREDIT:
 	case WM_CTLCOLORSTATIC: {
 		const HDC dc = reinterpret_cast<HDC>(wParam);
+		const auto control = reinterpret_cast<HWND>(lParam);
+		if (control == impl.problemsFilterEdit || control == impl.outputFilterEdit || control == impl.outputFindEdit) {
+			::SetTextColor(dc, impl.palette.primaryText.ToColorRef());
+			::SetBkColor(dc, impl.palette.inputBackground.ToColorRef());
+			::SetDCBrushColor(dc, impl.palette.inputBackground.ToColorRef());
+			return reinterpret_cast<LRESULT>(::GetStockObject(DC_BRUSH));
+		}
 		::SetBkColor(dc, impl.palette.bottomPanel.ToColorRef());
 		::SetTextColor(dc, impl.palette.primaryText.ToColorRef());
 		return reinterpret_cast<LRESULT>(impl.panelBrush);
@@ -2916,6 +2911,17 @@ LRESULT CALLBACK CBottomPanelTool::WindowProc(HWND window, UINT message, WPARAM 
 			// rest of the rule from its own owner-draw pass.
 			const RECT headerRow{ client.left, client.top, client.right, client.top + headerHeight };
 			FillHeaderRule(surface, headerRow, headerHeight, impl.dpi, impl.palette.border.ToColorRef());
+			const auto paintInput = [&](const RECT& frame, bool focused) {
+				if (::IsRectEmpty(&frame)) return;
+				const auto fill = static_cast<HBRUSH>(::GetStockObject(DC_BRUSH));
+				::SetDCBrushColor(surface, impl.palette.inputBackground.ToColorRef());
+				::FillRect(surface, &frame, fill);
+				::SetDCBrushColor(surface, (focused ? impl.palette.accent : impl.palette.inputBorder).ToColorRef());
+				::FrameRect(surface, &frame, fill);
+			};
+			const auto focus = ::GetFocus();
+			paintInput(impl.filterFrame, focus == impl.problemsFilterEdit || focus == impl.outputFilterEdit);
+			paintInput(impl.findFrame, focus == impl.outputFindEdit);
 			if (saved != 0) ::RestoreDC(surface, saved);
 		};
 		paintSurface(dc, buffered ? client : paint.rcPaint);

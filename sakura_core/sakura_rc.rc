@@ -2119,6 +2119,7 @@ BEGIN
     STR_WORKBENCH_SOURCE_CONTROL_TITLE "ソース管理"
     STR_WORKBENCH_SEARCH_TITLE "検索"
     STR_WORKBENCH_ACTIVITY_SEARCH "検索"
+    STR_WORKBENCH_ACTIVITY_ADDITIONAL_VIEWS "その他のビュー"
     STR_WORKBENCH_SEARCH_PLACEHOLDER "検索"
     STR_WORKBENCH_SEARCH_REPLACE_PLACEHOLDER "置換"
     STR_WORKBENCH_SEARCH_TOGGLE_REPLACE "置換の切り替え"
@@ -4967,9 +4968,9 @@ BEGIN
     STR_WORKBENCH_TREE_TOKEN_UNREADABLE "GitHub から読み取れない応答が返されました。"
     STR_WORKBENCH_TREE_TOKEN_RATE_LIMITED "GitHub リクエストがレート制限されました。制限が解除されてから再試行してください。"
     STR_WORKBENCH_TREE_TOKEN_INVALID_REQUEST "GitHub リクエストが無効です。"
-    STR_WORKBENCH_TREE_TOKEN_TOOL_UNAVAILABLE "GitHub ツールを利用できません。アカウント接続を確認してください。"
-    STR_WORKBENCH_TREE_TOKEN_UNSUPPORTED_VERSION "GitHub ツールがサポートされていないバージョンで応答しました。"
-    STR_WORKBENCH_TREE_TOKEN_TIMED_OUT "GitHub リクエストがタイムアウトしました。"
+    STR_WORKBENCH_TREE_TOKEN_TOOL_UNAVAILABLE "GitHub に接続できません。ネットワークと gh auth status の結果を確認してください。"
+    STR_WORKBENCH_TREE_TOKEN_UNSUPPORTED_VERSION "GitHub CLI が古いため、2.93.0 以上に更新してエディターを再起動してください。"
+    STR_WORKBENCH_TREE_TOKEN_TIMED_OUT "GitHub への接続がタイムアウトしました。ネットワークとプロキシの設定を確認してください。"
     STR_WORKBENCH_TREE_TOKEN_CANCELLED "リクエストはキャンセルされました。"
     STR_WORKBENCH_TREE_TOKEN_FAILED "GitHub リクエストが失敗しました。"
     STR_WORKBENCH_TREE_TOKEN_PAGE_UNAVAILABLE "結果ページを利用できません。再試行してもう一度取得してください。"
@@ -5053,6 +5054,11 @@ BEGIN
     STR_WORKBENCH_VIEW_HELP_OPEN_FAILED "ガイドを開けませんでした。ブラウザーで次の URL を開いてください:"
     STR_WORKBENCH_ACCOUNT_GIT_NOT_INSTALLED "Git 未検出（導入・PATH を確認）"
     STR_WORKBENCH_VIEW_GITHUB_CLI_MISSING "GitHub CLI が見つかりません。導入または PATH を確認してください。"
+    STR_WORKBENCH_VIEW_GITHUB_CLI_UNTRUSTED "gh.exe の署名を確認できません。公式の GitHub CLI をインストールしてください。"
+    STR_WORKBENCH_VIEW_GITHUB_CLI_PROBE_FAILED "GitHub CLI のバージョンを確認できません。gh --version が失敗する場合は再インストールしてください。"
+    STR_WORKBENCH_VIEW_GITHUB_CLI_SIGN_IN "GitHub へのサインインが必要です。ターミナルで gh auth login を実行してください。"
+    STR_WORKBENCH_VIEW_GITHUB_CLI_REAUTH "GitHub の再認証が必要です。ターミナルで gh auth login を再実行してください。"
+    STR_WORKBENCH_VIEW_GITHUB_CLI_CHECKING "GitHub の接続を確認しています。"
 END
 #endif    // 日本語 (日本) resources
 /////////////////////////////////////////////////////////////////////////////

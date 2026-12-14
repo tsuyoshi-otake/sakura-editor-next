@@ -67,6 +67,11 @@ enum class SenpToolAccountState : std::uint8_t {
 	Connected,
 	ReauthenticationRequired,
 	Unavailable,
+	ToolMissing,
+	ToolUntrusted,
+	ToolVersionTooOld,
+	ToolProbeFailed,
+	TimedOut,
 };
 
 //! The account fence a window synchronizes its extensions under. A zero

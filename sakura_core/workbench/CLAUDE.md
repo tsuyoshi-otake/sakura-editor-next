@@ -945,9 +945,13 @@ activate extensions. Failed and capacity-busy states offer an explicit Retry;
 disabled, unsupported and stopped states stay terminal without automatic retry.
 The window must Pump the actual activation state even after runtime revocation.
 The opt-in `DeclaredTreeViews` rendering probe verifies activation status, the
-Unsupported details page, the verified missing-GitHub-CLI diagnostic, runtime
+Unsupported details page, missing and outdated GitHub CLI diagnostics, runtime
 binding, resizing and visibility with the dual-capture protocol. This
 component does not itself register declarations in the workbench catalog.
+For the two GitHub extensions, a settled Control account diagnostic replaces
+an unsupported activation message with localized recovery steps. The window
+reads the cached account state without starting a second probe. A zero
+account generation alone never implies a missing CLI or a signed-out user.
 
 `CSenpViewDeclarations` owns those native declaration cohorts together with their
 catalog and page registrations. Registration prepares real hidden bodies, both
@@ -1067,6 +1071,13 @@ presentation, and exact Problems UTF-16 range navigation remain open gates.
   bar is 35 DIP high, uses 16 DIP icons and compact horizontal action targets.
   Accounts and Manage remain in the custom title bar for both horizontal
   locations.
+- For compact bars, `ActivityBarModel` reserves a complete slot for
+  `additionalComposites.action` when the visible containers do not fit (#469).
+  Keep the selected container in the strip when at least two slots fit.
+  Paint, keyboard focus and UI Automation use the displayed subset. Menu
+  commands use the original container IDs. Drag gaps count all pinned,
+  visible containers, including those in the menu, so resizing never writes
+  a new order or changes which containers are pinned.
 - Intentional owner-approved divergence: upstream also supports `hidden`, but
   Sakura does not. The value is rejected by the configuration descriptor and
   no `.hide` command or menu entry is registered. This avoids advertising an

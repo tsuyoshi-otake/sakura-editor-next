@@ -2171,6 +2171,7 @@ BEGIN
     STR_WORKBENCH_SOURCE_CONTROL_TITLE "Source Control"
     STR_WORKBENCH_SEARCH_TITLE "Search"
     STR_WORKBENCH_ACTIVITY_SEARCH "Search"
+    STR_WORKBENCH_ACTIVITY_ADDITIONAL_VIEWS "Additional Views"
     STR_WORKBENCH_SEARCH_PLACEHOLDER "Search"
     STR_WORKBENCH_SEARCH_REPLACE_PLACEHOLDER "Replace"
     STR_WORKBENCH_SEARCH_TOGGLE_REPLACE "Toggle Replace"
@@ -5031,9 +5032,9 @@ BEGIN
     STR_WORKBENCH_TREE_TOKEN_UNREADABLE "GitHub returned a response that could not be read."
     STR_WORKBENCH_TREE_TOKEN_RATE_LIMITED "The GitHub request was rate limited. Retry when the limit resets."
     STR_WORKBENCH_TREE_TOKEN_INVALID_REQUEST "The GitHub request was invalid."
-    STR_WORKBENCH_TREE_TOKEN_TOOL_UNAVAILABLE "The GitHub tool is unavailable. Check the account connection."
-    STR_WORKBENCH_TREE_TOKEN_UNSUPPORTED_VERSION "The GitHub tool answered with an unsupported version."
-    STR_WORKBENCH_TREE_TOKEN_TIMED_OUT "The GitHub request timed out."
+    STR_WORKBENCH_TREE_TOKEN_TOOL_UNAVAILABLE "Cannot connect to GitHub. Check your network and run gh auth status."
+    STR_WORKBENCH_TREE_TOKEN_UNSUPPORTED_VERSION "GitHub CLI is too old. Update to 2.93.0 or later and restart the editor."
+    STR_WORKBENCH_TREE_TOKEN_TIMED_OUT "GitHub timed out. Check your network and proxy settings."
     STR_WORKBENCH_TREE_TOKEN_CANCELLED "The request was cancelled."
     STR_WORKBENCH_TREE_TOKEN_FAILED "The GitHub request failed."
     STR_WORKBENCH_TREE_TOKEN_PAGE_UNAVAILABLE "The result page is unavailable. Retry to fetch it again."
@@ -5120,6 +5121,11 @@ BEGIN
     STR_WORKBENCH_VIEW_HELP_OPEN_FAILED "Could not open the guide. Open this URL in a browser:"
     STR_WORKBENCH_ACCOUNT_GIT_NOT_INSTALLED "Git not found (install or check PATH)."
     STR_WORKBENCH_VIEW_GITHUB_CLI_MISSING "GitHub CLI was not found. Install it or check PATH."
+    STR_WORKBENCH_VIEW_GITHUB_CLI_UNTRUSTED "Cannot verify the signature of gh.exe. Install the official GitHub CLI."
+    STR_WORKBENCH_VIEW_GITHUB_CLI_PROBE_FAILED "Cannot read the GitHub CLI version. Run gh --version and reinstall the CLI if it fails."
+    STR_WORKBENCH_VIEW_GITHUB_CLI_SIGN_IN "Sign in to GitHub. Run gh auth login in a terminal."
+    STR_WORKBENCH_VIEW_GITHUB_CLI_REAUTH "Your GitHub account needs authentication again. Run gh auth login in a terminal."
+    STR_WORKBENCH_VIEW_GITHUB_CLI_CHECKING "Checking the GitHub connection..."
 END
 #endif    // 英語 (米国) resources
 /////////////////////////////////////////////////////////////////////////////

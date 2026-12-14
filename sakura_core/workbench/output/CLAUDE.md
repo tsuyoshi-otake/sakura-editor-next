@@ -279,6 +279,13 @@ Checked 2026-11-17 against upstream `outputView.ts` and `views.css`.
   `OutputViewTitlePreferredWidth` instead of the terminal toolbar's 260 DIP,
   which had left the filter about 70 DIP. The placeholder is cut at 200px as
   upstream's is.
+- **Native width constraint (#468).** The Win32 panel reserves the tab
+  labels and the common panel actions before allocating the view title.
+  Even above 600 DIP, that remainder can be too narrow for a usable filter.
+  In that case Problems and Output move the existing edit to a body row.
+  Give each HWND exactly one final position and visibility per deferred
+  layout batch. Hiding and showing the same edit in one batch can leave
+  keyboard focus on a hidden control.
 - **Open: log line timestamps.** Upstream's view of a Log channel shows the
   log file's `YYYY-MM-DD HH:MM:SS.mmm [info]` lines; this view still projects
   `[Info] message` without a time. The stored log entry has no timestamp, and

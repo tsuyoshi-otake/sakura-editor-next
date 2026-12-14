@@ -31,11 +31,14 @@ using EActivityBarOrientation = ActivityBarOrientation;
 enum class ActivityBarEntryKind : unsigned char {
 	ViewContainer,
 	GlobalAction,
+	Overflow,
 };
 
 //! Upstream `ACCOUNTS_ACTIVITY_ID` / `GLOBAL_ACTIVITY_ID` from `workbench/common/activity.ts`.
 inline constexpr std::string_view kAccountsActivityId = "workbench.actions.accounts";
 inline constexpr std::string_view kManageActivityId = "workbench.actions.manage";
+//! CompositeOverflowActivityAction is an action on the bar, never a ViewContainer.
+inline constexpr std::string_view kOverflowActivityId = "additionalComposites.action";
 
 /*!
 	@brief One rendered Activity Bar entry.
@@ -184,7 +187,7 @@ public:
 		Per-entry enabled/visible state travels inside the entries, and selection, hover, press
 		and focus survive whenever the same container id survives.
 	*/
-	void SetEntries(std::vector<ActivityBarEntry> entries);
+	void SetEntries(std::vector<ActivityBarEntry> entries, std::wstring overflowLabel = L"Additional Views");
 	[[nodiscard]] const std::vector<ActivityBarEntry>& Entries() const noexcept { return m_entries; }
 
 	//! Sets physical client dimensions and reflows the button strip in its current orientation.
@@ -229,7 +232,12 @@ public:
 	void SetFocusedItem(std::string_view id) noexcept;
 	[[nodiscard]] std::string_view GetFocusedItem() const noexcept { return IdAt(m_focused); }
 
-	[[nodiscard]] std::size_t GetButtonCount() const noexcept { return m_entries.size(); }
+	//! Logical indices remain stable as entries move into the overflow menu.
+	[[nodiscard]] std::size_t GetButtonCount() const noexcept { return m_entries.size() + HasOverflow(); }
+	[[nodiscard]] bool HasOverflow() const noexcept { return m_overflowBounds.Width() > 0; }
+	[[nodiscard]] bool IsOverflowed(std::size_t index) const noexcept;
+	[[nodiscard]] const std::vector<std::size_t>& RenderedIndices() const noexcept { return m_rendered; }
+	[[nodiscard]] const std::wstring& OverflowLabel() const noexcept { return m_overflowLabel; }
 	[[nodiscard]] ActivityBarButtonInfo GetButton(std::size_t index) const noexcept;
 	//! Returns the id of the entry under the point, or an empty view when the point misses.
 	[[nodiscard]] std::string_view HitTest(int x, int y) const noexcept;
@@ -275,6 +283,7 @@ private:
 	//! present in the Activity Bar and enabled.
 	[[nodiscard]] bool IsInteractive(std::size_t index) const noexcept;
 	[[nodiscard]] std::size_t ResolveInteractive(std::string_view id) const noexcept;
+	[[nodiscard]] bool IsTabStop(std::size_t index) const noexcept;
 	[[nodiscard]] std::size_t FirstEnabled(int direction) const noexcept;
 	//! Drops any of the four transient states whose entry stopped being interactive.
 	void ForgetUnusableStates() noexcept;
@@ -282,6 +291,9 @@ private:
 
 	std::vector<ActivityBarEntry> m_entries;
 	std::vector<ActivityBarRect> m_bounds;
+	std::vector<std::size_t> m_rendered;
+	ActivityBarRect m_overflowBounds{};
+	std::wstring m_overflowLabel;
 	//! Keyed by ViewContainer id so a badge outlives any particular entry list.
 	std::map<std::string, ActivityBarNumberBadge, std::less<>> m_badges;
 	ActivityBarOrientation m_orientation = ActivityBarOrientation::Vertical;

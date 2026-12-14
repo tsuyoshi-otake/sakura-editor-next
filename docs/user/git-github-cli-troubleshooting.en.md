@@ -13,7 +13,11 @@ Find the message on your screen in the table below, then go to the matching sect
 | GitHub view | "This view cannot be displayed. Check the extension status in Extensions." | [The view says "This view cannot be displayed"](#the-view-says-this-view-cannot-be-displayed) |
 | GitHub view | "GitHub CLI was not found. Install it or check PATH." | [GitHub CLI cannot be found](#github-cli-cannot-be-found) |
 | **Accounts** | "GitHub CLI not found (install or check PATH)." | [GitHub CLI cannot be found](#github-cli-cannot-be-found) |
-| GitHub view | "The GitHub tool answered with an unsupported version." | [GitHub CLI version does not match](#github-cli-version-does-not-match) |
+| GitHub view | "GitHub CLI is too old. Update to 2.93.0 or later and restart the editor." | [GitHub CLI version does not match](#github-cli-version-does-not-match) |
+| GitHub view | "Cannot read the GitHub CLI version. Run gh --version and reinstall the CLI if it fails." | [GitHub CLI version does not match](#github-cli-version-does-not-match) |
+| GitHub view | "Cannot verify the signature of gh.exe. Install the official GitHub CLI." | [GitHub CLI cannot be found](#github-cli-cannot-be-found) |
+| GitHub view | "Sign in to GitHub. Run gh auth login in a terminal." | [Not signed in to GitHub](#not-signed-in-to-github) |
+| GitHub view | "Your GitHub account needs authentication again. Run gh auth login in a terminal." | [Not signed in to GitHub](#not-signed-in-to-github) |
 | **Accounts** | "No GitHub CLI accounts" | [Not signed in to GitHub](#not-signed-in-to-github) |
 
 By default, **Accounts** is the icon at the bottom of the Activity Bar (the vertical row of icons at the edge of the window). If `workbench.activityBar.location` is `top` or `bottom`, it is in the title bar. The **Accounts** menu only shows status. Selecting an item does nothing. Each time you open the menu, the app checks the status in the background. The result appears the next time you open the menu. After you change Git or GitHub CLI, open the menu twice to check.
@@ -22,7 +26,7 @@ By default, **Accounts** is the icon at the bottom of the Activity Bar (the vert
 
 The extension that provides the GitHub view cannot provide that view right now. There is more than one possible cause, so check in this order.
 
-1. If the same view also shows "GitHub CLI was not found. Install it or check PATH.", go to [GitHub CLI cannot be found](#github-cli-cannot-be-found).
+1. Check the GitHub CLI installation and publisher signature using the guide under **Details**.
 2. Open **Extensions** and check the status of the extension that provides the view.
 3. If GitHub CLI is found, check [GitHub CLI version does not match](#github-cli-version-does-not-match).
 
@@ -37,7 +41,7 @@ The **Details** button on this view opens this page. If the browser could not be
 
 What to do:
 
-1. From the [GitHub CLI 2.93.0 release page](https://github.com/cli/cli/releases/tag/v2.93.0), get the Windows installer (`gh_2.93.0_windows_amd64.msi` on 64-bit Windows) and run it. The GitHub views use only this version. For the reason, see [GitHub CLI version does not match](#github-cli-version-does-not-match).
+1. Download and run the Windows installer from the [GitHub CLI release page](https://github.com/cli/cli/releases). For supported versions, see [GitHub CLI version does not match](#github-cli-version-does-not-match).
 2. Restart Sakura Editor NEXT.
 3. Open **Accounts** twice and check that "GitHub CLI not found" is gone.
 
@@ -50,7 +54,7 @@ Both check for the signature from GitHub, Inc. Because they look in different pl
 
 ## GitHub CLI version does not match
 
-The GitHub views use only GitHub CLI version 2.93.0. Neither newer nor older versions are used. **Accounts** does not check the version. So **Accounts** can show an account while only the views fail.
+The GitHub views require GitHub CLI 2.93.0 or later. **Accounts** can show a user even when the CLI is too old because it does not check the version.
 
 1. Run the following command in a terminal.
 
@@ -58,11 +62,13 @@ The GitHub views use only GitHub CLI version 2.93.0. Neither newer nor older ver
    gh --version
    ```
 
-2. Check whether the first line starts with `gh version 2.93.0`.
-3. If it does not, get the Windows installer from the [GitHub CLI 2.93.0 release page](https://github.com/cli/cli/releases/tag/v2.93.0) and install it again.
+2. Check that the version after `gh version` on the first line is `2.93.0` or later.
+3. If the version is older or cannot be read, update using the Windows installer from the [official releases](https://github.com/cli/cli/releases).
 4. Restart Sakura Editor NEXT.
 
-If GitHub CLI is updated automatically, for example by `winget upgrade`, it moves to a version other than 2.93.0. The GitHub views then stop working.
+If the message disagrees with `gh --version`, run `where.exe gh` and compare the executable your terminal uses with the one in Program Files.
+
+If the connection fails, run `gh auth status` and check your network and proxy settings.
 
 ## Git cannot be found
 
@@ -126,6 +132,7 @@ If the "Status" row of **Accounts** shows "Needs attention", run `gh auth status
 
 ## Official instructions
 
+- [GitHub CLI 2.103.3 release](https://github.com/cli/cli/releases/tag/v2.103.3)
 - [GitHub CLI 2.93.0 release](https://github.com/cli/cli/releases/tag/v2.93.0)
 - [Install GitHub CLI](https://github.com/cli/cli#installation)
 - [Download Git for Windows](https://git-scm.com/download/win)

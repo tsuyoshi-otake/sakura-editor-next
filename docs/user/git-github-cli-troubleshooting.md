@@ -13,7 +13,11 @@
 | GitHub のビュー | 「このビューを表示できません。［拡張機能］で拡張機能の状態を確認してください。」 | [「このビューを表示できません」と表示される](#このビューを表示できませんと表示される) |
 | GitHub のビュー | 「GitHub CLI が見つかりません。導入または PATH を確認してください。」 | [GitHub CLI が見つからない](#github-cli-が見つからない) |
 | ［アカウント］ | 「GitHub CLI 未検出（導入・PATH を確認）」 | [GitHub CLI が見つからない](#github-cli-が見つからない) |
-| GitHub のビュー | 「GitHub ツールがサポートされていないバージョンで応答しました。」 | [GitHub CLI のバージョンが合わない](#github-cli-のバージョンが合わない) |
+| GitHub のビュー | 「GitHub CLI が古いため、2.93.0 以上に更新してエディターを再起動してください。」 | [GitHub CLI のバージョンが合わない](#github-cli-のバージョンが合わない) |
+| GitHub のビュー | 「GitHub CLI のバージョンを確認できません。gh --version が失敗する場合は再インストールしてください。」 | [GitHub CLI のバージョンが合わない](#github-cli-のバージョンが合わない) |
+| GitHub のビュー | 「gh.exe の署名を確認できません。公式の GitHub CLI をインストールしてください。」 | [GitHub CLI が見つからない](#github-cli-が見つからない) |
+| GitHub のビュー | 「GitHub へのサインインが必要です。ターミナルで gh auth login を実行してください。」 | [GitHub にサインインしていない](#github-にサインインしていない) |
+| GitHub のビュー | 「GitHub の再認証が必要です。ターミナルで gh auth login を再実行してください。」 | [GitHub にサインインしていない](#github-にサインインしていない) |
 | ［アカウント］ | 「GitHub CLI にアカウントがありません」 | [GitHub にサインインしていない](#github-にサインインしていない) |
 
 ［アカウント］は、既定では Activity Bar（画面の端に縦に並ぶアイコン）の一番下にあるアイコンです。`workbench.activityBar.location` を `top` または `bottom` にしている場合は、タイトルバーにあります。［アカウント］のメニューは状態を表示するだけで、項目を選んでも操作は実行されません。メニューを開くたびに状態をバックグラウンドで確認し、その結果は次にメニューを開いたときに表示されます。Git や GitHub CLI の状態を変えたあとは、メニューを 2 回開いて確認してください。
@@ -22,7 +26,7 @@
 
 GitHub のビューを提供する拡張機能が、現在そのビューを提供できない状態です。原因は 1 つではないため、次の順に確認します。
 
-1. 同じビューに「GitHub CLI が見つかりません。導入または PATH を確認してください。」も表示されている場合は、[GitHub CLI が見つからない](#github-cli-が見つからない)へ進みます。
+1. ［詳細］の案内に従い、GitHub CLI の署名とインストール先を確認します。
 2. ［拡張機能］を開き、そのビューを提供する拡張機能の状態を確認します。
 3. GitHub CLI が見つかっている場合は、[GitHub CLI のバージョンが合わない](#github-cli-のバージョンが合わない)を確認します。
 
@@ -37,7 +41,7 @@ GitHub のビューを提供する拡張機能が、現在そのビューを提�
 
 対処:
 
-1. [GitHub CLI 2.93.0 のリリースページ](https://github.com/cli/cli/releases/tag/v2.93.0)から、Windows 用インストーラー（64 ビット版 Windows では `gh_2.93.0_windows_amd64.msi`）を入手して実行します。GitHub のビューはこのバージョンだけを使います。理由は[GitHub CLI のバージョンが合わない](#github-cli-のバージョンが合わない)を参照してください。
+1. [GitHub CLI のリリースページ](https://github.com/cli/cli/releases)から Windows 用インストーラーを入手して実行します。対応するバージョンは[GitHub CLI のバージョンが合わない](#github-cli-のバージョンが合わない)で確認できます。
 2. Sakura Editor NEXT を再起動します。
 3. ［アカウント］を 2 回開き、「GitHub CLI 未検出」が消えたことを確認します。
 
@@ -50,7 +54,7 @@ GitHub のビューを提供する拡張機能が、現在そのビューを提�
 
 ## GitHub CLI のバージョンが合わない
 
-GitHub のビューが使う GitHub CLI は、バージョン 2.93.0 だけです。それより新しいバージョンも古いバージョンも使われません。［アカウント］はバージョンを確認しないため、［アカウント］にアカウントが表示されていても、ビューだけが失敗することがあります。
+GitHub CLI 2.93.0 以上が必要です。［アカウント］ではバージョンを確認しないため、古い版でもアカウント名が表示されることがあります。
 
 1. ターミナルで次のコマンドを実行します。
 
@@ -58,11 +62,13 @@ GitHub のビューが使う GitHub CLI は、バージョン 2.93.0 だけで�
    gh --version
    ```
 
-2. 1 行目が `gh version 2.93.0` で始まるか確認します。
-3. 違う場合は、[GitHub CLI 2.93.0 のリリースページ](https://github.com/cli/cli/releases/tag/v2.93.0)から Windows 用インストーラーを入手して導入し直します。
+2. 1 行目の `gh version` に続く番号が `2.93.0` 以上か確認します。
+3. 古い場合やバージョンを読み取れない場合は、[公式リリースページ](https://github.com/cli/cli/releases)から Windows 用インストーラーを入手して更新します。
 4. Sakura Editor NEXT を再起動します。
 
-`winget upgrade` などで GitHub CLI を自動更新すると、2.93.0 以外のバージョンになり、GitHub のビューが使えなくなります。
+`gh --version` の結果が画面の案内と合わない場合は、Program Files にある `gh.exe` とターミナルで使う `gh.exe` が同じか `where.exe gh` で確認してください。
+
+接続できない場合は `gh auth status` の結果とネットワークやプロキシの設定を確認します。
 
 ## Git が見つからない
 
@@ -126,6 +132,7 @@ GitHub のビューは、`GH_TOKEN` や `GITHUB_TOKEN` などの環境変数の�
 
 ## 公式手順
 
+- [GitHub CLI 2.103.3 のリリース](https://github.com/cli/cli/releases/tag/v2.103.3)
 - [GitHub CLI 2.93.0 のリリース](https://github.com/cli/cli/releases/tag/v2.93.0)
 - [GitHub CLI のインストール](https://github.com/cli/cli#installation)
 - [Git for Windows のダウンロード](https://git-scm.com/download/win)

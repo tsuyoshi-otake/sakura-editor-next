@@ -93,6 +93,82 @@ TEST(ActivityBarModel, HorizontalCompactGeometryScalesAtSupportedDpis)
 	}
 }
 
+TEST(ActivityBarModel, CompactOverflowKeepsTheSelectedContainerAndRestoresTheOriginalOrder)
+{
+	ActivityBarModel model(ActivityBarOrientation::Horizontal);
+	model.SetEntries({ ViewContainer("a"), ViewContainer("b"), ViewContainer("c"), ViewContainer("d"),
+		ViewContainer("e"), ViewContainer("f"), ViewContainer("g"), ViewContainer("last") });
+	model.SetSelectedItem("last");
+	for (const unsigned int dpi : { 96U, 120U, 144U, 192U }) {
+		model.SetViewport(800, 70, dpi);
+		const int inset = model.GetOuterInsetPixels(), slot = model.GetItemFootprintPixels();
+		const int full = 2 * inset + 8 * slot;
+		model.SetViewport(full, 70, dpi);
+		EXPECT_EQ("last", model.FocusEdge(-1));
+		EXPECT_EQ(8u, model.GetButtonCount());
+		for (int slots : { 7, 6, 2, 1 }) {
+			model.SetViewport(2 * inset + (slots + 1) * slot - 1, 70, dpi);
+			EXPECT_EQ("additionalComposites.action", model.HitTest(inset + (slots - 1) * slot, 10));
+			EXPECT_EQ("additionalComposites.action", model.FocusEdge(-1));
+			EXPECT_EQ("additionalComposites.action", model.InvokeFocused());
+			EXPECT_FALSE(model.IsDraggable(model.GetFocusedItem()));
+			EXPECT_EQ("last", model.GetSelectedItem());
+			if (slots > 1) {
+				EXPECT_EQ(slot, model.GetButton(7).bounds.Width());
+				EXPECT_EQ("last", model.HitTest(inset + (slots - 2) * slot, 10));
+				EXPECT_EQ("last", model.MoveFocus(-1));
+				EXPECT_EQ("additionalComposites.action", model.MoveFocus(1));
+			} else {
+				EXPECT_EQ(0, model.GetButton(7).bounds.Width());
+			}
+		}
+		model.SetViewport(full, 70, dpi);
+		EXPECT_EQ("last", model.GetFocusedItem());
+		for (int i = 0; i < 8; ++i) EXPECT_EQ(model.IdAt(i), model.HitTest(inset + slot * i, 10));
+	}
+}
+
+TEST(ActivityBarModel, OverflowPreservesLogicalDropGapsBesideThePromotedContainer)
+{
+	ActivityBarModel model(ActivityBarOrientation::Horizontal);
+	model.SetEntries({ ViewContainer("a"), ViewContainer("b"), ViewContainer("c"), ViewContainer("d"),
+		ViewContainer("e"), ViewContainer("f"), ViewContainer("g"), ViewContainer("last") });
+	model.SetViewport(180, 35, 96);
+	model.SetSelectedItem("last");
+	EXPECT_EQ(7U, model.ContainerInsertionIndexAt(110, 10));
+	EXPECT_EQ(8U, model.ContainerInsertionIndexAt(130, 10));
+	EXPECT_EQ((ActivityBarRect{ 107, 6, 109, 29 }), model.ContainerInsertionMarker(7));
+	EXPECT_EQ((ActivityBarRect{ 133, 6, 135, 29 }), model.ContainerInsertionMarker(8));
+	EXPECT_FALSE(model.ContainerInsertionMarker(6).has_value());
+	EXPECT_FALSE(model.ContainerInsertionIndexAt(140, 10).has_value());
+	model.SetItemVisible("e", false);
+	EXPECT_EQ(6U, model.ContainerInsertionIndexAt(110, 10));
+	model.SetEnabled("last", false);
+	EXPECT_EQ("f", model.HitTest(110, 10));
+	model.SetEntries({});
+	EXPECT_EQ(0U, model.ContainerInsertionIndexAt(110, 10));
+}
+
+TEST(ActivityBarModel, AutomationExposesOnlyDisplayedButtonsAndTheOverflowAction)
+{
+	CActivityBar bar;
+	bar.SetLocation(ActivityBarLocation::Top);
+	bar.SetEntries({ ViewContainer("one"), ViewContainer("two"), ViewContainer("three"), ViewContainer("last") });
+	bar.Layout({ 0, 0, 86, 35 }, 96);
+	bar.SetSelectedItem("last");
+	auto& host = static_cast<accessibility::ICustomUiAutomationHost&>(bar);
+	ASSERT_EQ(3, host.AccessibilityChildCount(-1));
+	EXPECT_EQ(3, host.AccessibilityChildAt(-1, 1));
+	EXPECT_EQ(-2, host.AccessibilityParent(1));
+	EXPECT_FALSE(host.AccessibilityInvoke(1));
+	EXPECT_EQ(L"Sakura.ActivityBar.additionalComposites.action",
+		host.AccessibilityNode(host.AccessibilityChildAt(-1, 2)).automationId);
+	bar.Layout({ 0, 0, 112, 35 }, 96);
+	EXPECT_EQ(4, host.AccessibilityChildCount(-1));
+	EXPECT_EQ(1, host.AccessibilityChildAt(-1, 1));
+	EXPECT_EQ(-2, host.AccessibilityParent(4));
+}
+
 TEST(ActivityBarModel, SwitchingOrientationRestoresVerticalMetricsAndReflows)
 {
 	ActivityBarModel model(ActivityBarOrientation::Horizontal);

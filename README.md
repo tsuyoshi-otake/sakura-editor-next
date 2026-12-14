@@ -143,7 +143,7 @@ Stock の VS Code 統合 Terminal にはない Sakura 独自の補助機能で�
 表示や接続に問題があるときは、[Git・GitHub 機能のトラブルシューティング](./docs/user/git-github-cli-troubleshooting.md)で原因と確認方法を確認できます（[English](./docs/user/git-github-cli-troubleshooting.en.md)・[简体中文](./docs/user/git-github-cli-troubleshooting.zh-CN.md)）。
 
 - **Source Control** — Git が見つからないと、「Git が見つかりません。Git for Windows をインストールし、git.exe を PATH に追加してから Sakura Editor NEXT を再起動してください。」と表示され、［詳細］からガイドを開けます。
-- **GitHub Pull Requests／Actions の View** — 表示できない状態では、「このビューを表示できません。［拡張機能］で拡張機能の状態を確認してください。」と表示され、［詳細］からガイドを開けます。GitHub CLI が見つからないときは、この文の下に「GitHub CLI が見つかりません。導入または PATH を確認してください。」も表示されます。この 2 つの View では、［詳細］は表示できない状態のときだけ表示されます。これらの View が使う GitHub CLI はバージョン 2.93.0 だけです。
+- **GitHub Pull Requests／Issues／Actions のビュー** — GitHub CLI 2.93.0 以上が必要です。CLI が古い、署名を確認できない、サインインが必要など、接続できない原因が分かる場合はビュー内に対処方法を表示します。［詳細］から[トラブルシューティング](docs/user/git-github-cli-troubleshooting.md)を開けます。
 - **Accounts メニュー** — Accounts（既定の縦型 Activity Bar では下部）には、Git の `user.name`／`user.email` と、GitHub CLI（`gh auth status`）で確認できたアカウントが表示されます。GitHub CLI は GitHub, Inc. の署名を確認できたものだけを起動します。Sakura Editor NEXT の画面にサインイン操作はありません。
 
 ## 拡張機能（SENP）

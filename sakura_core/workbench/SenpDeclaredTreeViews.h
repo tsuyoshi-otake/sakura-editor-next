@@ -15,9 +15,12 @@ enum class SenpExtensionActivationState : std::uint8_t;
 //! actual state. The callback must not pump messages or destroy the declaration.
 using SenpDeclaredViewActivation = std::function<SenpExtensionActivationState(std::wstring_view, bool)>;
 
-//! An independent local executable diagnostic, never inferred from activation
-//! failure or the control-side account generation.
-enum class SenpGitHubCliDiagnostic : std::uint8_t { None, ExecutableMissing };
+//! A confirmed diagnostic, never inferred from a zero account generation.
+//! This is display-only and cannot authorize a read.
+enum class SenpGitHubCliDiagnostic : std::uint8_t {
+	None, ExecutableMissing, VersionTooOld, TimedOut, Unavailable,
+	Untrusted, ProbeFailed, SignInRequired, Reauthenticate, Checking,
+};
 using SenpGitHubCliDiagnosticQuery = std::function<SenpGitHubCliDiagnostic()>;
 
 //! Persistent native View bodies for a single extension declaration. A body

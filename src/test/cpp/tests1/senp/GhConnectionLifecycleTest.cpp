@@ -387,6 +387,14 @@ TEST(GhConnectionLifecycle, NativePlatformSeparatesConfirmedAuthenticationAbsenc
 		R"({"hosts":{"github.com":[{"active":true,"host":"github.com","login":"account-a","state":"failure","tokenSource":"keyring"}]}})"), {} });
 	EXPECT_EQ(GhConnectionTerminal::AuthenticationRequired,
 		platform.Check(probe, L"C:\\Profiles\\gh", L"github.com", std::nullopt, nullptr).Terminal());
+	tool->Queue({ EBoundedProcessStatus::Succeeded, 0, Bytes(R"({"hosts":{}})"), {} });
+	EXPECT_EQ(GhConnectionTerminal::AuthenticationRequired,
+		platform.Check(probe, L"C:\\Profiles\\gh", L"github.com", std::nullopt, nullptr).Terminal());
+	for (const auto invalid : { "{}", R"({"hosts":null})", R"({"hosts":{"github.com":{}}})" }) {
+		tool->Queue({ EBoundedProcessStatus::Succeeded, 0, Bytes(invalid), {} });
+		EXPECT_EQ(GhConnectionTerminal::Failed,
+			platform.Check(probe, L"C:\\Profiles\\gh", L"github.com", std::nullopt, nullptr).Terminal());
+	}
 	tool->Queue({ EBoundedProcessStatus::Succeeded, 0, Bytes("not-json"), {} });
 	EXPECT_EQ(GhConnectionTerminal::Failed,
 		platform.Check(probe, L"C:\\Profiles\\gh", L"github.com", std::nullopt, nullptr).Terminal());

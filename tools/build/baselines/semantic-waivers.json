@@ -2976,7 +2976,7 @@
       "baseline_source_commit": "c75077c10c90cfe68332762ab9fc561f16b9fb82",
       "files": {
         "sakura_core/_main/CNormalProcess.cpp": "sha256:fc9b5f0c810f083541dbcb1d257ff12e91f9008ce23d99a542678d9739fe8539",
-        "sakura_core/window/CEditWnd.cpp": "sha256:3d887234109032d7d6d21068def97ccb3af3f970799234a3e1cdae984832d609",
+        "sakura_core/window/CEditWnd.cpp": "sha256:88dfa5b6c455fbfc24c10f15a8e33d6d0974e65601cfda000850e830c274d089",
         "sakura_core/window/CEditWnd.h": "sha256:8962388b73079650e9940ae783f46606b20e9d47a91a0d220c6cdde40c45d151",
         "sakura_core/workbench/CWorkbenchRuntime.cpp": "sha256:400dfa63be892f68f19a88402497cc35ebb9be1913946f7aa1b0a5d810ba159c",
         "sakura_core/workbench/CWorkbenchRuntime.h": "sha256:9ac56d1ce310260389ee9a0dacfcaac5c51c93c3960453c4f043e87ab5e875ab",
@@ -3001,14 +3001,14 @@
         {
           "column": 2,
           "evidence_sha256": "sha256:1957334f59230a060e4f265404a0aed78f0653384b8085c92c1f44dd3b7c34f1",
-          "line": 10111,
+          "line": 10128,
           "path": "sakura_core/window/CEditWnd.cpp",
           "rule_id": "error.catch_all"
         },
         {
           "column": 2,
           "evidence_sha256": "sha256:1957334f59230a060e4f265404a0aed78f0653384b8085c92c1f44dd3b7c34f1",
-          "line": 10153,
+          "line": 10170,
           "path": "sakura_core/window/CEditWnd.cpp",
           "rule_id": "error.catch_all"
         },
@@ -3342,77 +3342,77 @@
       "expires": "2027-02-07",
       "baseline_source_commit": "c75077c10c90cfe68332762ab9fc561f16b9fb82",
       "files": {
-        "sakura_core/workbench/panel/CBottomPanelTool.cpp": "sha256:affb6c4f470e14318875194f2c87ccb401d1862ad8e3d41487f063a470a5c71a",
-        "sakura_core/workbench/panel/CBottomPanelTool.h": "sha256:da2933e25e20896db0d03b2bfc94d4743f182b2cc919cd52c22885727882846b"
+        "sakura_core/workbench/panel/CBottomPanelTool.cpp": "sha256:c63468894b2f0ce56fbd0f983d3fec57b3016585faba07e90c2c46088b7dc305",
+        "sakura_core/workbench/panel/CBottomPanelTool.h": "sha256:5ba566ee21d014e61f3c5588a985a8699fe6e7f766995de1ace39e64bcf96d8f"
       },
       "new_findings": [
         {
           "column": 78,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1703,
+          "line": 1672,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 63,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1743,
+          "line": 1712,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 63,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1751,
+          "line": 1720,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 2,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 315,
+          "line": 316,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 74,
           "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
-          "line": 1756,
+          "line": 1725,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 3,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1757,
+          "line": 1726,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 78,
           "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
-          "line": 1768,
+          "line": 1744,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 68,
           "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
-          "line": 2167,
+          "line": 2148,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 20,
           "evidence_sha256": "sha256:1c5fa8ec2d18a0efa9824ae3e2e0636954252e66e11253e57cc8637c1237be3c",
-          "line": 349,
+          "line": 351,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 7,
           "evidence_sha256": "sha256:27ca4cf3c2fda2be0c31f82035abd9c3c929a71c90c7532f950b92e97d9ef3cb",
-          "line": 387,
+          "line": 388,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "state.public_mutable_field"
         },
@@ -3767,7 +3767,7 @@
         "src/test/cpp/tests1/terminal/TerminalReflowTest.cpp": "sha256:feb7aac528d659bf4b89f5ec10910fe584eab5622d9954aa489f0c71b81490f5",
         "src/test/cpp/tests1/terminal/runtime/TerminalReflowCaptureTest.cpp": "sha256:989ad07befd1afd3705150450e27482d45cde32718c911ac3e80d47e80844ab4",
         "src/test/cpp/tests1/terminal/window/TerminalReflowPaneTest.cpp": "sha256:5afd1d7ec98eab03a36ea1eb23eaab2cb9cce7cab31cefc59a76100e3f53e1fd",
-        "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp": "sha256:8fa9e7b6ab23b12d94ca382b28e468a01f495ce61be5817e3b222313ba5b78a5"
+        "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp": "sha256:cb6edf1142d61fe5b00a4741488e1372c16422dae4d74878a2a24b17b8b2cc84"
       },
       "new_findings": [
         {
@@ -3885,49 +3885,49 @@
         {
           "column": 63,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1524,
+          "line": 1613,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 63,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1526,
+          "line": 1615,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 80,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1529,
+          "line": 1618,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 63,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1530,
+          "line": 1619,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 78,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1537,
+          "line": 1626,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 62,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1554,
+          "line": 1643,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 62,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1560,
+          "line": 1649,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -3962,28 +3962,28 @@
         {
           "column": 78,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1614,
+          "line": 1703,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 58,
           "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
-          "line": 1574,
+          "line": 1663,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 61,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1632,
+          "line": 1721,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 61,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 1637,
+          "line": 1726,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -4025,42 +4025,35 @@
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 1452,
+          "line": 1541,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 1459,
+          "line": 1548,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 1463,
+          "line": 1552,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 1492,
+          "line": 1581,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 1497,
-          "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
-          "rule_id": "boundary.win32_type"
-        },
-        {
-          "column": 8,
-          "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 1499,
+          "line": 1586,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -4074,161 +4067,168 @@
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 1593,
+          "line": 1677,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 1595,
+          "line": 1682,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 2569,
+          "line": 1684,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 2695,
+          "line": 2658,
+          "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
+          "rule_id": "boundary.win32_type"
+        },
+        {
+          "column": 8,
+          "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
+          "line": 2784,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 1,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 3639,
+          "line": 3728,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 2734,
+          "line": 2823,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 2785,
+          "line": 2874,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 2795,
+          "line": 2884,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 2997,
+          "line": 3086,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3074,
+          "line": 3163,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3139,
+          "line": 3228,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3214,
+          "line": 3303,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3340,
+          "line": 3429,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 59,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3610,
+          "line": 3699,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 13,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3618,
+          "line": 3707,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 14,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3620,
+          "line": 3709,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 7,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3621,
+          "line": 3710,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 34,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3629,
+          "line": 3718,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 7,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3632,
+          "line": 3721,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3647,
+          "line": 3736,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3659,
+          "line": 3748,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3691,
+          "line": 3780,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3701,
+          "line": 3790,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -4431,14 +4431,14 @@
         {
           "column": 12,
           "evidence_sha256": "sha256:d174af5618e5554306d3d79241f6a22ab3acd02dbf21f615e9853ab3ccc2648c",
-          "line": 1519,
+          "line": 1608,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:a81dbb9c9ace24874f4ce1c5f21b755fb0100b727631150bc29e1533c1b49eeb",
-          "line": 1520,
+          "line": 1609,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "state.public_mutable_field"
         }
@@ -5501,7 +5501,7 @@
         "sakura_core/cmd/CViewCommander_File.cpp": "sha256:9540272ed47f109eefc6071a7ced0c02bd453c1a4bd37173ba740bc9f0eb5a56",
         "sakura_core/doc/CDocListener.h": "sha256:f29acdbcc8b296320cb001c35a889c1893bfd660a7a787630809e4ff3e4365cc",
         "sakura_core/terminal/session/TerminalEnvironment.cpp": "sha256:8976aaf721a5b4ca6d9952bfca770bae342fe4b93bd5acf7847e654caa0a8d07",
-        "sakura_core/window/CEditWnd.cpp": "sha256:3d887234109032d7d6d21068def97ccb3af3f970799234a3e1cdae984832d609",
+        "sakura_core/window/CEditWnd.cpp": "sha256:88dfa5b6c455fbfc24c10f15a8e33d6d0974e65601cfda000850e830c274d089",
         "sakura_core/window/WorkbenchSaveAll.h": "sha256:903ce35e756afa60bd885618b408befaea233cc9c2b00414405b8f3e400897e9",
         "sakura_core/workbench/tasks/FolderTaskCatalogRegistry.cpp": "sha256:f6cd1da07914d7e75012fa3fc70ab5a7e37d22a857eca1fbaa36524752bf0959",
         "sakura_core/workbench/tasks/FolderTaskCatalogRegistry.h": "sha256:c5ad9ff2d7dcafbce7356b21fc5d1f4702431f54286363cdd91162195bec2f48",
@@ -5533,7 +5533,7 @@
         {
           "column": 3,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 10147,
+          "line": 10164,
           "path": "sakura_core/window/CEditWnd.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -6120,9 +6120,9 @@
         "sakura_core/debug/runtime/LocalDebugService.h": "sha256:e9be520354e75d4579dae6984d7abba76d1652d772977652bc529eabaa4f4584",
         "sakura_core/debug/runtime/LocalDebugSession.cpp": "sha256:a2ea921fcc1b8b94c4caedcedf45230ea5c759e461d615e92092f439c5f4a5df",
         "sakura_core/debug/runtime/LocalDebugSession.h": "sha256:3ddd25f780e54a616a6e30479990fbe1258b9f9d395e5751ffe50a22f32c805c",
-        "sakura_core/debug/window/DebugWorkbenchTool.cpp": "sha256:b1cf544bc1f6becc1d18353d96bee3399bc68fc5cd9d5d64db4f0b42202f1685",
+        "sakura_core/debug/window/DebugWorkbenchTool.cpp": "sha256:d70b18a2869f997d5d634b69cfe30d6db905c2936bbe90a1d15d164d89f1575a",
         "sakura_core/debug/window/DebugWorkbenchTool.h": "sha256:14d03684cc56c7ceeb6b80dc34ec906789798bee176df68fa379b054c629aa5c",
-        "sakura_core/workbench/panel/CBottomPanelTool.cpp": "sha256:affb6c4f470e14318875194f2c87ccb401d1862ad8e3d41487f063a470a5c71a",
+        "sakura_core/workbench/panel/CBottomPanelTool.cpp": "sha256:c63468894b2f0ce56fbd0f983d3fec57b3016585faba07e90c2c46088b7dc305",
         "sakura_core/workbench/viewcontainer/CViewContainerPages.cpp": "sha256:a49ed0a30c950478c11142c0223014d04cd55a1210624624949802b0c0b39dd6",
         "sakura_core/workbench/viewcontainer/CViewContainerPages.h": "sha256:aea42ca93529600f0c4ff7f95b50e5a1f198c0d2ac7e6b5da427dc95de44e549"
       },
@@ -6151,133 +6151,133 @@
         {
           "column": 23,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 52,
+          "line": 53,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 15,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 82,
+          "line": 83,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 2,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 135,
+          "line": 136,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 13,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 136,
+          "line": 137,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 37,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 641,
+          "line": 656,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 23,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 663,
+          "line": 680,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 33,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 709,
+          "line": 743,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 1,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 862,
+          "line": 896,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 1,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 864,
+          "line": 898,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 36,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 874,
+          "line": 908,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 59,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 92,
+          "line": 93,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 22,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 279,
+          "line": 291,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 88,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 486,
+          "line": 498,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 66,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 497,
+          "line": 509,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 73,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 641,
+          "line": 656,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 61,
           "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
-          "line": 181,
+          "line": 185,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 54,
           "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
-          "line": 486,
+          "line": 498,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 16,
           "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
-          "line": 568,
+          "line": 583,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 58,
           "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
-          "line": 641,
+          "line": 656,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -6312,14 +6312,14 @@
         {
           "column": 2,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 316,
+          "line": 317,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 49,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 1756,
+          "line": 1725,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -6347,7 +6347,7 @@
         {
           "column": 5,
           "evidence_sha256": "sha256:1957334f59230a060e4f265404a0aed78f0653384b8085c92c1f44dd3b7c34f1",
-          "line": 693,
+          "line": 727,
           "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
           "rule_id": "error.catch_all"
         },
@@ -6564,21 +6564,21 @@
         {
           "column": 7,
           "evidence_sha256": "sha256:168ceabbb6ec220c30b28972105babe2b1b09e0a49aacaecabeb6f41d4e8ae6d",
-          "line": 309,
+          "line": 310,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 7,
           "evidence_sha256": "sha256:c8d230bea104e197c0af56de7317fc645de977511771fc42997e27812b90deb6",
-          "line": 315,
+          "line": 316,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "state.public_mutable_field"
         },
         {
           "column": 7,
           "evidence_sha256": "sha256:e65a49157d3032e42fda049b9c0eb07a794e8554f0b9627b132416b6cd7e9803",
-          "line": 316,
+          "line": 317,
           "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
           "rule_id": "state.public_mutable_field"
         }
@@ -9966,7 +9966,7 @@
         "sakura_core/outline/CDlgFuncList.h": "sha256:8e3f5f024e045f3cbcef0e45acaf7a8bb4018aa1878fb32f664f4337d82eea2a",
         "sakura_core/textmate/TextMateLineCache.h": "sha256:44c8067f698d4cd23c1082cedabf7c9c724edec095cfdb17abb6a687c5d9c800",
         "sakura_core/types/CType_Text.cpp": "sha256:bf563d55da2cc8b81c2663471306470a082a5b894ba48d37971b88d9088b10d8",
-        "sakura_core/window/CEditWnd.cpp": "sha256:3d887234109032d7d6d21068def97ccb3af3f970799234a3e1cdae984832d609",
+        "sakura_core/window/CEditWnd.cpp": "sha256:88dfa5b6c455fbfc24c10f15a8e33d6d0974e65601cfda000850e830c274d089",
         "sakura_core/window/CEditWnd_Remote.cpp": "sha256:2e1abd75e9051e4438b01516b77eff6df141e8fcfec88e2f43d35845d7852b16",
         "sakura_core/window/CMainStatusBar.cpp": "sha256:78560e8338f603a42ee4db2347c30e84d5d408cc5de0bf1ff907b39a00d6312f",
         "sakura_core/window/CMainStatusBar.h": "sha256:88a58d06da4865c62d03b14ff8be7d091e806534772a3d0d4df4f4c456786b3c",
@@ -10016,7 +10016,7 @@
         {
           "column": 87,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 14871,
+          "line": 14888,
           "path": "sakura_core/window/CEditWnd.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -10030,7 +10030,7 @@
         {
           "column": 31,
           "evidence_sha256": "sha256:aad4420d46e0cd902e2e462fb531cfbda6e2a12615bd31773910ce5bac016941",
-          "line": 9883,
+          "line": 9900,
           "path": "sakura_core/window/CEditWnd.cpp",
           "rule_id": "resource.stop_required_acquisition"
         },
@@ -10221,7 +10221,7 @@
       "baseline_source_commit": "c75077c10c90cfe68332762ab9fc561f16b9fb82",
       "files": {
         "src/test/cpp/tests1/config/ConfigurationServiceTest.cpp": "sha256:6d1ffbd5ed4abaedc7192961b82fbd550c5bd3ea5405606d439f13a26be0af79",
-        "src/test/cpp/tests1/debug/DebugWorkbenchWindowTest.cpp": "sha256:93b33dce40e03c5168ee6484c63976b4c157e511ca02e4502d543d91e511fda1",
+        "src/test/cpp/tests1/debug/DebugWorkbenchWindowTest.cpp": "sha256:13c8bd964ed4bb0f30fff4a6b6b06f67ba5dac0cc07fba1493136e9e966e7d01",
         "src/test/cpp/tests1/debug/LocalDebugServiceTest.cpp": "sha256:f5e75b405b25f279265f647d938aa33e31fb9d50bbd3e71a41750f91544e3875",
         "src/test/cpp/tests1/markdown/MarkdownPreviewSurfaceAdapterTest.cpp": "sha256:a5169445cf5feb5183c30d31389bcefe17cc920b5894d79453d22969219489c5",
         "src/test/cpp/tests1/remote/RemoteConnectionDialogTest.cpp": "sha256:a1d866ca012d97c2d7353e14543fe491b4248649436d25e4d78d29dda88da62e",
@@ -10242,7 +10242,7 @@
         "src/test/cpp/tests1/terminal/window/TerminalLinkTest.cpp": "sha256:bc856d0ad28be0224d1f46e44c8c8b2d7b2424fb6f8261c2dfd197e9e000fb69",
         "src/test/cpp/tests1/terminal/window/TerminalSurfaceAdapterTest.cpp": "sha256:852085fd42b351c2a42174de3f077e0baeba91a4d65c43a91924552191f1e5cc",
         "src/test/cpp/tests1/terminal/window/TerminalTabPresentationTest.cpp": "sha256:3f819651ed85d2c222c62ec8d484e65a398e246a0e0f74f33c6f088f2a465d31",
-        "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp": "sha256:8fa9e7b6ab23b12d94ca382b28e468a01f495ce61be5817e3b222313ba5b78a5",
+        "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp": "sha256:cb6edf1142d61fe5b00a4741488e1372c16422dae4d74878a2a24b17b8b2cc84",
         "src/test/cpp/tests1/textmate/TextMateLineCacheTest.cpp": "sha256:b532e3f05c5c58674eb39fe7fbd099d9f8819d25b474b655386037ae51c45b01",
         "src/test/cpp/tests1/workbench/BuiltinPartProjectionTest.cpp": "sha256:13a1cfa5dfb51f7ac41f81ed3cc98916e17e575775462fc1c8b0e365b3b50835",
         "src/test/cpp/tests1/workbench/ContributedPageTransactionTest.cpp": "sha256:5bff58417141009016ad5279e923da936453a7e1761a5fbd5708cedf6fa6132c",
@@ -10359,14 +10359,14 @@
         {
           "column": 20,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 92,
+          "line": 119,
           "path": "src/test/cpp/tests1/debug/DebugWorkbenchWindowTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 20,
           "evidence_sha256": "sha256:e3e828bf07791d2c6695bbbdab6468660e40350e717c7ee6cec8c6ac0966532c",
-          "line": 189,
+          "line": 238,
           "path": "src/test/cpp/tests1/debug/DebugWorkbenchWindowTest.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -10555,63 +10555,49 @@
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3722,
+          "line": 3811,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3731,
+          "line": 3820,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3762,
+          "line": 3851,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3774,
+          "line": 3863,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3806,
+          "line": 3895,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3825,
+          "line": 3914,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3835,
-          "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
-          "rule_id": "boundary.win32_type"
-        },
-        {
-          "column": 8,
-          "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3887,
-          "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
-          "rule_id": "boundary.win32_type"
-        },
-        {
-          "column": 8,
-          "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 3893,
+          "line": 3924,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -10625,35 +10611,49 @@
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 4031,
+          "line": 3982,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 4084,
+          "line": 4065,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 4141,
+          "line": 4120,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 8,
           "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
-          "line": 4209,
+          "line": 4173,
+          "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
+          "rule_id": "boundary.win32_type"
+        },
+        {
+          "column": 8,
+          "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
+          "line": 4230,
+          "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
+          "rule_id": "boundary.win32_type"
+        },
+        {
+          "column": 8,
+          "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
+          "line": 4298,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
         {
           "column": 58,
           "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
-          "line": 1626,
+          "line": 1715,
           "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
           "rule_id": "boundary.win32_type"
         },
@@ -12350,6 +12350,166 @@
         }
       ],
       "missing_touched_reductions": []
+    },
+    {
+      "owner": "tsuyoshi-otake",
+      "reason": "Reviewed the native UI changes for #467 and #468. Nine Win32 type findings belong to the window implementations and their native regression fixtures. The debug console checks the HWND from its edit color message. The panel layout lambda places the native filter or find HWND. The two WPARAM style checks intercept only border changes on the Output Rich Edit. The selector height uses the documented WPARAM for the closed field. The two HWND casts identify the edit that sent focus or color notifications. The tests send WM_ERASEBKGND to a real button and create the hidden panel parent. Moving those handles across a new boundary would not reduce coupling. Existing records retain their exact evidence and deadlines. Track the boundary debt in #389.",
+      "tracking_issue": 389,
+      "created": "2026-12-14",
+      "expires": "2027-01-25",
+      "baseline_source_commit": "c75077c10c90cfe68332762ab9fc561f16b9fb82",
+      "files": {
+        "sakura_core/debug/window/DebugWorkbenchTool.cpp": "sha256:d70b18a2869f997d5d634b69cfe30d6db905c2936bbe90a1d15d164d89f1575a",
+        "sakura_core/workbench/panel/CBottomPanelTool.cpp": "sha256:c63468894b2f0ce56fbd0f983d3fec57b3016585faba07e90c2c46088b7dc305",
+        "src/test/cpp/tests1/debug/DebugWorkbenchWindowTest.cpp": "sha256:13c8bd964ed4bb0f30fff4a6b6b06f67ba5dac0cc07fba1493136e9e966e7d01",
+        "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp": "sha256:cb6edf1142d61fe5b00a4741488e1372c16422dae4d74878a2a24b17b8b2cc84"
+      },
+      "new_findings": [
+        {
+          "column": 58,
+          "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
+          "line": 84,
+          "path": "src/test/cpp/tests1/debug/DebugWorkbenchWindowTest.cpp",
+          "rule_id": "boundary.win32_type"
+        },
+        {
+          "column": 48,
+          "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
+          "line": 717,
+          "path": "sakura_core/debug/window/DebugWorkbenchTool.cpp",
+          "rule_id": "boundary.win32_type"
+        },
+        {
+          "column": 31,
+          "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
+          "line": 791,
+          "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
+          "rule_id": "boundary.win32_type"
+        },
+        {
+          "column": 8,
+          "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
+          "line": 1451,
+          "path": "src/test/cpp/tests1/terminal/window/TerminalToolTest.cpp",
+          "rule_id": "boundary.win32_type"
+        },
+        {
+          "column": 30,
+          "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
+          "line": 1736,
+          "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
+          "rule_id": "boundary.win32_type"
+        },
+        {
+          "column": 30,
+          "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
+          "line": 1737,
+          "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
+          "rule_id": "boundary.win32_type"
+        },
+        {
+          "column": 72,
+          "evidence_sha256": "sha256:2d135021e436936d9115593f96bff150805a6cb1a4bd807aeb1b55ff9c47a8fa",
+          "line": 2137,
+          "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
+          "rule_id": "boundary.win32_type"
+        },
+        {
+          "column": 39,
+          "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
+          "line": 2695,
+          "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
+          "rule_id": "boundary.win32_type"
+        },
+        {
+          "column": 41,
+          "evidence_sha256": "sha256:ce2641517bdd031289f5aa92b173676720d1b3f777c569a17c17b0613c351c5f",
+          "line": 2815,
+          "path": "sakura_core/workbench/panel/CBottomPanelTool.cpp",
+          "rule_id": "boundary.win32_type"
+        }
+      ],
+      "missing_touched_reductions": []
+    },
+    {
+      "owner": "tsuyoshi-otake",
+      "reason": "Reviewed the #296 GitHub connection diagnostics. The existing catch-all around the injected diagnostic query in SenpDeclaredTreeViews.cpp now returns None on exception so a failing callback cannot unwind a noexcept native view or invent a cause. The two header findings are default arguments for a revocation sink and diagnostic callback. The lifecycle catch-all must wipe the credential even on nonstandard exceptions. The 16 native test findings are window handles and subclass parameters used to drive the actual declaration controls. No change to the generation fence, token cleanup or these pre-existing contracts is warranted to reduce those counts. Track the existing debt in #389.",
+      "tracking_issue": 389,
+      "created": "2026-12-14",
+      "expires": "2027-01-25",
+      "baseline_source_commit": "c75077c10c90cfe68332762ab9fc561f16b9fb82",
+      "files": {
+        "sakura_core/senp/github/GhConnectionLifecycle.cpp": "sha256:5796525ff050d4471fa1f85dcdc5a0b95a13694e7504d4e2481af2a5724c61a1",
+        "sakura_core/senp/github/GhConnectionLifecycle.h": "sha256:3dafa30d200d95493fd5c52a341d979dfb2f2af438561f8ae71b79fd3946ffb9",
+        "sakura_core/workbench/SenpDeclaredTreeViews.cpp": "sha256:bb5ffb8e876c8315f98df5a33f4b763f945e7c5d8a107094699a018bd03e5941",
+        "sakura_core/workbench/SenpDeclaredTreeViews.h": "sha256:822f12d659a364f99879ba6beecbbca5a8462e16abd06805d0968fb6ff13ad85",
+        "src/test/cpp/tests1/workbench/SenpTreeViewTest.cpp": "sha256:cce2695d375a7b54c36e19c5845dde954d35d5ff6e2786dd98990761f558abfa"
+      },
+      "new_findings": [
+        {
+          "column": 4,
+          "evidence_sha256": "sha256:1957334f59230a060e4f265404a0aed78f0653384b8085c92c1f44dd3b7c34f1",
+          "line": 189,
+          "path": "sakura_core/workbench/SenpDeclaredTreeViews.cpp",
+          "rule_id": "error.catch_all"
+        }
+      ],
+      "missing_touched_reductions": [
+        {
+          "path": "sakura_core/senp/github/GhConnectionLifecycle.cpp",
+          "baseline_finding_count": 1
+        },
+        {
+          "path": "sakura_core/senp/github/GhConnectionLifecycle.h",
+          "baseline_finding_count": 1
+        },
+        {
+          "path": "sakura_core/workbench/SenpDeclaredTreeViews.h",
+          "baseline_finding_count": 1
+        },
+        {
+          "path": "src/test/cpp/tests1/workbench/SenpTreeViewTest.cpp",
+          "baseline_finding_count": 16
+        }
+      ]
+    },
+    {
+      "owner": "tsuyoshi-otake",
+      "reason": "Reviewed the existing per-file reduction targets for #469. ActivityBarEntryProjection.cpp and ActivityBarModel.h expose value records used to project the registered containers. CActivityBar.h and CActivityBar.cpp retain the native control and drag handles, menu label values and callback exception guards. ActivityBarModelTest.cpp retains the native parent window and interaction fixtures. Changing those contracts to meet the reduction target would be unrelated to overflow and localization. No new findings. Track the existing debt in #389.",
+      "tracking_issue": 389,
+      "created": "2026-12-14",
+      "expires": "2027-01-25",
+      "baseline_source_commit": "c75077c10c90cfe68332762ab9fc561f16b9fb82",
+      "files": {
+        "sakura_core/workbench/activity/ActivityBarEntryProjection.cpp": "sha256:2bb96e2d1ee488acbb9b2b95d6069ed28f1875d0a8f9978cbbb8c9d82736fb3e",
+        "sakura_core/workbench/activity/ActivityBarModel.h": "sha256:cef6be30ae231792ab0eb92540186aa50b045eecfc02240d3d506ed75a6be7ec",
+        "sakura_core/workbench/activity/CActivityBar.cpp": "sha256:4faf1723c5497bfa37660359c19b2f00aa625f12a23b8fc6d58a0d2437d85f52",
+        "sakura_core/workbench/activity/CActivityBar.h": "sha256:b34b870a14e6af8c12a11da73c5881c02c34c61087b3fb0946b97be57a2d7ba9",
+        "src/test/cpp/tests1/workbench/ActivityBarModelTest.cpp": "sha256:8bd14162f5659fe09a764111c65fd4a4029096f560ac0fd053d849f0d5681549"
+      },
+      "new_findings": [],
+      "missing_touched_reductions": [
+        {
+          "path": "sakura_core/workbench/activity/ActivityBarEntryProjection.cpp",
+          "baseline_finding_count": 1
+        },
+        {
+          "path": "sakura_core/workbench/activity/ActivityBarModel.h",
+          "baseline_finding_count": 26
+        },
+        {
+          "path": "sakura_core/workbench/activity/CActivityBar.cpp",
+          "baseline_finding_count": 16
+        },
+        {
+          "path": "sakura_core/workbench/activity/CActivityBar.h",
+          "baseline_finding_count": 29
+        },
+        {
+          "path": "src/test/cpp/tests1/workbench/ActivityBarModelTest.cpp",
+          "baseline_finding_count": 6
+        }
+      ]
     }
   ]
 }

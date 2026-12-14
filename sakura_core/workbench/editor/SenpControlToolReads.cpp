@@ -80,6 +80,11 @@ SenpToolAccountState ToAccountState(const platform::controlipc::EControlSenpAcco
 	case Wire::Connected: return SenpToolAccountState::Connected;
 	case Wire::ReauthenticationRequired: return SenpToolAccountState::ReauthenticationRequired;
 	case Wire::Unavailable: return SenpToolAccountState::Unavailable;
+	case Wire::ToolMissing: return SenpToolAccountState::ToolMissing;
+	case Wire::ToolUntrusted: return SenpToolAccountState::ToolUntrusted;
+	case Wire::ToolVersionTooOld: return SenpToolAccountState::ToolVersionTooOld;
+	case Wire::ToolProbeFailed: return SenpToolAccountState::ToolProbeFailed;
+	case Wire::TimedOut: return SenpToolAccountState::TimedOut;
 	default: return SenpToolAccountState::Unknown;
 	}
 }

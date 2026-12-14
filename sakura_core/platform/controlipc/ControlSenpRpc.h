@@ -52,6 +52,11 @@ enum class EControlSenpAccountState : std::uint8_t {
 	Connected = 3,
 	ReauthenticationRequired = 4,
 	Unavailable = 5,
+	ToolMissing = 6,
+	ToolUntrusted = 7,
+	ToolVersionTooOld = 8,
+	ToolProbeFailed = 9,
+	TimedOut = 10,
 };
 
 //! Broker outcome for one SENP operation. It is intentionally distinct from

@@ -1444,6 +1444,95 @@ TEST(BottomPanelComposite, DetachSwitchAndMessageRoutingPreserveTerminalUntilExp
 	::DestroyWindow(parent);
 }
 
+TEST(BottomPanelComposite, OutputKeepsOneRuleAndCentersTheChannelWithinTheHeader)
+{
+	using namespace workbench::panel;
+	ToolHarness harness;
+	const HWND parent = CreateHiddenParentWindow();
+	ASSERT_NE(nullptr, parent);
+	CBottomPanelTool panel(harness.Dependencies());
+	ASSERT_TRUE(panel.Create(parent));
+	ASSERT_TRUE(panel.ApplyActiveContainer(containerIds::Output));
+	ASSERT_EQ(EBottomPanelPageAttachStatus::Attached, panel.AttachActivePage());
+	const auto window = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
+	ASSERT_NE(nullptr, window);
+	const auto body = ::FindWindowExW(window, nullptr, MSFTEDIT_CLASS, nullptr);
+	const auto selector = ::FindWindowExW(window, nullptr, L"COMBOBOX", nullptr);
+	ASSERT_NE(nullptr, body);
+	ASSERT_NE(nullptr, selector);
+	// Simulate both native theme passes after the control has been created.
+	::SetWindowLongW(body, GWL_STYLE, ::GetWindowLongW(body, GWL_STYLE) | WS_BORDER);
+	::SetWindowLongW(body, GWL_EXSTYLE, ::GetWindowLongW(body, GWL_EXSTYLE) | WS_EX_CLIENTEDGE);
+	EXPECT_EQ(0L, ::GetWindowLongW(body, GWL_STYLE) & WS_BORDER);
+	EXPECT_EQ(0L, ::GetWindowLongW(body, GWL_EXSTYLE) & WS_EX_CLIENTEDGE);
+	for (const auto dpi : { 96U, 144U, 192U, 96U }) {
+		panel.Layout({ 0, 0, 2600, 640 }, dpi);
+		RECT panelRect{}, field{}, content{};
+		::GetWindowRect(window, &panelRect);
+		::GetWindowRect(selector, &field);
+		::GetWindowRect(body, &content);
+		EXPECT_GT(field.right, field.left);
+		EXPECT_GT(field.top, panelRect.top);
+		EXPECT_LT(field.bottom, content.top);
+		EXPECT_NEAR(field.top - panelRect.top, content.top - field.bottom, 1);
+	}
+	panel.Close();
+	::DestroyWindow(parent);
+}
+
+TEST(BottomPanelComposite, FilterKeepsItsEditAndFocusWhenTheTitleRunsOutOfRoom)
+{
+	using namespace workbench::panel;
+	ToolHarness harness;
+	const auto parent = CreateHiddenParentWindow();
+	ASSERT_NE(nullptr, parent);
+	debug::runtime::LocalDebugService service;
+	debug::window::DebugWorkbenchTool console(service, debug::window::DebugSurface::Console);
+	CBottomPanelTool panel(harness.Dependencies());
+	panel.SetAuxiliaryTools(&console, nullptr);
+	ASSERT_TRUE(panel.Create(parent));
+	panel.SetPanelActions({ .closePanel = [] {}, .toggleMaximize = [] {} });
+	const auto window = ::FindWindowExW(parent, nullptr, L"SakuraBottomPanel", nullptr);
+	ASSERT_NE(nullptr, window);
+	for (const auto id : { containerIds::Output, containerIds::Problems }) {
+		const bool output = id == containerIds::Output;
+		ASSERT_TRUE(panel.ApplyActiveContainer(id));
+		ASSERT_EQ(EBottomPanelPageAttachStatus::Attached, panel.AttachActivePage());
+		const auto edit = ::GetDlgItem(window, output ? 116 : 110);
+		ASSERT_NE(nullptr, edit);
+		for (const unsigned int dpi : { 96U, 144U, 192U }) {
+			const auto layout = [&](int width) {
+				panel.Layout({ 0, 0, ::MulDiv(width, dpi, 96), ::MulDiv(320, dpi, 96) }, dpi);
+			};
+			layout(1300);
+			::SetFocus(edit);
+			::SetWindowTextW(edit, L"keep");
+			::SendMessageW(edit, EM_SETSEL, 1, 3);
+			for (const int width : { 1300, 840, 600, 580, 480, 400, 580, 840, 1300 }) {
+				SCOPED_TRACE(::testing::Message() << id << " width " << width << " dpi " << dpi);
+				layout(width);
+				RECT field{}, panelRect{};
+				::GetWindowRect(edit, &field);
+				::GetWindowRect(window, &panelRect);
+				EXPECT_TRUE(::GetWindowLongPtrW(edit, GWL_STYLE) & WS_VISIBLE);
+				EXPECT_GT(field.right - field.left, ::MulDiv(100, dpi, 96));
+				EXPECT_GE(field.left, panelRect.left);
+				EXPECT_LE(field.right, panelRect.right);
+				const int header = ::MulDiv(34, dpi, 96);
+				if (width == 1300) EXPECT_LE(field.bottom - panelRect.top, header);
+				if (width <= 600 || (width == 840 && output)) EXPECT_GE(field.top - panelRect.top, header);
+				EXPECT_EQ(edit, ::GetFocus());
+				EXPECT_EQ(MAKELONG(1, 3), ::SendMessageW(edit, EM_GETSEL, 0, 0));
+				wchar_t text[16]{};
+				::GetWindowTextW(edit, text, _countof(text));
+				EXPECT_STREQ(L"keep", text);
+			}
+		}
+	}
+	panel.Close();
+	::DestroyWindow(parent);
+}
+
 TEST(BottomPanelComposite, OutputBodyBackgroundFollowsThePanelRoleNotTheSystemWindowColor)
 {
 	using namespace workbench::panel;
