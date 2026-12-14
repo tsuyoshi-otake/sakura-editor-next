@@ -108,6 +108,7 @@ from sakura_build_lib.runner import (
     msbuild_log_path,
     native_execution_root,
     native_selector_preflight,
+    product_listing_command,
     run_commands,
     solution_commands,
     write_native_path_identity,
@@ -259,8 +260,11 @@ def parser() -> argparse.ArgumentParser:
         help="verify that LF and CRLF checkouts keep architecture-gate inputs equivalent",
     )
 
-    ci = commands.add_parser("ci", help="plan fail-closed CI work for an exact event diff")
+    ci = commands.add_parser("ci", help="plan CI work and prepare release listings")
     ci_commands = ci.add_subparsers(dest="ci_command", required=True)
+    listings = ci_commands.add_parser("listings", help="prepare the x64 Release product and its assembly listings")
+    listings.add_argument("mode", choices=("produce", "adopt", "local"))
+    listings.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     ci_plan = ci_commands.add_parser("plan")
     ci_plan.add_argument("--event-name", required=True)
     ci_plan.add_argument("--repository", default="")
@@ -1447,6 +1451,22 @@ def main(argv: list[str] | None = None) -> int:
             output(result, args.format)
             return 0 if result["ok"] else EXIT_LINT
         if args.command == "ci":
+            if args.ci_command == "listings":
+                from sakura_build_lib.ci_listings import adopt_product, record_product
+
+                env = production_package_environment()
+                package = _ensure_package_closure(
+                    graph, ("sakura_app",), "msvc-x64-release",
+                    dry_run=False, timeout_seconds=1800, events=events,
+                )
+                if args.mode == "adopt":
+                    adopt_product(repo, package["plan_hash"], env)
+                    return 0
+                command = product_listing_command(repo, "x64", "Release", args.jobs)
+                result = run_commands([command], repo, dry_run=False, events=events, environment=env)
+                if result == 0 and args.mode == "produce":
+                    record_product(repo, package["plan_hash"], env)
+                return result
             try:
                 changed_files = (
                     changed_files_between(repo, args.base_sha, args.head_sha)

@@ -109,6 +109,33 @@ class BuildRecordProducerTests(unittest.TestCase):
         cls.workflow = BUILD_WORKFLOW.read_text(encoding="utf-8-sig")
         cls.build = _job(cls.workflow, "build")
 
+    def test_main_release_tests_the_parallel_product_or_finishes_its_own_link(self) -> None:
+        producer = _job(self.workflow, "listing-product")
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", producer)
+        self.assertIn("ci listings produce", producer)
+        self.assertIn("env: *listing_contract", producer)
+        self.assertIn("needs: [build-vcpkg-msvc, build-chm]", self.build)
+        self.assertIn("PARALLEL_LISTINGS: ${{ !inputs.release_promotion && github.event_name == 'push' "
+                      "&& github.ref == 'refs/heads/main' && matrix.config == 'Release' }}", self.build)
+        download = _step(self.build, "Download parallel listing product")
+        finalize = _step(self.build, "Finalize the listing product before testing")
+        transfer_name = "name: listing-product-${{ github.sha }}-${{ github.run_attempt }}"
+        self.assertIn(transfer_name, producer)
+        self.assertIn(transfer_name, download)
+        for path in ("build/listing-product.json", "x64/Release/sakura.exe",
+                     "x64/Release/sakura.pdb", "build/x64/Release/sakura_core/*.asm"):
+            self.assertIn(path, producer)
+        self.assertIn("path: build/ci-listings", download)
+        self.assertIn("continue-on-error: true", download)
+        self.assertNotIn("continue-on-error:", finalize)
+        self.assertIn("steps.listing-download.outcome }}' -eq 'success') { 'adopt' } else { 'local' }", finalize)
+        self.assertIn("ci listings $mode", finalize)
+        self.assertIn("if ($LASTEXITCODE -ne 0)", finalize)
+        order = ["MSBuild", "Download parallel listing product", "Finalize the listing product before testing",
+                 "Run headless tests", "zipArtifacts", "Record tested Release build"]
+        positions = [self.build.index(f"    - name: {step}\n") for step in order]
+        self.assertEqual(positions, sorted(positions))
+
     def test_only_a_main_push_release_job_records_its_build(self) -> None:
         record = _step(self.build, "Record tested Release build")
         self.assertIn(f"      {MAIN_PUSH_RELEASE}\n", record)

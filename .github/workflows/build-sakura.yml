@@ -381,15 +381,13 @@ jobs:
         platform:
           - x64
 
-    # SAKURA_GENERATE_ASSEMBLY_LISTINGS makes the product listing branch use
-    # /MP off and /CGTHREADS:1. The canonical runner first completes the
-    # solution/tests with listings forced off, then rebuilds only the product
-    # with listings on. pull_request Release builds never publish the Asm
-    # artifact, so leave it off there; push/workflow_dispatch Release builds
-    # keep it on for the published Asm zip. Job-level (not step-level) so
-    # zipArtifacts.bat and the Upload Asm step below retain the value needed
-    # after the two MSBuild phases complete.
+    # Keep the packaging flag on after the solution step. A main push can
+    # overlap the serialized product LTCG with the independent tests1 build.
+    # Dispatch and release rebuilds retain the local two-phase driver.
     env:
+      PARALLEL_LISTINGS: ${{ !inputs.release_promotion && github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.config == 'Release' }}
+      # Run the two host Python suites once per toolchain, on the shorter leg.
+      SAKURA_CI_PYTHON_CONFIG: ${{ !inputs.release_promotion && github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'Debug' || '' }}
       SAKURA_GENERATE_ASSEMBLY_LISTINGS: ${{ matrix.config == 'Release' && github.event_name != 'pull_request' && '1' || '0' }}
       # No released artifact carries diff.exe, and the archive provider would
       # stage libintl3.dll/libiconv2.dll into the output directory where
@@ -469,10 +467,9 @@ jobs:
     - name: Configure GitHub Packages for vcpkg
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
+      run: &configure_msvc_packages |
         $vcpkg = "$env:VCPKG_ROOT\vcpkg.exe"
         $nuget = & $vcpkg fetch nuget
-
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $nuget)) {
             throw "Failed to obtain nuget.exe."
         }
@@ -500,7 +497,7 @@ jobs:
     # cache key, so the key changes exactly when the restored closure would.
     - name: Plan the declared package restore
       id: package-plan
-      run: |
+      run: &plan_msvc_packages |
         $context = "msvc-${{ matrix.platform }}-${{ matrix.config }}".ToLowerInvariant()
         $plan = & py -3 tools/build/sakura_build.py --format json package plan sakura_app --context $context | ConvertFrom-Json
         if ($LASTEXITCODE -ne 0) {
@@ -531,7 +528,7 @@ jobs:
       id: package-cache
       if: ${{ steps.package-plan.outputs.hash != '' }}
       uses: actions/cache/restore@v6
-      with:
+      with: &msvc_package_cache
         path: ${{ steps.package-plan.outputs.path }}
         key: sakura-packages-${{ runner.os }}-${{ steps.package-plan.outputs.hash }}
 
@@ -582,6 +579,7 @@ jobs:
     - name: MSBuild
       if: ${{ !inputs.release_promotion }}
       env:
+        SAKURA_GENERATE_ASSEMBLY_LISTINGS: ${{ env.PARALLEL_LISTINGS == 'true' && '0' || env.SAKURA_GENERATE_ASSEMBLY_LISTINGS }}
         # Rollback-first keeps C++ authoritative while the linked Rust
         # candidate remains available to the focused differential tests.
         # The values match the release contract exactly, so the bytes a
@@ -601,6 +599,32 @@ jobs:
         name: build-chm-artifacts
         path: help
 
+    # Only look in this workflow run and attempt. Never overlay a partial
+    # download on the solution. If the parallel link is late, do the original
+    # product phase immediately in this workspace without repeating tests1.
+    - name: Download parallel listing product
+      id: listing-download
+      if: ${{ env.PARALLEL_LISTINGS == 'true' }}
+      continue-on-error: true
+      timeout-minutes: 3
+      uses: actions/download-artifact@v8
+      with:
+        name: listing-product-${{ github.sha }}-${{ github.run_attempt }}
+        path: build/ci-listings
+
+    - name: Finalize the listing product before testing
+      if: ${{ env.PARALLEL_LISTINGS == 'true' }}
+      env: &listing_contract
+        SAKURA_UTF16_BACKEND: cpp
+        SAKURA_OUTPUT_BACKEND: rust
+        SAKURA_UTF16_PRODUCTION_PACKAGE: true
+        SAKURA_OUTPUT_PRODUCTION_PACKAGE: true
+      run: |
+        $mode = if ('${{ steps.listing-download.outcome }}' -eq 'success') { 'adopt' } else { 'local' }
+        Write-Host "Release listing product mode = $mode"
+        & py -3 tools/build/sakura_build.py ci listings $mode
+        if ($LASTEXITCODE -ne 0) { throw "Release listing product failed ($mode)." }
+
     # The full native suite opens real windows and is not reliable in a
     # non-interactive hosted-runner session. Keep those tests available for
     # interactive validation and run the documented headless suite in CI.
@@ -611,6 +635,7 @@ jobs:
         & ctest `
           '--test-dir' 'build/${{ matrix.platform }}/CMakeTools' `
           '-C' '${{ matrix.config }}' `
+          '--parallel' '3' '--no-tests=error' `
           '--output-on-failure' `
           '--timeout' '600' `
           '-V'
@@ -856,6 +881,69 @@ jobs:
     - name: Clean up Rust integration test process survivors
       if: ${{ always() && steps.checkout.outcome == 'success' }}
       run: .\tools\Cleanup-TestProcessSurvivors.ps1
+
+  # No dependency from the build matrix to this optional producer. The
+  # Release consumer owns fallback, validation, tests and all release assets.
+  listing-product:
+    name: Prepare release listings
+    if: ${{ !inputs.release_promotion && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: build-vcpkg-msvc
+    runs-on: *windows_runner
+    continue-on-error: true
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        platform: [x64]
+        config: [Release]
+    env:
+      SAKURA_DIFFUTILS_SOURCE: none
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ env.CHECKOUT_REF }}
+        fetch-depth: 0
+        submodules: true
+    - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      with:
+        python-version: ${{ vars.PYTHON_VERSION || '3.14.3' }}
+    - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+      with:
+        version: '0.13.5'
+        activate-environment: true
+    - run: uv pip install --require-hashes --no-build --no-deps -r requirements.txt
+    - uses: ./.github/actions/bootstrap-vcpkg
+      with:
+        vcpkg-root: ${{ env.VCPKG_ROOT }}
+    - name: Configure listing package source
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: *configure_msvc_packages
+    - name: Plan listing dependencies
+      id: package-plan
+      run: *plan_msvc_packages
+    - uses: actions/cache/restore@v6
+      if: ${{ steps.package-plan.outputs.hash != '' }}
+      with: *msvc_package_cache
+    - name: Build the isolated listing product
+      env: *listing_contract
+      run: py -3 tools/build/sakura_build.py ci listings produce
+    - name: Transfer the listing product
+      uses: actions/upload-artifact@v7
+      with:
+        name: listing-product-${{ github.sha }}-${{ github.run_attempt }}
+        path: |
+          build/listing-product.json
+          x64/Release/sakura.exe
+          x64/Release/sakura.pdb
+          build/x64/Release/sakura_core/*.asm
+        if-no-files-found: error
+        retention-days: 1
+        compression-level: 1
 
   # The Cargo suites build into rust/<workspace>/target and read nothing the
   # MSBuild job produces; MSBuild's own Cargo invocations write under

@@ -1389,6 +1389,11 @@ class Utf16PackagingContractTests(unittest.TestCase):
                 )
         self.assertIn("-DSAKURA_UTF16_BACKEND=cpp", generated[0])
         self.assertIn("-DSAKURA_OUTPUT_BACKEND=cpp", generated[0])
+        self.assertEqual(len(generated), 2)
+        self.assertEqual(generated[1][-4:], ["--target", "tests1", "--parallel", "1"])
+        cmake = (REPO_ROOT / "src/test/cmake/tests1.cmake").read_text(encoding="utf-8-sig")
+        dependencies = cmake.split("add_dependencies(tests1", 1)[1].split(")", 1)[0].split()
+        self.assertTrue({"sakura", "sakura_lang_en_US", "sakura_lang_zh_CN"}.issubset(dependencies))
 
     def test_native_selector_preflight_defaults_only_absent_selectors(self):
         cases = (

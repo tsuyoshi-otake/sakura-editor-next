@@ -70,6 +70,7 @@ class FullHeadlessGateTests(unittest.TestCase):
         self.assertIn("${{ matrix.config }}", step)
         self.assertNotIn("--tests-regex", step)
         self.assertNotIn("--exclude-regex", step)
+        self.assertIn("'--parallel' '3' '--no-tests=error'", step)
         self.assertNotIn("GTEST_FILTER=", step)
 
     def test_shared_negative_filter_is_published_before_the_full_suite(self) -> None:

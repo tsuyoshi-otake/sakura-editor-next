@@ -132,6 +132,7 @@ class ReleasePromotionWorkflowContractTests(unittest.TestCase):
     - name: MSBuild
       if: ${{ !inputs.release_promotion }}
       env:
+        SAKURA_GENERATE_ASSEMBLY_LISTINGS: ${{ env.PARALLEL_LISTINGS == 'true' && '0' || env.SAKURA_GENERATE_ASSEMBLY_LISTINGS }}
         # Rollback-first keeps C++ authoritative while the linked Rust
         # candidate remains available to the focused differential tests.
         # The values match the release contract exactly, so the bytes a

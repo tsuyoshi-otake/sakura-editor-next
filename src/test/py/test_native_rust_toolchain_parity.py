@@ -161,12 +161,15 @@ class NativeRustToolchainParityTests(unittest.TestCase):
             self.workflow.count('"SAKURA_CARGO_BIN=$(Split-Path -Parent $cargo)"'),
             1,
         )
-        self.assertEqual(
-            self.workflow.count(
-                'export PATH="$(cygpath --unix "${SAKURA_CARGO_BIN}"):${PATH}"'
-            ),
-            self.workflow.count("./build-gnu.bat "),
-        )
+        for step in self.steps:
+            if "./build-gnu.bat " in step or step.startswith("name: Run unit tests\n"):
+                self.assertIn('export PATH="$(cygpath --unix "${SAKURA_CARGO_BIN}"):${PATH}"', step)
+
+    def test_ctest_runs_the_full_existing_build_without_reconfiguring(self) -> None:
+        tests = self.steps[self.step_names.index("Run unit tests")]
+        self.assertNotIn("./build-gnu.bat", tests)
+        self.assertIn('ctest --test-dir build/MinGW --build-config "${Configuration}"', tests)
+        self.assertIn("--output-on-failure --no-tests=error", tests)
 
     def test_mingw_export_check_follows_the_staticlib_build(self) -> None:
         build = self.step_names.index("Build with MinGW-w64-gcc")

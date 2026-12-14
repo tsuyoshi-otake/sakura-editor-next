@@ -119,6 +119,12 @@ OutputはIssue #274の独立した採用判断によりRustを既定とし、
 Outputのproduction判定はUTF-16のproductionフラグから推測しません。
 `both`など未知のモードもCargo・コンパイル・パッケージ処理の前に拒否します。
 
+`main` への push では、Release のソリューションと配布用アセンブリ一覧を別のランナーで並列にビルドします。
+`ci listings produce` が作った実行ファイル、PDB、一覧をテスト前に受け取ります。
+`ci listings adopt` は同じコミット・実行・試行であること、パッケージ構成、ビルド設定、各ファイルの SHA-256 を照合し、不一致なら停止します。
+ダウンロードできない場合は `ci listings local` で製品だけをビルドします。最終的な実行ファイルをテストしてから配布物を作ります。
+通常のローカルビルドと手動実行では従来の順序を維持します。
+
 release promotionのexact Release compileと、CI通常の`MSBuild` step（Debug/Release）は、
 job-globalではないstep-local環境で
 `SAKURA_UTF16_BACKEND=cpp`、`SAKURA_OUTPUT_BACKEND=rust`、
@@ -853,6 +859,17 @@ x64\Debug\tests1.exe --gtest_filter=-MacroMgrTest.*:CPpaTest.*:SelectFileTest.*:
 このフィルターは UI・外部連携を含むテストを省くため、最終確認では必要なテストを別途実行してください。
 
 GitHub-hosted runner は非対話セッションのため、標準 CI でも同じフィルターを環境変数 `GTEST_FILTER` から適用します。CI では CTest と Actions の両方に上限時間を設け、失敗時を含めてリポジトリ配下の `tests1.exe`、`sakura.exe`、および関連するカバレッジプロセスを検査・終了します。完全な UI・連携テストは、対話可能な Windows セッションで別途実行してください。
+
+`main` への push の初回は、構成に依存しない `pytest` と `BuildToolTests` を MSVC の Debug と
+MinGW の Release でそれぞれ1回実行します。各構成の C++ テストと実行件数の検査は維持します。
+MSVC では CTest で最大3件を並列実行します。PR、手動実行、再実行、リリース昇格では
+各ジョブで通常のテスト一式を実行します。
+
+MinGW の Rust ソース更新後の再ビルド検証は、上記の初回 push で直前のコミットとの差分が
+既存の C++ ファイルの変更だけの場合、Release に集約します。対象は `sakura_core/` と
+`src/test/cpp/tests1/` 配下の `.cpp` と `.h` です。テスト台帳と `README.md`、`docs/` 配下の
+Markdown の同時更新も対象です。ファイル追加・削除、ビルド定義や Rust の変更、
+push 前のコミットが直接の親と一致しない場合、差分を取得できない場合は両構成で検証します。
 
 `py -3 tools/build/sakura_build.py test components --context <context>` は、
 `modules.json` に宣言された `kind: test`、`build_definition: generated` のランナーのうち、

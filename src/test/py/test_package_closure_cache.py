@@ -37,6 +37,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW_DIR = REPO_ROOT / ".github/workflows"
 BUILD_WORKFLOW = WORKFLOW_DIR / "build-sakura.yml"
+MINGW_WORKFLOW = WORKFLOW_DIR / "build-on-msys2.yml"
 CLEANUP_WORKFLOW = WORKFLOW_DIR / "pr-cache-cleanup.yml"
 PACKAGE_RESTORE = REPO_ROOT / "tools/build/sakura_build_lib/package_restore.py"
 
@@ -152,6 +153,53 @@ class PackageClosureCacheTests(unittest.TestCase):
         self.assertEqual(order, sorted(order))
 
 
+class MinGWPackageCacheTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.steps = {
+            step.splitlines()[0].strip().removeprefix("- name: "): step
+            for step in _steps(_read(MINGW_WORKFLOW))
+            if step.lstrip().startswith("- name: ")
+        }
+
+    def test_cache_matches_the_declared_plan_and_locked_compiler_and_crt(self) -> None:
+        plan = self.steps["Plan the MinGW package restore"]
+        self.assertIn("id: package-plan", plan)
+        self.assertIn('mingw-x64-$($env:Configuration.ToLowerInvariant())', plan)
+        self.assertIn("package plan sakura_app --context $context", plan)
+        self.assertIn("'^sha256:([0-9a-f]{64})$'", plan)
+        restore = self.steps["Restore cached MinGW packages"]
+        self.assertIn("actions/cache/restore@", restore)
+        self.assertIn("steps.package-plan.outputs.hash != ''", restore)
+        self.assertIn("with: &mingw_package_cache", restore)
+        entry = "build/pkg/v/e/${{ steps.package-plan.outputs.hash }}"
+        self.assertEqual(
+            [line.strip() for line in restore.splitlines() if "build/pkg/" in line],
+            [f"{entry}/complete.json", f"{entry}/installed"],
+        )
+        key = next(line for line in restore.splitlines() if line.strip().startswith("key: "))
+        self.assertIn("hashFiles('.github/actions/setup-locked-msys2/packages.lock.json'", key)
+        self.assertIn("'.github/actions/pin-mingw-crt/action.yml'", key)
+        self.assertIn("steps.package-plan.outputs.hash", key)
+
+    def test_always_build_and_publish_only_one_verified_main_entry(self) -> None:
+        names = list(self.steps)
+        order = [
+            "Pin the mingw-w64 CRT", "Plan the MinGW package restore", "Restore cached MinGW packages",
+            "Build with MinGW-w64-gcc", "Run unit tests", "Trace the rebuild after touching a native Rust source",
+            "Save cached MinGW packages", "Clean up test process survivors",
+        ]
+        self.assertEqual([name for name in names if name in order], order)
+        self.assertNotRegex(self.steps["Build with MinGW-w64-gcc"], r"(?m)^\s+if:")
+        save = self.steps["Save cached MinGW packages"]
+        self.assertIn("actions/cache/save@", save)
+        self.assertIn("with: *mingw_package_cache", save)
+        self.assertIn("github.event_name == 'push'", save)
+        self.assertIn("github.ref == 'refs/heads/main'", save)
+        self.assertIn("matrix.configuration == 'Release'", save)
+        self.assertIn("steps.package-plan.outputs.hash != ''", save)
+        self.assertIn("steps.package-cache.outputs.cache-hit != 'true'", save)
+
+
 class RepositoryCacheSavePolicyTests(unittest.TestCase):
     def test_every_cache_write_excludes_pull_requests(self) -> None:
         for workflow in _workflows():
@@ -161,9 +209,9 @@ class RepositoryCacheSavePolicyTests(unittest.TestCase):
                     continue
                 name = step.lstrip().splitlines()[0]
                 with self.subTest(workflow=workflow.name, step=name):
-                    self.assertIn(
-                        "github.event_name != 'pull_request'",
+                    self.assertRegex(
                         step,
+                        r"github\.event_name (?:!= 'pull_request'|== 'push')",
                         f"{workflow.name} saves a cache on pull requests; that "
                         f"entry is scoped to refs/pull/N/merge, no other run "
                         f"can read it, and it consumes the repository-wide "

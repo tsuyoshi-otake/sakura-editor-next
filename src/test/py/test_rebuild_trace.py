@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -553,10 +554,71 @@ def test_the_trace_runs_after_the_gdb_diagnostics_and_before_cleanup() -> None:
     assert cleanup == len(names) - 1
 
 
-def test_the_trace_step_blocks_and_runs_on_every_leg() -> None:
+def test_release_always_traces_and_debug_requires_an_explicit_push_decision_to_delegate() -> None:
     step = workflow_step(STEP)
-    assert not re.search(r"(?m)^        (?:continue-on-error|if):", step)
+    assert "continue-on-error:" not in step
+    assert "if: ${{ matrix.configuration == 'Release' || steps.rebuild-checks.outputs.release_only != 'true' }}" in step
     assert re.search(r"(?m)^        timeout-minutes: \d+$", step)
+    planner = workflow_step("Select MinGW rebuild checks")
+    assert "id: rebuild-checks" in planner
+    assert "PUSH_BASE: ${{ github.event.before }}" in planner
+    assert ("if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+            "github.run_attempt == '1' && matrix.configuration == 'Debug' }}") in planner
+    assert "fetch-depth: ${{ matrix.configuration == 'Debug' && 2 || 1 }}" in workflow_step("Checkout repository")
+
+
+@pytest.mark.skipif(os.name != "nt" and not shutil.which("pwsh"), reason="Windows workflow uses pwsh")
+def test_debug_trace_selection_uses_the_actual_push_diff(tmp_path: Path) -> None:
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    script = tmp_path / "plan.ps1"
+    script.write_text(run_body("Select MinGW rebuild checks"), encoding="utf-8")
+    output = tmp_path / "output"
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+             "-c", "commit.gpgSign=false", "-c", "core.hooksPath=unused-hooks", *args],
+            cwd=repo, check=True, capture_output=True, text=True, timeout=15,
+        ).stdout.strip()
+
+    def commit(**files: str) -> str:
+        for name, content in files.items():
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        git("add", "-A")
+        git("commit", "--allow-empty", "-m", "fixture")
+        return git("rev-parse", "HEAD")
+
+    def release_only(base: str) -> bool:
+        output.write_text("", encoding="utf-8")
+        subprocess.run(
+            ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
+            cwd=repo, env={**os.environ, "PUSH_BASE": base, "GITHUB_OUTPUT": str(output)},
+            check=True, capture_output=True, text=True, timeout=15,
+        )
+        return output.read_text(encoding="utf-8").strip() == "release_only=true"
+
+    git("init", "--quiet")
+    source, header = "sakura_core/view/A.cpp", "src/test/cpp/tests1/A.h"
+    inventory, rust = "src/test/test-inventory.json", "rust/native/lib.rs"
+    first = commit(**{source: "1", header: "1", inventory: "1", rust: "1"})
+    assert not release_only("0" * 40)  # No parent.
+    second = commit(**{source: "2", header: "2", inventory: "2"})
+    assert release_only(first)
+    third = commit(**{source: "3", rust: "2"})
+    assert not release_only(second)
+    fourth = commit(**{header: "4"})
+    assert release_only(third)
+    assert not release_only(second)  # A multi-commit push also changed Rust.
+    fifth = commit(**{source: "5", "sakura_core/view/New.cpp": "5"})
+    assert not release_only(fourth)
+    (repo / header).unlink()
+    sixth = commit(**{source: "6"})
+    assert not release_only(fifth)
+    commit()
+    assert not release_only(sixth)
 
 
 def test_the_trace_runs_in_the_environment_of_the_build_step() -> None:
@@ -576,8 +638,7 @@ def test_the_trace_takes_each_snapshot_around_the_rebuild_it_describes() -> None
     lines = body.splitlines()
     build_command = "./build-gnu.bat ${{ env.BuildPlatform }} ${{ env.Configuration }} --no-test"
     assert build_command in run_body("Build with MinGW-w64-gcc").splitlines()
-    # The step defines the build once, as the command the build step runs, and calls it three times: once to
-    # settle the tree, then around the touch.
+    # The first snapshot must capture the tested binaries before any rebuild (#442).
     start = lines.index("run_build() {")
     assert lines[start : start + 3] == ["run_build() {", f"  {build_command}", "}"]
     assert body.count("./build-gnu.bat") == 1
@@ -590,7 +651,6 @@ def test_the_trace_takes_each_snapshot_around_the_rebuild_it_describes() -> None
 
     sequence = [name for name in map(event, lines) if name is not None]
     assert sequence == [
-        "build",
         "snapshot before",
         "build",
         "snapshot no-op",
@@ -606,20 +666,6 @@ def test_the_trace_takes_each_snapshot_around_the_rebuild_it_describes() -> None
         r'+"\$\{snapshots\}/touched\.json" +--expect-changed ',
         joined,
     )
-
-
-def test_the_first_build_settles_the_tree_before_the_trace_measures_it() -> None:
-    lines = [line.strip() for line in run_body(STEP).splitlines()]
-    builds = [index for index, line in enumerate(lines) if line == "run_build"]
-    first_snapshot = next(
-        index
-        for index, line in enumerate(lines)
-        if line.startswith('py -3 tools/verify-rebuild-trace.py snapshot --out "${snapshots}/before.json" ')
-    )
-    assert len(builds) == 3
-    # The first build after the unit tests restores the packages and relinks (#442), so the snapshots bracket the other two.
-    # Remove this test together with the settle build when #442 is fixed.
-    assert builds[0] < first_snapshot < builds[1]
 
 
 def test_the_touched_file_feeds_the_archive() -> None:

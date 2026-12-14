@@ -178,9 +178,11 @@ def _digest_declared_input(repo_root: Path, relative: str) -> dict[str, object]:
 
     entries: list[dict[str, str]] = []
     for current_root, directories, files in os.walk(path, topdown=True, followlinks=False):
+        # pytest imports helpers inside owned port sources. Its interpreter-local
+        # cache must not invalidate the package receipt between builds (#442).
         directories[:] = sorted(
             directory for directory in directories
-            if directory != ".git" and not (Path(current_root) / directory).is_symlink()
+            if directory not in {".git", "__pycache__"} and not (Path(current_root) / directory).is_symlink()
         )
         current = Path(current_root)
         directory_relative = current.relative_to(path).as_posix()

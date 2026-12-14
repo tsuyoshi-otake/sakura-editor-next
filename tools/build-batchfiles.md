@@ -82,9 +82,8 @@ Rust Output / C++ UTF-16のexact契約を要求します。
             - 7z.exe または [tools\zip\zip.ps1](./zip/zip.ps1)
 - [build-gnu.bat](../build-gnu.bat)
     - cmake -S . -B build/MinGW -DCMAKE_BUILD_TYPE=Debug -DBUILD_PLATFORM=MinGW
-    - cmake --build build/MinGW --config Debug --target sakura
-    - cmake --build build/MinGW --config Debug --target sakura_lang_en_US
     - cmake --build build/MinGW --config Debug --target tests1
+        - `tests1` の依存関係で `sakura` と両言語 DLL もビルドする。CI では最初のビルド後に CTest を直接実行する。
     - ctest --test-dir build/MinGW --build-config Debug --output-on-failure
 
 canonical CLIはMSBuildのノード再利用を無効にするため、正常終了後に再利用待ちのMSBuildプロセスを残しません。

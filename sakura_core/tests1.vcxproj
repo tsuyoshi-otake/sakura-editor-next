@@ -41,6 +41,10 @@
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)'=='Release'">
     <FmtLibrary>fmt.lib</FmtLibrary>
+    <!-- The x86 linker can exhaust its address space after tests1 LTCG and
+         restart the entire link with HostX64. Select that linker up front
+         without changing cl.exe, the MSBuild host or the shipped product. -->
+    <LinkToolPath Condition="'$(Platform)'=='x64' and '$(PreferredToolArchitecture)'=='x86' and '$(LinkToolPath)'=='' and '$(LinkToolExe)'=='' and Exists('$(VCToolsInstallDir)bin\HostX64\x64\link.exe')">$(VCToolsInstallDir)bin\HostX64\x64</LinkToolPath>
   </PropertyGroup>
   <ItemDefinitionGroup Label="tests1.common">
     <ClCompile>

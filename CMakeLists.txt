@@ -175,6 +175,15 @@ add_test(NAME UnitTest
   CONFIGURATIONS ${SAKURA_UNIT_TEST_CONFIGURATIONS}
 )
 
+# The two Python commands use the host tools and source tree. On a main
+# push each toolchain schedules them on its shorter leg. Leave every native
+# test and every other invocation (including a Release-only run) unchanged.
+set(_sakura_python_schedule)
+if("$ENV{GITHUB_ACTIONS}" STREQUAL "true" AND "$ENV{SAKURA_CI_PYTHON_CONFIG}" MATCHES "^(Debug|Release)$")
+  set(_sakura_python_schedule CONFIGURATIONS "$ENV{SAKURA_CI_PYTHON_CONFIG}")
+  message(STATUS "Host Python tests scheduled on $ENV{SAKURA_CI_PYTHON_CONFIG}")
+endif()
+
 add_test(NAME pytest
   COMMAND
     "${UV_EXECUTABLE}"
@@ -188,6 +197,7 @@ add_test(NAME pytest
     --cov-report=xml:pytest-coverage.xml
     --cov-fail-under=80
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  ${_sakura_python_schedule}
 )
 
 # The pytest run above never collects tools/build/tests: pytest's default
@@ -204,6 +214,7 @@ add_test(NAME BuildToolTests
     -s tools/build/tests
     -p "test_*.py"
   WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  ${_sakura_python_schedule}
 )
 
 # ctest prints a test's captured output only when ctest itself ends the test.

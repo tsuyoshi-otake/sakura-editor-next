@@ -834,8 +834,8 @@ def cmake_commands(
             f"-DSAKURA_PACKAGE_CONFIG={active_config.as_posix()}",
             f"-DVCPKG_TARGET_TRIPLET={triplet}",
         ],
-        [cmake, "--build", str(build_dir), "--config", configuration, "--target", "sakura", "--parallel", str(jobs)],
-        [cmake, "--build", str(build_dir), "--config", configuration, "--target", "sakura_lang_en_US", "--parallel", str(jobs)],
+        # tests1 explicitly depends on sakura and both language DLLs. Submit
+        # their graph once so Ninja can schedule independent work together.
         [cmake, "--build", str(build_dir), "--config", configuration, "--target", "tests1", "--parallel", str(jobs)],
     ]
     if run_tests:
@@ -1033,6 +1033,19 @@ def run_commands(
     return 0
 
 
+def product_listing_command(repo_root: Path, platform: str, configuration: str, jobs: int) -> list[str]:
+    """Keep the distribution and isolated CI product phases on the same MSBuild contract."""
+    return msbuild_command(
+        repo_root,
+        repo_root / "sakura_core" / "sakura.vcxproj",
+        platform,
+        configuration,
+        jobs,
+        assembly_listings=True,
+        project_parallelism=1,
+    )
+
+
 def solution_commands(
     repo_root: Path,
     platform: str,
@@ -1081,15 +1094,7 @@ def solution_commands(
             assembly_listings=False,
             log_file=log_file,
         ),
-        msbuild_command(
-            repo_root,
-            repo_root / "sakura_core" / "sakura.vcxproj",
-            platform,
-            configuration,
-            jobs,
-            assembly_listings=True,
-            project_parallelism=1,
-        ),
+        product_listing_command(repo_root, platform, configuration, jobs),
     ]
 
 
