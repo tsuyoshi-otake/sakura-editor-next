@@ -156,7 +156,7 @@ void COutlineWorkbenchTool::Activate()
 	if( m_lifecycle == OutlineToolLifecycle::Idle || m_lifecycle == OutlineToolLifecycle::Closed ) return;
 	m_lifecycle = AdvanceOutlineToolLifecycle( m_lifecycle, OutlineToolEvent::Activate );
 	ApplyLayout();
-	const HWND window = GetDialogWindow();
+	const auto window = GetDialogWindow();
 	if( window == nullptr ) return;
 	HWND focusTarget = ::GetNextDlgTabItem( window, nullptr, FALSE );
 	if( focusTarget != nullptr
@@ -175,7 +175,7 @@ void COutlineWorkbenchTool::Deactivate()
 bool COutlineWorkbenchTool::PreTranslateMessage( MSG& message )
 {
 	if( m_lifecycle != OutlineToolLifecycle::Active ) return false;
-	const HWND window = GetDialogWindow();
+	const auto window = GetDialogWindow();
 	if( window == nullptr || (message.hwnd != window && !::IsChild(window, message.hwnd)) ) return false;
 	return ::IsDialogMessageW( window, &message ) != FALSE;
 }
@@ -185,7 +185,7 @@ void COutlineWorkbenchTool::Close()
 	if( m_lifecycle == OutlineToolLifecycle::Closed ) return;
 	if( m_dialog != nullptr ) m_dialog->SetWorkbenchNativeSurfaceSubmitter({});
 	(void)m_nativeSurface.Close();
-	const HWND window = GetDialogWindow();
+	const auto window = GetDialogWindow();
 	if( m_dialog != nullptr ) {
 		// Stop the snapshot worker while the dialog still owns its result gate.
 		// Close joins before the HWND is destroyed, so no worker can post into a
@@ -211,7 +211,7 @@ void COutlineWorkbenchTool::Close()
 void COutlineWorkbenchTool::SetVisible( bool visible ) noexcept
 {
 	m_visible = visible;
-	const HWND window = GetDialogWindow();
+	const auto window = GetDialogWindow();
 	if( window != nullptr && (::IsWindowVisible(window) != FALSE) != visible ) {
 		::ShowWindow(window, visible ? SW_SHOWNA : SW_HIDE);
 	}
@@ -248,7 +248,12 @@ rendering::FrameNativeSurfacePayloadResult COutlineWorkbenchTool::CloseNativeSur
 
 void COutlineWorkbenchTool::SetPalette( const theme::ThemePalette& palette )
 {
-	if( m_palette == palette ) return;
+	if( m_palette == palette ){
+		// The frame reapplies the native child theme before projecting its
+		// palette, even when the selected workbench theme did not change.
+		if( GetDialogWindow() != nullptr ) m_dialog->SyncColor();
+		return;
+	}
 	m_palette = palette;
 	m_appearanceDirty = true;
 	if( m_symbolImages != nullptr ) RecreateSymbolImages();
@@ -263,7 +268,7 @@ bool COutlineWorkbenchTool::Reparent( HWND parent ) noexcept
 	m_dialog->SetWorkbenchParent( parent );
 	// The dialog is created lazily by the existing Command_FUNCLIST path.  When it does
 	// not exist yet, updating the recorded workbench parent is the whole operation.
-	if( const HWND window = GetDialogWindow(); window != nullptr ){
+	if( const auto window = GetDialogWindow(); window != nullptr ){
 		if( ::SetParent( window, parent ) == nullptr ) return false;
 		m_hasAppliedLayout = false;
 		ApplyLayout();
@@ -273,7 +278,7 @@ bool COutlineWorkbenchTool::Reparent( HWND parent ) noexcept
 
 void COutlineWorkbenchTool::ApplyLayout() noexcept
 {
-	const HWND window = GetDialogWindow();
+	const auto window = GetDialogWindow();
 	if( window == nullptr ) return;
 	const LONG width = m_layout.bounds.right - m_layout.bounds.left;
 	const LONG height = m_layout.bounds.bottom - m_layout.bounds.top;
@@ -298,7 +303,7 @@ void COutlineWorkbenchTool::ApplyLayout() noexcept
 void COutlineWorkbenchTool::ApplyAppearance() noexcept
 {
 	if( m_dialog == nullptr || GetDialogWindow() == nullptr ) return;
-	const HWND window = GetDialogWindow();
+	const auto window = GetDialogWindow();
 	if( !m_appearanceDirty && m_appearanceWindow == window ) return;
 	const unsigned int dpi = m_layout.dpi == 0 ? kDefaultDpi : m_layout.dpi;
 	if( m_font.Get() == nullptr ) (void)m_font.Recreate( theme::ThemeFontKind::Chrome, dpi );

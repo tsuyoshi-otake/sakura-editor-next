@@ -34,8 +34,8 @@ constexpr UINT_PTR kHeaderMenuSubclassId = 1;
 BOOL CALLBACK ApplyChromeFont(HWND window, LPARAM parameter)
 {
 	const auto font = reinterpret_cast<HFONT>(parameter);
-	if (reinterpret_cast<HFONT>(::SendMessageW(window, WM_GETFONT, 0, 0)) != font) {
-		::SendMessageW(window, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+	if (GetWindowFont(window) != font) {
+		SetWindowFont(window, font, TRUE);
 	}
 	return TRUE;
 }
@@ -103,7 +103,11 @@ bool CWorkbenchPanelHost::Create(HWND parent, HINSTANCE instance, std::unique_pt
 	if (m_closed || m_window != nullptr || parent == nullptr || instance == nullptr || !tool) return false;
 	if (!EnsureWindowClass(instance) || !EnsureSashWindowClass(instance)) return false;
 
-	m_window = ::CreateWindowExW(0, kPanelHostClass, L"", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+	// The side bar title, title actions and page HWNDs share one presentation
+	// boundary. Buffering individual pages can still expose the previous title
+	// or a partially moved stack. The bottom panel owns its own presentation.
+	const DWORD extendedStyle = m_edge == WorkbenchEdge::Bottom ? 0 : WS_EX_COMPOSITED;
+	m_window = ::CreateWindowExW(extendedStyle, kPanelHostClass, L"", WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
 		0, 0, 0, 0, parent, nullptr, instance, this);
 	if (m_window == nullptr) return false;
 	m_headerMenuButton = ::CreateWindowExW(0, L"BUTTON", LS(STR_WORKBENCH_PANEL_MORE_ACTIONS),

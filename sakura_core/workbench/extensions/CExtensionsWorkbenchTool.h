@@ -9,6 +9,7 @@ SPDX-License-Identifier: Zlib
 #include "theme/CThemeService.h"
 #include "workbench/IWorkbenchTool.h"
 #include "workbench/controls/COverlayScrollbar.h"
+#include "workbench/rendering/CGdiBackBuffer.h"
 
 #include <shellapi.h>
 
@@ -22,6 +23,7 @@ SPDX-License-Identifier: Zlib
 namespace senp {
 class ISenpManagementService;
 struct ExtensionDescriptor;
+struct ManagementSnapshot;
 }
 
 namespace workbench {
@@ -103,15 +105,26 @@ public:
 	};
 
 private:
+	struct ExtensionRow final {
+		std::wstring name;
+		std::wstring description;
+		std::wstring publisher;
+		std::wstring status;
+		bool deEmphasized = false;
+	};
 	struct ActionButtonState final {
 		HWND window = nullptr;
 		std::wstring extensionId;
 		//! The `profiles/` state file name for Invalid targets (`<id>.json` is
 		//! derived for Package targets).
 		std::wstring stateName;
+		std::wstring label;
+		RECT bounds{};
+		int preferredWidth = 0;
 		std::size_t rowIndex = 0;
 		ERowAction action = ERowAction::Install;
 		ERowTarget target = ERowTarget::BuiltIn;
+		bool visible = false;
 		bool hovered = false;
 		bool trackingMouse = false;
 	};
@@ -125,14 +138,16 @@ private:
 		LPARAM lParam, UINT_PTR id, DWORD_PTR data);
 	LRESULT HandleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 	void ApplyLayout();
-	void ApplyAppearance();
 	void RecreateDerivedFonts();
 	void ReleaseDerivedFonts() noexcept;
-	void Paint(HDC dc);
+	void Paint(HDC dc, bool screen);
+	void ComposeViewport(HDC dc, const RECT& client) const;
 	void PaintExtensionRow(HDC dc, const RECT& bounds,
-		const senp::ExtensionDescriptor& extension) const;
-	void PaintActionButton(HDC dc, HWND window, const RECT& bounds, UINT itemState) const;
-	void SyncActionButtons();
+		const ExtensionRow& row, LONG metadataRight) const;
+	void PaintActionButton(HDC dc, const ActionButtonState& button) const;
+	void SyncActionButtons(const senp::ManagementSnapshot& snapshot);
+	void MeasureActionButtons();
+	void LayoutActionButtons();
 	void DestroyActionButtons() noexcept;
 	void InstallBuiltIn(std::wstring_view extensionId);
 	void UninstallBuiltIn(std::wstring_view extensionId);
@@ -161,6 +176,7 @@ private:
 	void ScrollTo(int offset);
 	void UpdateScrollBar(int viewportHeight);
 	void UpdateContentMetrics();
+	[[nodiscard]] int DiagnosticHeight() const noexcept;
 
 	HWND m_parent = nullptr;
 	HWND m_window = nullptr;
@@ -168,8 +184,13 @@ private:
 	unsigned int m_dpi = 96;
 	theme::ThemePalette m_palette = theme::CThemeService::PaletteFor(theme::ThemeMode::Dark);
 	theme::CThemeFont m_font;
+	theme::CThemeFont m_footerFont;
 	HFONT m_extensionIconFont = nullptr;
 	controls::COverlayScrollbar m_scrollbar;
+	rendering::CGdiBackBuffer m_viewportBuffer;
+	std::wstring m_diagnostic;
+	std::wstring m_emptyMessage;
+	std::vector<ExtensionRow> m_rows;
 	std::vector<ActionButtonState> m_actionButtons;
 	senp::ISenpManagementService* m_service = nullptr;
 	std::function<std::optional<workbench::SenpWindowExtensionExclusion>(std::wstring_view)> m_exclusionQuery;

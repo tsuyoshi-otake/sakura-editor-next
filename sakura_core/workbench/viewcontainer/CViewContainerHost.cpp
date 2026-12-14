@@ -9,9 +9,7 @@
 
 #include "CSelectLang.h"
 #include "sakura_rc.h"
-#include "workbench/icons/CCodiconFont.h"
-#include "workbench/icons/CodiconGlyphTable.h"
-#include "workbench/icons/CodiconsActivityIcons.h"
+#include "workbench/viewcontainer/ViewPaneChrome.h"
 
 #include <algorithm>
 #include <string_view>
@@ -22,10 +20,9 @@ namespace {
 
 constexpr wchar_t kWindowClass[] = L"SakuraViewContainerHost";
 constexpr int kDefaultDpi = 96;
-constexpr int kOutlineHeaderHeightDip = 24;
 constexpr int kOutlinePreferredHeightDip = 180;
 constexpr int kOutlineMinimumHeightDip = 96;
-constexpr int kEmptyTextInsetDip = 20;
+constexpr int kEmptyTextInsetDip = 12;
 
 int ScaleDip(int dip, unsigned int dpi) noexcept
 {
@@ -56,34 +53,6 @@ bool EnsureWindowClass(HINSTANCE instance)
 		return true;
 	}
 	return false;
-}
-
-[[nodiscard]] bool PaintFontGlyph(
-	HDC dc,
-	const workbench::icons::IconRect& box,
-	HFONT font,
-	wchar_t glyph,
-	COLORREF color
-) noexcept
-{
-	if (dc == nullptr || font == nullptr || glyph == L'\0' || box.Width() <= 0 || box.Height() <= 0) {
-		return false;
-	}
-	const int saved = ::SaveDC(dc);
-	if (saved == 0) return false;
-	const HGDIOBJ oldFont = ::SelectObject(dc, font);
-	if (oldFont == nullptr || oldFont == HGDI_ERROR) {
-		::RestoreDC(dc, saved);
-		return false;
-	}
-	::SetBkMode(dc, TRANSPARENT);
-	::SetTextColor(dc, color);
-	RECT glyphRect{ box.left, box.top, box.right, box.bottom };
-	const wchar_t text[] = { glyph, L'\0' };
-	const int drawn = ::DrawTextW(dc, text, 1, &glyphRect,
-		DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX);
-	::RestoreDC(dc, saved);
-	return drawn != 0;
 }
 
 } // namespace
@@ -126,39 +95,6 @@ void CViewContainerHost::Layout(const RECT& contentRect, unsigned int dpi)
 		std::max(0L, contentRect.bottom - contentRect.top),
 		SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_NOREDRAW);
 	LayoutChildren();
-}
-
-HFONT CViewContainerHost::AcquireCodiconFont(int height) noexcept
-{
-	if (height <= 0) return nullptr;
-	const auto faceName = workbench::icons::CCodiconFont::Instance().FaceName();
-	if (faceName.empty() || faceName.size() >= LF_FACESIZE) {
-		ReleaseCodiconFont();
-		return nullptr;
-	}
-	if (m_codiconFont != nullptr && m_codiconFontHeight == height) return m_codiconFont;
-
-	ReleaseCodiconFont();
-	LOGFONTW logFont{};
-	logFont.lfHeight = -height;
-	logFont.lfWeight = FW_NORMAL;
-	logFont.lfCharSet = DEFAULT_CHARSET;
-	logFont.lfOutPrecision = OUT_TT_PRECIS;
-	logFont.lfClipPrecision = CLIP_DEFAULT_PRECIS;
-	logFont.lfQuality = CLEARTYPE_QUALITY;
-	logFont.lfPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
-	std::copy(faceName.begin(), faceName.end(), logFont.lfFaceName);
-	logFont.lfFaceName[faceName.size()] = L'\0';
-	m_codiconFont = ::CreateFontIndirectW(&logFont);
-	if (m_codiconFont != nullptr) m_codiconFontHeight = height;
-	return m_codiconFont;
-}
-
-void CViewContainerHost::ReleaseCodiconFont() noexcept
-{
-	if (m_codiconFont != nullptr) ::DeleteObject(m_codiconFont);
-	m_codiconFont = nullptr;
-	m_codiconFontHeight = 0;
 }
 
 void CViewContainerHost::Activate()
@@ -226,13 +162,11 @@ void CViewContainerHost::Close()
 			: EViewContainerHostCloseStatus::DetachedPagePreservationFailed;
 		m_window = nullptr;
 		m_backBuffer.Reset();
-		ReleaseCodiconFont();
 		return;
 	}
 	if (m_window != nullptr && ::IsWindow(m_window)) ::DestroyWindow(m_window);
 	m_window = nullptr;
 	m_backBuffer.Reset();
-	ReleaseCodiconFont();
 	m_closeStatus = EViewContainerHostCloseStatus::Closed;
 	m_closed = true;
 }
@@ -471,7 +405,7 @@ std::optional<ViewContainerPageHost> CViewContainerHost::PageHost() const noexce
 
 int CViewContainerHost::OutlineHeaderHeightPixels(unsigned int dpi) noexcept
 {
-	return ScaleDip(kOutlineHeaderHeightDip, dpi);
+	return ScaleDip(kViewPaneHeaderDip, dpi);
 }
 
 LRESULT CALLBACK CViewContainerHost::WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -644,32 +578,8 @@ void CViewContainerHost::Paint()
 		return;
 	}
 	if (!::IsRectEmpty(&m_outlineHeader)) {
-		const HPEN border = ::CreatePen(PS_SOLID, 1, m_palette.border.ToColorRef());
-		const HGDIOBJ oldPen = ::SelectObject(dc, border);
-		::MoveToEx(dc, m_outlineHeader.left, m_outlineHeader.top, nullptr);
-		::LineTo(dc, m_outlineHeader.right, m_outlineHeader.top);
-		::SelectObject(dc, oldPen);
-		::DeleteObject(border);
-		::SetTextColor(dc, m_palette.primaryText.ToColorRef());
-		RECT chevron = m_outlineHeader;
-		chevron.left += ScaleDip(6, m_dpi);
-		chevron.right = chevron.left + ScaleDip(12, m_dpi);
-		const bool expanded = IsOutlineExpanded();
-		const auto icon = expanded ? workbench::icons::codicons::Icon::ChevronDown
-			: workbench::icons::codicons::Icon::ChevronRight;
-		const auto glyphName = expanded ? L"chevron-down" : L"chevron-right";
-		const auto glyph = workbench::icons::FindCodiconGlyph(glyphName);
-		const workbench::icons::IconRect iconBox{
-			static_cast<int>(chevron.left), static_cast<int>(chevron.top),
-			static_cast<int>(chevron.right), static_cast<int>(chevron.bottom) };
-		if (!PaintFontGlyph(dc, iconBox, AcquireCodiconFont(ScaleDip(16, m_dpi)),
-			glyph.value_or(L'\0'), m_palette.primaryText.ToColorRef())) {
-			workbench::icons::codicons::Draw(dc, iconBox, icon, m_palette.primaryText.ToColorRef());
-		}
-		RECT text = m_outlineHeader;
-		text.left += ScaleDip(22, m_dpi);
-		const auto outlineLabel = LocalizedString(STR_WORKBENCH_VIEWCONTAINER_OUTLINE, L"OUTLINE");
-		::DrawTextW(dc, outlineLabel.c_str(), -1, &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+		const auto label = LocalizedString(STR_WORKBENCH_VIEWCONTAINER_OUTLINE, L"OUTLINE");
+		PaintViewPaneHeader(dc, m_outlineHeader, label, !IsOutlineExpanded(), true, m_dpi, m_palette);
 	}
 	if (buffered) (void)m_backBuffer.Present(target, client);
 	::EndPaint(m_window, &paint);
@@ -686,14 +596,15 @@ void CViewContainerHost::DrawCenteredMessage(HDC dc, std::wstring_view message) 
 	::GetClientRect(m_window, &client);
 	const int inset = ScaleDip(kEmptyTextInsetDip, m_dpi);
 	RECT text{ client.left + inset, client.top + inset, client.right - inset, client.bottom - inset };
+	if (::IsRectEmpty(&text)) return;
 	::SetTextColor(dc, m_palette.secondaryText.ToColorRef());
 	RECT measured = text;
 	::DrawTextW(dc, message.data(), static_cast<int>(message.size()), &measured,
-		DT_CALCRECT | DT_WORDBREAK | DT_LEFT);
+		DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
 	const int height = measured.bottom - measured.top;
 	const int room = std::max(0L, text.bottom - text.top);
 	if (height < room) text.top += (room - height) / 2;
-	::DrawTextW(dc, message.data(), static_cast<int>(message.size()), &text, DT_WORDBREAK | DT_LEFT);
+	::DrawTextW(dc, message.data(), static_cast<int>(message.size()), &text, DT_WORDBREAK | DT_CENTER | DT_NOPREFIX);
 }
 
 } // namespace workbench::viewcontainer

@@ -20,7 +20,7 @@ SPDX-License-Identifier: Zlib
 #include <algorithm>
 #include <array>
 #include <filesystem>
-#include <map>
+#include <windowsx.h>
 
 namespace workbench::extensions {
 namespace {
@@ -32,20 +32,20 @@ constexpr UINT kMaximumDroppedDeveloperPackages = 16;
 constexpr int kExtensionRowHeightDip = 72;
 constexpr int kRowLeftDip = 16;
 constexpr int kExtensionIconDip = 36;
-constexpr int kExtensionIconGapDip = 16;
+constexpr int kExtensionIconGapDip = 12;
 constexpr int kEmptyMessageHeightDip = 44;
 constexpr int kDiagnosticHeightDip = 44;
 constexpr int kEmptyMessageLeftDip = 20;
 constexpr int kEmptyMessageRightDip = 12;
-//! Keep row actions aligned with VS Code's compact `.extension-action` rules:
-//! 14-DIP line height, 5-DIP horizontal padding, and a 1-DIP border.  Width is
-//! derived from the rendered label rather than reserving a fixed rectangle.
+//! Use the compact Extensions footer type size and size actions to their labels.
+constexpr int kFooterPointSize = 8;
 constexpr int kActionButtonLineHeightDip = 14;
 constexpr int kActionButtonHorizontalPaddingDip = 5;
 constexpr int kActionButtonBorderDip = 1;
 constexpr int kActionButtonRightDip = 10;
 constexpr int kActionButtonBottomDip = 6;
-constexpr int kActionButtonMetadataGapDip = 10;
+constexpr int kActionButtonGapDip = 6;
+constexpr int kFooterMetadataGapDip = 6;
 constexpr int kActionButtonControlBase = 0x7200;
 constexpr UINT_PTR kActionButtonSubclassId = 1;
 
@@ -118,38 +118,29 @@ void ShowLocalizedMessage(CExtensionsWorkbenchTool* tool, UINT messageId, UINT t
 	}
 }
 
-int ActionButtonWidth(HDC dc, std::wstring_view label, HFONT font, unsigned int dpi) noexcept
+int MeasureTextWidth(HDC dc, std::wstring_view text, HFONT font, unsigned int dpi) noexcept
 {
+	if (text.empty()) return 0;
 	SIZE textSize{};
 	if (dc != nullptr) {
 		const HGDIOBJ previousFont = font == nullptr ? nullptr : ::SelectObject(dc, font);
 		const BOOL measured = ::GetTextExtentPoint32W(
-			dc, label.data(), static_cast<int>(label.size()), &textSize);
+			dc, text.data(), static_cast<int>(text.size()), &textSize);
 		if (previousFont != nullptr) ::SelectObject(dc, previousFont);
 		if (measured == FALSE) textSize = {};
 	}
 	if (textSize.cx <= 0) {
 		// The normal path always has the Chrome font, but keep the child usable if
 		// font creation failed during a low-resource startup.
-		textSize.cx = Scale(static_cast<int>(label.size()) * 8, dpi);
+		textSize.cx = Scale(static_cast<int>(text.size()) * 8, dpi);
 	}
-	return textSize.cx + 2 * (Scale(kActionButtonHorizontalPaddingDip, dpi)
-		+ Scale(kActionButtonBorderDip, dpi));
+	return textSize.cx;
 }
 
 int ActionButtonHeight(unsigned int dpi) noexcept
 {
 	return Scale(kActionButtonLineHeightDip, dpi)
 		+ 2 * Scale(kActionButtonBorderDip, dpi);
-}
-
-bool GetWindowBoundsInParent(HWND window, HWND parent, RECT& bounds) noexcept
-{
-	if (window == nullptr || parent == nullptr || ::GetWindowRect(window, &bounds) == FALSE) {
-		return false;
-	}
-	::MapWindowPoints(nullptr, parent, reinterpret_cast<POINT*>(&bounds), 2);
-	return true;
 }
 
 std::wstring LocalizedBuiltInMetadata(const senp::ExtensionDescriptor& extension,
@@ -220,7 +211,8 @@ bool CExtensionsWorkbenchTool::Create(HWND parent)
 	windowClass.lpszClassName = kWindowClass;
 	if (::RegisterClassExW(&windowClass) == 0 && ::GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
 	m_parent = parent;
-	m_window = ::CreateWindowExW(0, kWindowClass, L"", WS_CHILD | WS_CLIPCHILDREN,
+	// The View paints through its input-only BUTTON children in one blit.
+	m_window = ::CreateWindowExW(0, kWindowClass, L"", WS_CHILD,
 		0, 0, 0, 0, parent, nullptr, G_AppInstance(), this);
 	if (m_window == nullptr) return false;
 	::DragAcceptFiles(m_window, TRUE);
@@ -231,9 +223,9 @@ bool CExtensionsWorkbenchTool::Create(HWND parent)
 		::SetLastError(ERROR_NOT_ENOUGH_MEMORY);
 		return false;
 	}
-	(void)m_font.RecreateForWindow(theme::ThemeFontKind::Chrome, m_window);
+	(void)m_font.Recreate(theme::ThemeFontKind::Chrome, m_dpi);
 	RecreateDerivedFonts();
-	ApplyAppearance();
+	Refresh();
 	ApplyLayout();
 	return true;
 }
@@ -245,7 +237,7 @@ void CExtensionsWorkbenchTool::Layout(const RECT& contentRect, unsigned int dpi)
 	if (m_font.Dpi() != m_dpi) {
 		(void)m_font.Recreate(theme::ThemeFontKind::Chrome, m_dpi);
 		RecreateDerivedFonts();
-		ApplyAppearance();
+		MeasureActionButtons();
 	}
 	ApplyLayout();
 }
@@ -256,18 +248,19 @@ void CExtensionsWorkbenchTool::ApplyLayout()
 	const int width = std::max<LONG>(0, m_bounds.right - m_bounds.left);
 	const int height = std::max<LONG>(0, m_bounds.bottom - m_bounds.top);
 	::SetWindowPos(m_window, nullptr, m_bounds.left, m_bounds.top, width, height,
-		SWP_NOACTIVATE | SWP_NOZORDER | (m_visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+		SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | (m_visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
 	UpdateContentMetrics();
-	SyncActionButtons();
+	LayoutActionButtons();
 	::InvalidateRect(m_window, nullptr, FALSE);
 }
 
 void CExtensionsWorkbenchTool::Activate()
 {
 	m_active = true;
-	if (!m_actionButtons.empty()) ::SetFocus(m_actionButtons.front().window);
-	else if (m_window != nullptr) ::SetFocus(m_window);
 	Refresh();
+	if (m_window == nullptr) return;
+	const auto firstVisible = std::ranges::find(m_actionButtons, true, &ActionButtonState::visible);
+	::SetFocus(firstVisible == m_actionButtons.end() ? m_window : firstVisible->window);
 }
 
 void CExtensionsWorkbenchTool::Deactivate()
@@ -297,13 +290,21 @@ void CExtensionsWorkbenchTool::Close()
 	m_scrollOffset = 0;
 	m_contentHeight = 0;
 	m_active = false;
+	m_rows.clear();
+	m_diagnostic.clear();
+	m_emptyMessage.clear();
+	m_viewportBuffer.Reset();
 	ReleaseDerivedFonts();
 }
 
 void CExtensionsWorkbenchTool::SetVisible(bool visible) noexcept
 {
 	m_visible = visible;
-	if (m_window != nullptr) ::ShowWindow(m_window, visible ? SW_SHOWNA : SW_HIDE);
+	if (m_window == nullptr) return;
+	::ShowWindow(m_window, visible ? SW_SHOWNA : SW_HIDE);
+	m_scrollbar.Update();
+	if (!visible) m_viewportBuffer.Reset();
+	else ::InvalidateRect(m_window, nullptr, FALSE);
 }
 
 bool CExtensionsWorkbenchTool::Reparent(HWND parent) noexcept
@@ -318,21 +319,14 @@ bool CExtensionsWorkbenchTool::Reparent(HWND parent) noexcept
 void CExtensionsWorkbenchTool::SetPalette(const theme::ThemePalette& palette)
 {
 	m_palette = palette;
-	ApplyAppearance();
-}
-
-void CExtensionsWorkbenchTool::ApplyAppearance()
-{
-	for (const auto& button : m_actionButtons) {
-		::SendMessageW(button.window, WM_SETFONT, reinterpret_cast<WPARAM>(m_font.Get()), TRUE);
-		::InvalidateRect(button.window, nullptr, FALSE);
-	}
+	m_scrollbar.SetColors(controls::ResolveOverlayScrollbarColors(m_palette, m_palette.sideBar));
 	if (m_window != nullptr) ::InvalidateRect(m_window, nullptr, FALSE);
 }
 
 void CExtensionsWorkbenchTool::RecreateDerivedFonts()
 {
 	ReleaseDerivedFonts();
+	(void)m_footerFont.Recreate(theme::ThemeFontKind::Chrome, m_dpi, kFooterPointSize);
 	const auto faceName = workbench::icons::CCodiconFont::Instance().FaceName();
 	if (!faceName.empty()) {
 		m_extensionIconFont = workbench::icons::CreateLabelRunGlyphFont(
@@ -342,6 +336,7 @@ void CExtensionsWorkbenchTool::RecreateDerivedFonts()
 
 void CExtensionsWorkbenchTool::ReleaseDerivedFonts() noexcept
 {
+	m_footerFont.Reset();
 	if (m_extensionIconFont != nullptr) ::DeleteObject(m_extensionIconFont);
 	m_extensionIconFont = nullptr;
 }
@@ -415,8 +410,27 @@ std::wstring CExtensionsWorkbenchTool::ComposeExtensionRowStatus(
 void CExtensionsWorkbenchTool::Refresh()
 {
 	if (m_window == nullptr) return;
+	const auto snapshot = m_service == nullptr ? senp::ManagementSnapshot{} : m_service->Snapshot();
+	m_diagnostic = ComposeDiagnosticText(snapshot.diagnostic);
+	m_emptyMessage = snapshot.extensions.empty() ? Localized(STR_WORKBENCH_EXTENSIONS_EMPTY) : std::wstring{};
+	m_rows.clear();
+	m_rows.reserve(snapshot.extensions.size());
+	for (const auto& extension : snapshot.extensions) {
+		const auto exclusion = m_exclusionQuery ? m_exclusionQuery(extension.id) : std::nullopt;
+		std::wstring publisher = extension.publisher;
+		if (!publisher.empty() && !extension.version.empty()) publisher += L"  ";
+		publisher += extension.version;
+		m_rows.push_back({
+			.name = LocalizedBuiltInMetadata(extension, extension.displayName, true),
+			.description = LocalizedBuiltInMetadata(extension, extension.description, false),
+			.publisher = std::move(publisher),
+			.status = ComposeExtensionRowStatus(extension, exclusion ? &*exclusion : nullptr),
+			.deEmphasized = extension.installed && !extension.enabled,
+		});
+	}
+	SyncActionButtons(snapshot);
 	UpdateContentMetrics();
-	SyncActionButtons();
+	LayoutActionButtons();
 	::InvalidateRect(m_window, nullptr, FALSE);
 }
 
@@ -435,8 +449,8 @@ void CExtensionsWorkbenchTool::ScrollTo(int offset)
 	const int next = std::clamp(offset, 0, maximum);
 	if (next == m_scrollOffset) return;
 	m_scrollOffset = next;
-	UpdateContentMetrics();
-	SyncActionButtons();
+	UpdateScrollBar(viewportHeight);
+	LayoutActionButtons();
 	::InvalidateRect(m_window, nullptr, FALSE);
 }
 
@@ -463,40 +477,22 @@ void CExtensionsWorkbenchTool::UpdateContentMetrics()
 	if (m_window == nullptr) return;
 	RECT client{};
 	::GetClientRect(m_window, &client);
-	const auto snapshot = m_service == nullptr ? senp::ManagementSnapshot{} : m_service->Snapshot();
-	const int diagnosticHeight = ComposeDiagnosticText(snapshot.diagnostic).empty()
-		? 0 : Scale(kDiagnosticHeightDip, m_dpi);
-	const int rowsHeight = snapshot.extensions.empty() ? Scale(kEmptyMessageHeightDip, m_dpi)
-		: static_cast<int>(snapshot.extensions.size()) * Scale(kExtensionRowHeightDip, m_dpi);
-	m_contentHeight = diagnosticHeight + rowsHeight;
+	const int rowsHeight = m_rows.empty() ? Scale(kEmptyMessageHeightDip, m_dpi)
+		: static_cast<int>(m_rows.size()) * Scale(kExtensionRowHeightDip, m_dpi);
+	m_contentHeight = DiagnosticHeight() + rowsHeight;
 	const int viewportHeight = static_cast<int>(std::max<LONG>(0, client.bottom));
 	UpdateScrollBar(viewportHeight);
 }
 
-void CExtensionsWorkbenchTool::SyncActionButtons()
+int CExtensionsWorkbenchTool::DiagnosticHeight() const noexcept
 {
-	if (m_window == nullptr) return;
-	const auto snapshot = m_service == nullptr ? senp::ManagementSnapshot{} : m_service->Snapshot();
-	RECT client{};
-	::GetClientRect(m_window, &client);
-	const int diagnosticHeight = ComposeDiagnosticText(snapshot.diagnostic).empty()
-		? 0 : Scale(kDiagnosticHeightDip, m_dpi);
-	const int rowHeight = Scale(kExtensionRowHeightDip, m_dpi);
-	const int buttonHeight = ActionButtonHeight(m_dpi);
-	const int right = Scale(kActionButtonRightDip, m_dpi);
-	const int bottom = Scale(kActionButtonBottomDip, m_dpi);
-	struct PreviousBounds final {
-		RECT bounds{};
-	};
-	std::vector<PreviousBounds> previousBounds;
-	previousBounds.reserve(m_actionButtons.size());
-	for (const auto& button : m_actionButtons) {
-		RECT bounds{};
-		if (GetWindowBoundsInParent(button.window, m_window, bounds)) {
-			previousBounds.push_back({ bounds });
-		}
-	}
+	return m_diagnostic.empty() ? 0 : Scale(kDiagnosticHeightDip, m_dpi);
+}
+
+void CExtensionsWorkbenchTool::SyncActionButtons(const senp::ManagementSnapshot& snapshot)
+{
 	std::vector<ActionButtonState> next;
+	next.reserve(m_actionButtons.size());
 	for (std::size_t index = 0; index < snapshot.extensions.size(); ++index) {
 		const auto& extension = snapshot.extensions[index];
 		for (const auto& [action, target] : RowActions(extension)) {
@@ -525,10 +521,13 @@ void CExtensionsWorkbenchTool::SyncActionButtons()
 			state.action = action;
 			state.target = target;
 			state.stateName = extension.stateName;
-			::SetWindowTextW(state.window, ActionLabel(action).data());
+			auto label = ActionLabel(action);
+			if (state.label != label) {
+				::SetWindowTextW(state.window, label.c_str());
+				state.label = std::move(label);
+			}
 			const int controlId = kActionButtonControlBase + static_cast<int>(next.size());
-			::SetWindowLongPtrW(state.window, GWLP_ID, controlId);
-			::SendMessageW(state.window, WM_SETFONT, reinterpret_cast<WPARAM>(m_font.Get()), TRUE);
+			if (::GetDlgCtrlID(state.window) != controlId) ::SetWindowLongPtrW(state.window, GWLP_ID, controlId);
 			next.push_back(std::move(state));
 		}
 	}
@@ -537,41 +536,53 @@ void CExtensionsWorkbenchTool::SyncActionButtons()
 		if (retained == next.end() && obsolete.window != nullptr) ::DestroyWindow(obsolete.window);
 	}
 	m_actionButtons = std::move(next);
+	MeasureActionButtons();
+}
+
+void CExtensionsWorkbenchTool::MeasureActionButtons()
+{
+	if (m_window == nullptr || m_actionButtons.empty()) return;
 	HDC measureDc = ::GetDC(m_window);
-	// Buttons stack right-to-left inside their row: the rightmost slot is the
-	// row's last action (Uninstall keeps the same right edge built-ins had).
-	std::map<std::size_t, int> rowRight;
-	for (const auto& button : m_actionButtons) {
-		const int rowTop = diagnosticHeight + static_cast<int>(button.rowIndex) * rowHeight
-			- m_scrollOffset;
-		const int top = rowTop + rowHeight - bottom - buttonHeight;
-		const int buttonWidth = ActionButtonWidth(
-			measureDc, ActionLabel(button.action), m_font.Get(), m_dpi);
-		int edge = rowRight.count(button.rowIndex)
-			? rowRight[button.rowIndex]
-			: client.right - right;
-		const int left = std::max<LONG>(client.left, edge - buttonWidth);
-		rowRight[button.rowIndex] = left - Scale(8, m_dpi);
-		const bool visible = top < client.bottom && top + buttonHeight > client.top;
-		::SetWindowPos(button.window, HWND_TOP, left, top, buttonWidth, buttonHeight,
-			SWP_NOACTIVATE | SWP_NOCOPYBITS | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
-		if (visible) {
-			::RedrawWindow(button.window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
-		}
+	const auto font = m_footerFont.Get() == nullptr ? m_font.Get() : m_footerFont.Get();
+	const int padding = 2 * (Scale(kActionButtonHorizontalPaddingDip, m_dpi)
+		+ Scale(kActionButtonBorderDip, m_dpi));
+	for (auto& button : m_actionButtons) {
+		SetWindowFont(button.window, font, FALSE);
+		button.preferredWidth = MeasureTextWidth(measureDc, button.label, font, m_dpi) + padding;
 	}
 	if (measureDc != nullptr) ::ReleaseDC(m_window, measureDc);
-	// A label transition changes the child width (and can also move its left
-	// edge).  Explicitly invalidate both rectangles after the child has moved;
-	// invalidating only the child leaves the part of the old rectangle exposed
-	// to the parent with stale pixels on some Win32 paint paths.
-	for (const auto& old : previousBounds) {
-		::InvalidateRect(m_window, &old.bounds, FALSE);
-	}
-	for (const auto& button : m_actionButtons) {
-		RECT bounds{};
-		if (GetWindowBoundsInParent(button.window, m_window, bounds)) {
-			::InvalidateRect(m_window, &bounds, FALSE);
+}
+
+void CExtensionsWorkbenchTool::LayoutActionButtons()
+{
+	RECT client{};
+	::GetClientRect(m_window, &client);
+	const int rowHeight = Scale(kExtensionRowHeightDip, m_dpi);
+	const int buttonHeight = ActionButtonHeight(m_dpi);
+	const int firstButtonTop = DiagnosticHeight() - m_scrollOffset + rowHeight
+		- Scale(kActionButtonBottomDip, m_dpi) - buttonHeight;
+	const LONG right = std::max(client.left, client.right - Scale(kActionButtonRightDip, m_dpi));
+	LONG edge = right;
+	std::size_t row = m_rows.size();
+	for (auto& button : m_actionButtons) {
+		if (row != button.rowIndex) {
+			row = button.rowIndex;
+			edge = right;
 		}
+		const LONG top = firstButtonTop + static_cast<int>(row) * rowHeight;
+		const LONG left = std::max(client.left, edge - button.preferredWidth);
+		const RECT bounds{ left, top, edge, top + buttonHeight };
+		edge = std::max(client.left, left - Scale(kActionButtonGapDip, m_dpi));
+		const bool visible = bounds.left < bounds.right && bounds.top < client.bottom
+			&& bounds.bottom > client.top;
+		if ((visible && !::EqualRect(&button.bounds, &bounds)) || button.visible != visible) {
+			::SetWindowPos(button.window, nullptr, bounds.left, bounds.top,
+				bounds.right - bounds.left, bounds.bottom - bounds.top,
+				SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW
+					| (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+		}
+		button.bounds = bounds;
+		button.visible = visible;
 	}
 }
 
@@ -801,51 +812,83 @@ void CExtensionsWorkbenchTool::HandleDroppedFiles(HDROP drop) noexcept
 	}
 }
 
-void CExtensionsWorkbenchTool::Paint(HDC dc)
+void CExtensionsWorkbenchTool::Paint(HDC dc, bool screen)
 {
 	RECT client{};
 	::GetClientRect(m_window, &client);
-	Fill(dc, client, m_palette.sideBar.ToColorRef());
-	UpdateContentMetrics();
+	if (dc == nullptr || ::IsRectEmpty(&client)) return;
 	const int saved = ::SaveDC(dc);
-	::IntersectClipRect(dc, client.left, client.top, client.right, client.bottom);
-	int y = client.top - m_scrollOffset;
-	const auto snapshot = m_service == nullptr ? senp::ManagementSnapshot{} : m_service->Snapshot();
-	const auto diagnosticText = ComposeDiagnosticText(snapshot.diagnostic);
-	if (!diagnosticText.empty()) {
-		RECT diagnostic{ client.left + Scale(kEmptyMessageLeftDip, m_dpi), y,
-			client.right - Scale(kEmptyMessageRightDip, m_dpi), y + Scale(kDiagnosticHeightDip, m_dpi) };
-		Text(dc, diagnosticText, diagnostic, m_palette.warning.ToColorRef(), m_font.Get(),
-			DT_LEFT | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
-		y = diagnostic.bottom;
-	}
-	if (snapshot.extensions.empty()) {
-		RECT empty{ client.left + Scale(kEmptyMessageLeftDip, m_dpi), y,
-			client.right - Scale(kEmptyMessageRightDip, m_dpi),
-			y + Scale(kEmptyMessageHeightDip, m_dpi) };
-		const auto emptyText = Localized(STR_WORKBENCH_EXTENSIONS_EMPTY);
-		Text(dc, emptyText, empty, m_palette.descriptionText.ToColorRef(), m_font.Get(),
-			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-	} else {
-		for (const auto& extension : snapshot.extensions) {
-			RECT row{ client.left, y, client.right, y + Scale(kExtensionRowHeightDip, m_dpi) };
-			PaintExtensionRow(dc, row, extension);
-			y = row.bottom;
+	if (saved != 0) {
+		::IntersectClipRect(dc, client.left, client.top, client.right, client.bottom);
+		// The shared overlay owns the scrollbar strip on screen. The BUTTONs
+		// deliberately own no pixels and must stay inside the View's paint clip.
+		if (screen && (::GetWindowLongPtrW(m_scrollbar.Get(), GWL_STYLE) & WS_VISIBLE) != 0) {
+			::ExcludeClipRect(dc, client.right - controls::OverlayScrollbarThickness(m_dpi),
+				client.top, client.right, client.bottom);
 		}
+	}
+	if (m_viewportBuffer.Ensure(dc, client.right, client.bottom)) {
+		const HDC buffer = m_viewportBuffer.Dc();
+		const int bufferState = ::SaveDC(buffer);
+		if (bufferState != 0) {
+			::IntersectClipRect(buffer, client.left, client.top, client.right, client.bottom);
+			ComposeViewport(buffer, client);
+			::RestoreDC(buffer, bufferState);
+		}
+		if (bufferState == 0 || !m_viewportBuffer.Present(dc, client)) ComposeViewport(dc, client);
+	} else {
+		ComposeViewport(dc, client);
 	}
 	if (saved != 0) ::RestoreDC(dc, saved);
 }
 
-void CExtensionsWorkbenchTool::PaintExtensionRow(
-	HDC dc, const RECT& bounds, const senp::ExtensionDescriptor& extension) const
+void CExtensionsWorkbenchTool::ComposeViewport(HDC dc, const RECT& client) const
 {
-	if (bounds.right <= bounds.left || bounds.bottom <= bounds.top) return;
-	const bool deEmphasized = extension.installed && !extension.enabled;
-	const COLORREF foreground = deEmphasized
+	Fill(dc, client, m_palette.sideBar.ToColorRef());
+	const int firstRowTop = DiagnosticHeight() - m_scrollOffset;
+	const LONG messageLeft = client.left + Scale(kEmptyMessageLeftDip, m_dpi);
+	const LONG messageRight = client.right - Scale(kEmptyMessageRightDip, m_dpi);
+	if (!m_diagnostic.empty() && firstRowTop > client.top) {
+		RECT diagnostic{ messageLeft, -m_scrollOffset, messageRight, firstRowTop };
+		Text(dc, m_diagnostic, diagnostic, m_palette.warning.ToColorRef(), m_font.Get(),
+			DT_LEFT | DT_VCENTER | DT_WORDBREAK | DT_END_ELLIPSIS);
+	}
+	if (m_rows.empty()) {
+		RECT empty{ messageLeft, firstRowTop, messageRight, firstRowTop + Scale(kEmptyMessageHeightDip, m_dpi) };
+		Text(dc, m_emptyMessage, empty, m_palette.descriptionText.ToColorRef(), m_font.Get(),
+			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+		return;
+	}
+	const int rowHeight = Scale(kExtensionRowHeightDip, m_dpi);
+	const auto firstRow = static_cast<std::size_t>(std::max(0, -firstRowTop) / rowHeight);
+	auto action = std::ranges::lower_bound(m_actionButtons, firstRow, {}, &ActionButtonState::rowIndex);
+	int y = firstRowTop + static_cast<int>(firstRow) * rowHeight;
+	for (std::size_t index = firstRow; index < m_rows.size() && y < client.bottom; ++index) {
+		LONG metadataRight = client.right - Scale(kActionButtonRightDip, m_dpi);
+		const auto rowActions = action;
+		for (; action != m_actionButtons.end() && action->rowIndex == index; ++action) {
+			if (action->visible) {
+				metadataRight = std::min(metadataRight, action->bounds.left - Scale(kFooterMetadataGapDip, m_dpi));
+			}
+		}
+		PaintExtensionRow(dc, RECT{ client.left, y, client.right, y + rowHeight }, m_rows[index], metadataRight);
+		for (auto button = rowActions; button != action; ++button) {
+			if (button->visible) PaintActionButton(dc, *button);
+		}
+		y += rowHeight;
+	}
+}
+
+void CExtensionsWorkbenchTool::PaintExtensionRow(
+	HDC dc, const RECT& bounds, const ExtensionRow& row, LONG metadataRight) const
+{
+	const COLORREF foreground = row.deEmphasized
 		? m_palette.disabledText.ToColorRef() : m_palette.primaryText.ToColorRef();
-	const COLORREF secondary = deEmphasized
+	const COLORREF secondary = row.deEmphasized
 		? m_palette.disabledText.ToColorRef() : m_palette.descriptionText.ToColorRef();
-	const int rowLeft = Scale(kRowLeftDip, m_dpi);
+	// Keep the built-in status legible beside the native action at narrow widths.
+	const bool compact = bounds.right - bounds.left < Scale(240, m_dpi);
+	const int rowLeft = Scale(compact ? 10 : kRowLeftDip, m_dpi);
 	const int iconSide = Scale(kExtensionIconDip, m_dpi);
 	RECT icon{ bounds.left + rowLeft,
 		bounds.top + (bounds.bottom - bounds.top - iconSide) / 2,
@@ -859,85 +902,59 @@ void CExtensionsWorkbenchTool::PaintExtensionRow(
 				DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 		}
 	}
-	const LONG detailsLeft = icon.right + Scale(kExtensionIconGapDip, m_dpi);
-	const LONG detailsRight = std::max(detailsLeft, bounds.right - Scale(10, m_dpi));
+	const LONG detailsLeft = icon.right + Scale(compact ? 6 : kExtensionIconGapDip, m_dpi);
+	const LONG detailsRight = bounds.right - Scale(kActionButtonRightDip, m_dpi);
+	if (detailsRight <= detailsLeft) return;
 	RECT name{ detailsLeft, bounds.top + Scale(4, m_dpi), detailsRight,
 		bounds.top + Scale(24, m_dpi) };
-	const auto displayName = LocalizedBuiltInMetadata(extension, extension.displayName, true);
 	// Keep extension names on the same Chrome font metrics and weight as the
 	// Explorer and SCM rows. A derived semibold face made this one View read as
 	// a larger type scale even though its nominal point size was unchanged.
-	Text(dc, displayName, name, foreground, m_font.Get(),
+	Text(dc, row.name, name, foreground, m_font.Get(),
 		DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 	RECT description{ detailsLeft, bounds.top + Scale(23, m_dpi), detailsRight,
 		bounds.top + Scale(45, m_dpi) };
-	const auto descriptionText = LocalizedBuiltInMetadata(extension, extension.description, false);
-	Text(dc, descriptionText, description, secondary, m_font.Get(),
+	Text(dc, row.description, description, secondary, m_font.Get(),
 		DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-	const std::wstring publisher = extension.publisher + L"  " + extension.version;
-	const auto exclusion = m_exclusionQuery ? m_exclusionQuery(extension.id) : std::nullopt;
-	const std::wstring status = ComposeExtensionRowStatus(extension,
-		exclusion ? &*exclusion : nullptr);
-	LONG metadataRight = detailsRight;
-	int actionsWidth = 0;
-	for (const auto& rowAction : RowActions(extension)) {
-		actionsWidth += ActionButtonWidth(dc, ActionLabel(rowAction.first), m_font.Get(), m_dpi)
-			+ Scale(kActionButtonMetadataGapDip, m_dpi);
+	if (metadataRight <= detailsLeft) return;
+	const auto font = m_footerFont.Get() == nullptr ? m_font.Get() : m_footerFont.Get();
+	const LONG footerBottom = bounds.bottom - Scale(kActionButtonBottomDip, m_dpi);
+	RECT footer{ detailsLeft, footerBottom - ActionButtonHeight(m_dpi), metadataRight, footerBottom };
+	constexpr UINT footerFormat = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+	if (!row.status.empty()) {
+		Text(dc, row.status, footer, secondary, font, footerFormat);
+		footer.left += MeasureTextWidth(dc, row.status, font, m_dpi) + Scale(kFooterMetadataGapDip, m_dpi);
 	}
-	if (actionsWidth > 0) {
-		metadataRight = std::max(detailsLeft, detailsRight - actionsWidth);
+	if (footer.right - footer.left >= Scale(28, m_dpi)) {
+		Text(dc, row.publisher, footer, secondary, font, footerFormat);
 	}
-	RECT statusBounds{ detailsLeft, bounds.top + Scale(45, m_dpi), metadataRight,
-		bounds.bottom - Scale(3, m_dpi) };
-	SIZE statusSize{};
-	const HGDIOBJ previousFont = m_font.Get() == nullptr ? nullptr : ::SelectObject(dc, m_font.Get());
-	(void)::GetTextExtentPoint32W(dc, status.c_str(), static_cast<int>(status.size()), &statusSize);
-	if (previousFont != nullptr) ::SelectObject(dc, previousFont);
-	statusBounds.left = std::max(statusBounds.left, statusBounds.right - statusSize.cx);
-	if (!status.empty()) {
-		Text(dc, status, statusBounds, secondary, m_font.Get(),
-			DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-	}
-	const LONG publisherRight = status.empty()
-		? metadataRight : statusBounds.left - Scale(8, m_dpi);
-	RECT publisherBounds{ detailsLeft, statusBounds.top,
-		std::max(detailsLeft, publisherRight), statusBounds.bottom };
-	Text(dc, publisher, publisherBounds, secondary, m_font.Get(),
-		DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 }
 
-void CExtensionsWorkbenchTool::PaintActionButton(
-	HDC dc, HWND window, const RECT& bounds, UINT itemState) const
+void CExtensionsWorkbenchTool::PaintActionButton(HDC dc, const ActionButtonState& button) const
 {
-	if (dc == nullptr) return;
-	const bool enabled = (itemState & ODS_DISABLED) == 0;
-	const bool pressed = (itemState & ODS_SELECTED) != 0;
-	const bool focused = (itemState & ODS_FOCUS) != 0
-		&& (itemState & ODS_NOFOCUSRECT) == 0;
-	bool hovered = false;
-	ERowAction action = ERowAction::Install;
-	for (const auto& button : m_actionButtons) {
-		if (button.window == window) {
-			hovered = button.hovered;
-			action = button.action;
-			break;
-		}
+	const auto& bounds = button.bounds;
+	const bool enabled = ::IsWindowEnabled(button.window) != FALSE;
+	const auto state = ::SendMessageW(button.window, BM_GETSTATE, 0, 0);
+	const bool pressed = (state & BST_PUSHED) != 0;
+	const bool focused = (state & BST_FOCUS) != 0
+		&& (::SendMessageW(button.window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) == 0;
+	const bool primary = button.action == ERowAction::Install && enabled;
+	if (primary) {
+		Fill(dc, bounds, (pressed || button.hovered ? m_palette.buttonHoverBackground : m_palette.buttonBackground).ToColorRef());
+	} else if (enabled && (pressed || button.hovered)) {
+		Fill(dc, bounds, m_palette.listHoverBackground.ToColorRef());
 	}
-	const COLORREF background = !enabled ? m_palette.disabledText.ToColorRef()
-		: (pressed || hovered ? m_palette.buttonHoverBackground : m_palette.buttonBackground).ToColorRef();
-	Fill(dc, bounds, background);
+	const auto foreground = !enabled ? m_palette.disabledText
+		: primary ? m_palette.buttonForeground : m_palette.primaryText;
+	const auto font = m_footerFont.Get() == nullptr ? m_font.Get() : m_footerFont.Get();
 	RECT label = bounds;
-	if (pressed) ::OffsetRect(&label, 0, 1);
-	const auto actionLabel = ActionLabel(action);
-	Text(dc, actionLabel, label,
-		m_palette.buttonForeground.ToColorRef(), m_font.Get(),
-		DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+	if (pressed) ++label.top;
+	Text(dc, button.label, label, foreground.ToColorRef(), font,
+		DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 	if (!focused) return;
-	RECT focus = bounds;
-	::InflateRect(&focus, -Scale(2, m_dpi), -Scale(2, m_dpi));
 	const HBRUSH border = ::CreateSolidBrush(m_palette.listFocusAndSelectionOutline.ToColorRef());
 	if (border != nullptr) {
-		::FrameRect(dc, &focus, border);
+		::FrameRect(dc, &bounds, border);
 		::DeleteObject(border);
 	}
 }
@@ -967,38 +984,21 @@ LRESULT CALLBACK CExtensionsWorkbenchTool::ActionButtonSubclassProc(
 		return ::DefSubclassProc(window, message, wParam, lParam);
 	}
 	if (self == nullptr) return ::DefSubclassProc(window, message, wParam, lParam);
-	auto paintButton = [self, window](HDC dc) {
-		RECT bounds{};
-		::GetClientRect(window, &bounds);
-		UINT itemState = 0;
-		if (::IsWindowEnabled(window) == FALSE) itemState |= ODS_DISABLED;
-		if ((::SendMessageW(window, BM_GETSTATE, 0, 0) & BST_PUSHED) != 0) itemState |= ODS_SELECTED;
-		if (::GetFocus() == window) itemState |= ODS_FOCUS;
-		if ((::SendMessageW(window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS) != 0) {
-			itemState |= ODS_NOFOCUSRECT;
-		}
-		self->PaintActionButton(dc, window, bounds, itemState);
-	};
-	if (message == WM_ERASEBKGND) {
-		paintButton(reinterpret_cast<HDC>(wParam));
-		return 1;
-	}
+	// BUTTON retains Win32 input, focus, UI state, and accessibility. Only the
+	// View may draw it, including during erase, printing, and modal dispatch.
+	if (message == WM_ERASEBKGND) return 1;
 	if (message == WM_PAINT) {
 		PAINTSTRUCT paint{};
-		const HDC dc = ::BeginPaint(window, &paint);
-		paintButton(dc);
+		::BeginPaint(window, &paint);
 		::EndPaint(window, &paint);
 		return 0;
 	}
-	if (message == WM_PRINTCLIENT) {
-		paintButton(reinterpret_cast<HDC>(wParam));
-		return 0;
-	}
+	if (message == WM_PRINTCLIENT) return 0;
 	if (message == WM_MOUSEMOVE) {
 		if (auto* state = self->FindActionButton(window); state != nullptr) {
 			if (!state->hovered) {
 				state->hovered = true;
-				::InvalidateRect(window, nullptr, FALSE);
+				::InvalidateRect(self->m_window, &state->bounds, FALSE);
 			}
 			if (!state->trackingMouse) {
 				TRACKMOUSEEVENT track{ sizeof(track), TME_LEAVE, window, 0 };
@@ -1009,12 +1009,15 @@ LRESULT CALLBACK CExtensionsWorkbenchTool::ActionButtonSubclassProc(
 		if (auto* state = self->FindActionButton(window); state != nullptr) {
 			state->hovered = false;
 			state->trackingMouse = false;
-			::InvalidateRect(window, nullptr, FALSE);
+			::InvalidateRect(self->m_window, &state->bounds, FALSE);
 		}
 	}
 	const LRESULT result = ::DefSubclassProc(window, message, wParam, lParam);
-	if (message == WM_SETFOCUS || message == WM_KILLFOCUS || message == WM_ENABLE) {
-		::InvalidateRect(window, nullptr, FALSE);
+	if (message == WM_SETFOCUS || message == WM_KILLFOCUS || message == WM_ENABLE
+		|| message == WM_UPDATEUISTATE || message == BM_SETSTATE) {
+		if (const auto* state = self->FindActionButton(window); state != nullptr && state->visible) {
+			::InvalidateRect(self->m_window, &state->bounds, FALSE);
+		}
 	}
 	return result;
 }
@@ -1025,8 +1028,8 @@ LRESULT CExtensionsWorkbenchTool::HandleMessage(
 	switch (message) {
 	case WM_DRAWITEM: {
 		const auto* draw = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
-		if (draw != nullptr && FindActionButton(draw->hwndItem) != nullptr) {
-			PaintActionButton(draw->hDC, draw->hwndItem, draw->rcItem, draw->itemState);
+		if (const auto* button = draw == nullptr ? nullptr : FindActionButton(draw->hwndItem)) {
+			if (button->visible) ::InvalidateRect(window, &button->bounds, FALSE);
 			return TRUE;
 		}
 		break;
@@ -1072,12 +1075,12 @@ LRESULT CExtensionsWorkbenchTool::HandleMessage(
 	case WM_PAINT: {
 		PAINTSTRUCT paint{};
 		const HDC dc = ::BeginPaint(window, &paint);
-		Paint(dc);
+		Paint(dc, true);
 		::EndPaint(window, &paint);
 		return 0;
 	}
 	case WM_PRINTCLIENT:
-		Paint(reinterpret_cast<HDC>(wParam));
+		Paint(reinterpret_cast<HDC>(wParam), false);
 		return 0;
 	case WM_NCDESTROY:
 		::SetWindowLongPtrW(window, GWLP_USERDATA, 0);

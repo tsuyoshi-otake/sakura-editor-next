@@ -9,6 +9,7 @@
 #include "pch.h"
 
 #include <gtest/gtest.h>
+#include <windowsx.h>
 
 #include "debug/dap/ILocalDebugAdapter.h"
 #include "debug/runtime/LocalDebugService.h"
@@ -46,6 +47,19 @@ std::wstring ControlText(HWND control)
 	return result;
 }
 
+bool ChildIsShown(HWND control)
+{
+	return (::GetWindowLongPtrW(control, GWL_STYLE) & WS_VISIBLE) != 0;
+}
+
+RECT ChildBounds(HWND child)
+{
+	RECT bounds{};
+	::GetWindowRect(child, &bounds);
+	::MapWindowPoints(nullptr, ::GetParent(child), reinterpret_cast<POINT*>(&bounds), 2);
+	return bounds;
+}
+
 class DebugWorkbenchWindowTest : public testing::Test {
 protected:
 	void SetUp() override
@@ -69,7 +83,7 @@ TEST_F(DebugWorkbenchWindowTest, SidebarButtonsEraseWithTheThemeBeforeOwnerDraw)
 	DebugWorkbenchTool sidebar(service, DebugSurface::RunAndDebug);
 	ASSERT_TRUE(sidebar.Create(parent));
 	sidebar.Layout({ 0, 0, 350, 640 }, 96);
-	const auto button = ::FindWindowExW(sidebar.GetHwnd(), nullptr, L"BUTTON", nullptr);
+	const auto button = ::GetDlgItem(sidebar.GetHwnd(), 14);
 	ASSERT_NE(nullptr, button);
 	const auto screen = ::GetDC(button);
 	const auto dc = ::CreateCompatibleDC(screen);
@@ -81,8 +95,13 @@ TEST_F(DebugWorkbenchWindowTest, SidebarButtonsEraseWithTheThemeBeforeOwnerDraw)
 		sidebar.SetPalette(palette);
 		sidebar.SetVisible(true);
 		::SetPixel(dc, 0, 0, RGB(255, 0, 255));
-		::SendMessageW(button, WM_ERASEBKGND, reinterpret_cast<WPARAM>(dc), 0);
+		FORWARD_WM_ERASEBKGND(button, dc, ::SendMessageW);
 		EXPECT_EQ(palette.sideBar.ToColorRef(), ::GetPixel(dc, 0, 0));
+		// A stale owner-draw focus bit alone must not put a focus border on the action.
+		ASSERT_NE(button, ::GetFocus());
+		DRAWITEMSTRUCT draw{ ODT_BUTTON, 14, 0, ODA_DRAWENTIRE, ODS_FOCUS, button, dc, { 0, 0, 1, 1 }, 0 };
+		FORWARD_WM_DRAWITEM(sidebar.GetHwnd(), &draw, ::SendMessageW);
+		EXPECT_EQ(palette.raised.ToColorRef(), ::GetPixel(dc, 0, 0));
 		sidebar.SetVisible(false);
 	}
 	::SelectObject(dc, previous);
@@ -115,8 +134,7 @@ TEST_F(DebugWorkbenchWindowTest, BreakpointBelongsToTheServiceAndTheCorrectView)
 	ASSERT_TRUE(sidebar.ToggleBreakpointAtCursor());
 	ASSERT_EQ(1, ::SendMessageW(points, LB_GETCOUNT, 0, 0));
 	::SendMessageW(points, LB_SETCURSEL, 0, 0);
-	::SendMessageW(sidebar.GetHwnd(), WM_COMMAND, MAKEWPARAM(::GetDlgCtrlID(points), LBN_DBLCLK),
-		reinterpret_cast<LPARAM>(points));
+	FORWARD_WM_COMMAND(sidebar.GetHwnd(), ::GetDlgCtrlID(points), points, LBN_DBLCLK, ::SendMessageW);
 	EXPECT_EQ(source, visited);
 	EXPECT_EQ(12, line);
 
@@ -128,6 +146,90 @@ TEST_F(DebugWorkbenchWindowTest, BreakpointBelongsToTheServiceAndTheCorrectView)
 	sidebar.Close();
 	EXPECT_FALSE(::IsWindow(points));
 	EXPECT_EQ(2U, service.Snapshot().breakpoints.size());
+}
+
+TEST_F(DebugWorkbenchWindowTest, StartupGuidanceWrapsBeforeTheFirstPaneAndLaunchControlsReturn)
+{
+	LocalDebugService service;
+	DebugWorkbenchTool sidebar(service, DebugSurface::RunAndDebug);
+	// Japanese guidance with both a path token and CJK line-breaking opportunities.
+	const std::wstring guidance = L"\u30c7\u30d0\u30c3\u30b0\u3092\u958b\u59cb\u3059\u308b\u306b\u306f .vscode/launch.json "
+		L"\u304c\u3042\u308b\u30d5\u30a9\u30eb\u30c0\u30fc\u3092\u958b\u3044\u3066\u304f\u3060\u3055\u3044\u3002";
+	auto context = Source();
+	context.configurations.clear();
+	context.diagnostic = guidance;
+	sidebar.SetLaunchSource([&] { return context; });
+	ASSERT_TRUE(sidebar.Create(parent));
+	sidebar.SetVisible(true);
+	const auto window = sidebar.GetHwnd();
+	const auto start = ::GetDlgItem(window, 2);
+	const auto configuration = ::GetDlgItem(window, 1);
+	const auto session = ::GetDlgItem(window, 6);
+	const auto status = ::GetDlgItem(window, 7);
+	const auto heading = ::GetDlgItem(window, 12);
+	const auto toggle = ::GetDlgItem(window, 14);
+	const auto variables = sidebar.GetViewHwnd(ids::DebugVariables);
+	ASSERT_TRUE(start && configuration && session && status && heading && toggle && variables);
+
+	LONG previousHeight = 0;
+	LONG wideHeight = 0;
+	for (const int width : { 400, 280, 218 }) {
+		SCOPED_TRACE(width);
+		sidebar.Layout({ 0, 0, width, 440 }, 96);
+		EXPECT_EQ(guidance, ControlText(status));
+		EXPECT_TRUE(ChildIsShown(status));
+		EXPECT_FALSE(ChildIsShown(start));
+		EXPECT_FALSE(ChildIsShown(configuration));
+		EXPECT_FALSE(ChildIsShown(session));
+		EXPECT_FALSE(ChildIsShown(variables));
+		EXPECT_TRUE(ChildIsShown(heading));
+		EXPECT_TRUE(ChildIsShown(toggle));
+		const auto message = ChildBounds(status);
+		const auto pane = ChildBounds(heading);
+		EXPECT_LT(0, message.left);
+		EXPECT_LT(message.right, width);
+		EXPECT_LE(message.bottom, pane.top);
+		EXPECT_EQ(22, pane.bottom - pane.top);
+		EXPECT_LE(previousHeight, message.bottom - message.top);
+		if (width == 400) wideHeight = message.bottom - message.top;
+		if (width == 218) EXPECT_GT(message.bottom - message.top, wideHeight);
+		previousHeight = message.bottom - message.top;
+	}
+
+	context = Source();
+	sidebar.SetLaunchSource([&] { return context; });
+	EXPECT_TRUE(ChildIsShown(start));
+	EXPECT_TRUE(::IsWindowEnabled(start));
+	EXPECT_TRUE(ChildIsShown(configuration));
+	EXPECT_TRUE(ChildIsShown(variables));
+	EXPECT_EQ(1, ::SendMessageW(configuration, CB_GETCOUNT, 0, 0));
+}
+
+TEST_F(DebugWorkbenchWindowTest, BreakpointsHeadingKeyboardCollapseHidesItsActionsAndPreservesRows)
+{
+	LocalDebugService service;
+	DebugWorkbenchTool sidebar(service, DebugSurface::RunAndDebug);
+	auto context = Source();
+	context.configurations.clear();
+	sidebar.SetLaunchSource([&] { return context; });
+	ASSERT_TRUE(sidebar.Create(parent));
+	sidebar.Layout({ 0, 0, 218, 440 }, 96);
+	sidebar.SetVisible(true);
+	const auto heading = ::GetDlgItem(sidebar.GetHwnd(), 12);
+	const auto toggle = ::GetDlgItem(sidebar.GetHwnd(), 14);
+	const auto list = sidebar.GetViewHwnd(ids::DebugBreakpoints);
+	ASSERT_TRUE(heading && toggle && list);
+	ASSERT_TRUE(sidebar.ToggleBreakpointAtCursor());
+	ASSERT_EQ(1, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+	MSG enter{ heading, WM_KEYDOWN, VK_RETURN };
+	EXPECT_TRUE(sidebar.PreTranslateMessage(enter));
+	EXPECT_FALSE(ChildIsShown(toggle));
+	EXPECT_FALSE(ChildIsShown(list));
+	EXPECT_TRUE(sidebar.PreTranslateMessage(enter));
+	EXPECT_TRUE(ChildIsShown(toggle));
+	EXPECT_TRUE(ChildIsShown(list));
+	EXPECT_EQ(1, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+	EXPECT_EQ(1U, service.Snapshot().breakpoints.size());
 }
 
 TEST_F(DebugWorkbenchWindowTest, ChangedWorkspaceCannotLaunchThePreviousSelection)
@@ -234,8 +336,7 @@ TEST_F(DebugWorkbenchWindowTest, SwitchingAndHidingTheConsoleDoesNotRestartOrMix
 	EXPECT_NE(std::wstring::npos, ControlText(text).find(L"early-2"));
 	EXPECT_EQ(std::wstring::npos, ControlText(text).find(L"early-1"));
 	::SendMessageW(selector, CB_SETCURSEL, 0, 0);
-	::SendMessageW(console.GetHwnd(), WM_COMMAND, MAKEWPARAM(::GetDlgCtrlID(selector), CBN_SELCHANGE),
-		reinterpret_cast<LPARAM>(selector));
+	FORWARD_WM_COMMAND(console.GetHwnd(), ::GetDlgCtrlID(selector), selector, CBN_SELCHANGE, ::SendMessageW);
 	EXPECT_NE(std::wstring::npos, ControlText(text).find(L"early-1"));
 	EXPECT_EQ(std::wstring::npos, ControlText(text).find(L"early-2"));
 	console.Close();

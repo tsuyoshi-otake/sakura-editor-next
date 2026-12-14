@@ -163,6 +163,12 @@ Verified against `microsoft/vscode` sources, not inferred from screenshots.
   files.
 - A conflicted path belongs to Merge Changes alone. Listing it under Changes as
   well would offer a stage action for a file that must be resolved first.
+- The Changes list gives the basename the first text position and uses its
+  parent directory as the description. Group titles stay intact. Both the
+  group count badge and the Git status letter use the right gutter beside the
+  overlay scrollbar. Hit testing and command dispatch still use the original
+  group and resource URI. `GitSourceControlView` exercises the owner-drawn
+  labels in Light and Dark at 218 DIP and reads back the native list paths.
 - Status text (`Index Modified`, `Conflict: Both Added`, …) and the
   strike-through rule for every deleted status follow upstream's own strings.
 - The status bar encodes dirtiness in the **icon** — `$(git-branch)`,
@@ -292,24 +298,23 @@ Read from `vs/workbench/contrib/scm/browser/scmHistory.ts` and
 - **The badges trail the text.** `HistoryItemRenderer.renderTemplate` appends
   the graph, then one `IconLabel` whose label is the subject and whose
   description is the author, then the badge container. The row therefore reads
-  subject, author, badges -- the previous order, which put the badges between
-  the graph and the subject, was a divergence. The badges are measured before
-  the text is drawn so the subject ellipsizes into what they leave, which is
-  what the flex row does.
+  subject, author, badges. The native row measures the badges first and caps
+  their total width at one third of the space after the lanes. This leaves room
+  for the subject at narrow widths and keeps every painted badge complete.
 - **Only the first ref shows its name.** Upstream renders the first *coloured*
   reference with its description and every later group as icon plus count. Ours
-  names the first ref and gives the rest their kind's Codicon alone
+  shows the first ref name when space permits and gives the rest their kind's Codicon alone
   (`GraphRefIcon`: `$(git-branch)`, `$(cloud)`, `$(tag)`).
 
 Recorded divergences for that row:
 
-- **A badge takes the commit's own lane colour, not the ref's.** Upstream colours
-  each badge from `ISCMHistoryItemRef.color` -- `chartsBlue` for a branch,
-  `chartsPurple` for a remote, `#EA5C00` for the base ref -- and hides uncoloured
-  refs (tags) under the default `scm.graph.badges: filter`. Those colours are not
-  published by `theme::ThemePalette` either, so every badge here uses the lane
-  colour the commit's circle already uses, and a tag is rendered rather than
-  filtered. Revisit with the lane-colour token work below.
+- **The native Git log supplies ref kinds.** Upstream uses provider-supplied
+  `ISCMHistoryItemRef.color` and filters ordinary refs by default. The native
+  renderer applies the `charts.blue` defaults to HEAD, `charts.purple` to
+  remote refs, and neutral badges to ordinary branches and tags. The `%D` data
+  supplies neither upstream/base coloring metadata nor the upstream filter.
+  Badge text starts with the panel-background role for colored refs and the
+  normal foreground for neutral refs, with contrast resolved against the fill.
 - **The author date is no longer drawn.** Upstream's row carries the subject and
   the author; the date lives in the hover. Right-aligning `author, date` was a
   divergence, and it is removed rather than kept.
@@ -483,14 +488,15 @@ two lanes joined.
 ### Graph divergences
 
 
-- **The lane colours are literals, not theme tokens.**  Upstream registers
+- **The lane colours start from the registered defaults.** Upstream registers
   `scmGraph.foreground1` .. `foreground5` and reads them from the colour theme.
   `theme::ThemePalette` publishes no such tokens, so `kGraphLaneColors` carries
   the registered upstream **defaults**: `#FFB000`, `#DC267F`, `#994F00`,
   `#40B0A6`, `#B66DFF`.  The last two were wrong until 2026-08-21 -- they had
   been copied from a different palette -- so re-read them from upstream rather
-  than trusting the values here.  Replace the whole array with palette reads
-  when the tokens are published; do not add a sixth colour of our own.
+  than trusting the values here. Native painting adjusts a lane's ink only as
+  needed for 3:1 contrast against the row, and applies that same color to its
+  paths and circles. The topology and lane indices remain in `GitHistoryModel`.
 - **Superseded: "a row has no hover actions, no context menu, and no click
   command."**  A row now has upstream's `scm/historyItem/context` menu; see
   "The Graph row's context menu" above for what it contains and what it omits.
@@ -510,7 +516,8 @@ container is separated from the one above it. The topmost header is the
 exception: the container's own title already sits above it, and a line there
 would double that boundary. `PaintViewHeader` decides that by comparing the
 header's top against the client top, which is the same origin `ViewStack()`
-lays the first header out at.
+lays the first header out at. The Graph title clips before the toolbar. Its
+separator spans the full pane, with the toolbar hit rectangles below the line.
 
 ## Collapsing and Resizing the Sections
 
@@ -582,6 +589,11 @@ read verbatim rather than inferred from a screenshot.
   the segment under the cursor. This mirrors `CMainStatusBar`'s existing
   `m_statusbarHitTargets` design rather than inventing a second interaction
   model.
+- **The native row budgets the repository name before adding inline actions.**
+  It tries the full action label and then its icon when the row is narrow.
+  Actions that no longer fit move to `More Actions` with their original command
+  and arguments. Only their placement changes. This adapts upstream's shrinking
+  toolbar to native rectangles while keeping every command reachable.
 - **`scm.providerCountBadge` is hard-coded to its documented default, `hidden`,
   so the row shows no count.** Upstream sets
   `countContainer.setAttribute('data-count', String(count))` and toggles
@@ -894,9 +906,11 @@ must preserve the pixels already on screen when the model has not changed.
 - List hover invalidation is row-local. Moving within the same row does not
   invalidate the list; when a group row's inline action hit target changes,
   invalidate only that row. A row transition invalidates the old and new rows.
-- Rebuilds use `RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN` without an
-  erase pass, and parent invalidation uses `FALSE`. Every owner-drawn row paints
-  its own background, so a background erase would only expose an empty frame.
+- `RelayoutStack` invalidates all siblings together without erasing. A direct
+  header toggle publishes the final geometry with `RDW_UPDATENOW`. During
+  host layout the Side Bar still has to update its title, so leave that
+  repaint pending for the committed frame. For a collapsed Changes pane,
+  hide the native EDIT even if the provider retains its draft (#470).
 - The SCM container uses both `WS_CLIPCHILDREN` and `WS_CLIPSIBLINGS`; the list,
   graph, edit box, and overlay scrollbars are siblings and must not paint into
   one another's rectangles.

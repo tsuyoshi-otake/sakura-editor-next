@@ -5,6 +5,7 @@ Copyright (C) 2026, Sakura Editor Organization
 SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include <windowsx.h>
 
 #include <gtest/gtest.h>
 
@@ -12,6 +13,8 @@ SPDX-License-Identifier: Zlib
 #include <utility>
 
 #include "workbench/search/CSearchWorkbenchTool.h"
+#include "workbench/rendering/CGdiBackBuffer.h"
+#include "theme/CThemeService.h"
 #include "remote/development/RemoteDevelopment.h"
 #include "remote/development/RemoteReplace.h"
 
@@ -351,6 +354,51 @@ struct RemoteReplaceView {
 
 } // namespace
 
+TEST_F(SearchRequestSafetyTest, FileDescriptionLeavesAnEmptyGutterBeforeTheCount)
+{
+    const cxx::ResourceHolder<&::DestroyWindow> parent{::CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+        0, 0, 400, 300, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr)};
+    ASSERT_NE(nullptr, parent.get());
+    RemoteSearchRequests reads;
+    workbench::search::CSearchWorkbenchTool tool;
+    ASSERT_TRUE(tool.Create(parent.get()));
+    tool.SetRemoteRoot(8, reads.Operations(), {});
+    tool.SetQueryText(L"needle");
+    ASSERT_EQ(1u, reads.replies.size());
+    auto result = RemoteSearchRequests::Results(8);
+    result.results.files.front().folderLabel.assign(180, L'W');
+    reads.replies.front()(std::move(result));
+    const auto list = ::GetDlgItem(tool.GetHwnd(), 3);
+    ASSERT_EQ(4, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+
+    workbench::rendering::CGdiBackBuffer buffer;
+    const HDC reference = ::GetDC(nullptr);
+    const bool ready = buffer.Ensure(reference, 400, 100);
+    ::ReleaseDC(nullptr, reference);
+    ASSERT_TRUE(ready);
+    for (const auto mode : { theme::ThemeMode::Dark, theme::ThemeMode::Light }) {
+        const auto palette = theme::CThemeService::PaletteFor(mode);
+        tool.SetPalette(palette);
+        for (const int width : { 218, 280, 400 }) {
+            SCOPED_TRACE(width);
+            tool.Layout({0, 0, width, 300}, 96);
+            RECT bounds{};
+            ASSERT_NE(LB_ERR, ListBox_GetItemRect(list, 0, &bounds));
+            DRAWITEMSTRUCT row{ODT_LISTBOX, 3, 0, ODA_DRAWENTIRE, 0, list, buffer.Dc(), bounds, 0};
+            ASSERT_EQ(TRUE, ::SendMessageW(tool.GetHwnd(), WM_DRAWITEM, 3, reinterpret_cast<LPARAM>(&row)));
+            const int badgeRight = bounds.right - 12;
+            const int badgeLeft = badgeRight - 18;
+            EXPECT_EQ(palette.activityBarBadgeBackground.ToColorRef(),
+                ::GetPixel(buffer.Dc(), badgeLeft + 1, bounds.top + 5));
+            for (int y = bounds.top; y < bounds.bottom; ++y) {
+                for (int x = badgeLeft - 10; x < badgeLeft; ++x) {
+                    EXPECT_EQ(palette.sideBar.ToColorRef(), ::GetPixel(buffer.Dc(), x, y)) << x << ',' << y;
+                }
+            }
+        }
+    }
+}
+
 TEST_F(SearchRequestSafetyTest, RemoteReplacePinsOriginalFileAndMatchAfterDismissalAndRequiresFreshConsent)
 {
     RemoteReplaceView view;
@@ -649,7 +697,7 @@ TEST_F(SearchRequestSafetyTest, RemoteActivationKeepsExactFileAfterDismissalAndC
     tool.SetFilesChangedCallback([](const auto&) { ADD_FAILURE() << "unexpected local replace"; });
     const HWND query = ::GetDlgItem(tool.GetHwnd(), 1);
     const HWND replace = ::GetDlgItem(tool.GetHwnd(), 2);
-    const HWND list = ::GetDlgItem(tool.GetHwnd(), 3);
+    const auto list = ::GetDlgItem(tool.GetHwnd(), 3);
     ASSERT_NE(nullptr, query);
     ASSERT_NE(nullptr, replace);
     ASSERT_NE(nullptr, list);
@@ -712,7 +760,7 @@ TEST_F(SearchRequestSafetyTest, RemoteQueriesRejectStaleMalformedDisconnectedAnd
     workbench::search::CSearchWorkbenchTool tool;
     ASSERT_TRUE(tool.Create(parent.get()));
     tool.SetRoot(root.wstring());
-    const HWND list = ::GetDlgItem(tool.GetHwnd(), 3);
+    const auto list = ::GetDlgItem(tool.GetHwnd(), 3);
     ASSERT_NE(nullptr, list);
     tool.SetRemoteRoot(8, requests.Operations(), {});
     tool.SetQueryText(L"old");
@@ -801,7 +849,7 @@ TEST_F(SearchRequestSafetyTest, HiddenNativeBarStillScrollsSearchResultsByWheel)
     tool.Layout(RECT{0, 0, 400, 300}, 96);
     tool.SetRoot(root.wstring());
     tool.SetQueryText(L"needle");
-    const HWND list = ::GetDlgItem(tool.GetHwnd(), 3);
+    const auto list = ::GetDlgItem(tool.GetHwnd(), 3);
     ASSERT_NE(nullptr, list);
     const ULONGLONG deadline = ::GetTickCount64() + 10000;
     MSG message{};

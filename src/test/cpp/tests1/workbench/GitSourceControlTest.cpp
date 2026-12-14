@@ -5,6 +5,7 @@
 	SPDX-License-Identifier: Zlib
 */
 #include "pch.h"
+#include <windowsx.h>
 
 #include <gtest/gtest.h>
 
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "workbench/commands/ApiCommandArguments.h"
+#include "workbench/rendering/CGdiBackBuffer.h"
 #include "workbench/scm/CScmWorkbenchTool.h"
 #include "workbench/scm/GitBranchCommands.h"
 #include "workbench/scm/GitCommandRunner.h"
@@ -4288,6 +4290,114 @@ TEST(ScmViewStackLayout, ACollapsedSectionKeepsItsHeaderAndGivesUpItsBody)
 	EXPECT_TRUE(layout.graphBody.Empty());
 	// A collapsed Graph has no height to drag, so it offers no sash.
 	EXPECT_TRUE(layout.sash.Empty());
+}
+
+TEST(ScmViewStackLayout, CollapsingChangesHidesTheNativeEditorAndRetainsItsDraft)
+{
+	SourceControlService service;
+	GitScmPublisher publisher(&service, Owner());
+	ASSERT_EQ(EScmOperationStatus::Succeeded, publisher.Publish(L"C:\\repo", RepositoryState()));
+	ASSERT_EQ(EScmOperationStatus::Succeeded, publisher.SetInputBoxValue("unfinished"));
+
+	CScmWorkbenchTool tool;
+	ASSERT_TRUE(tool.Create(HWND_MESSAGE));
+	tool.SetSourceControlService(&service);
+	tool.Layout({ 0, 0, 260, 600 }, 96);
+	const auto pane = tool.GetHwnd();
+	const auto input = ::GetDlgItem(pane, 2);
+	const auto list = ::GetDlgItem(pane, 1);
+	wchar_t className[32]{};
+	ASSERT_GT(::GetClassNameW(input, className, 32), 0);
+	ASSERT_EQ(0, ::lstrcmpiW(L"Edit", className));
+	// The parent is message-only. Inspect each child's own visibility bit.
+	const auto shown = [](HWND child) { return (::GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE) != 0; };
+	ASSERT_TRUE(shown(input));
+	ASSERT_TRUE(shown(list));
+	const auto toggleChanges = [pane] {
+		// At 96 DPI the Repositories header and its row occupy 22 DIP each.
+		::SendMessageW(pane, WM_LBUTTONUP, 0, MAKELPARAM(10, 55));
+	};
+	toggleChanges();
+	EXPECT_FALSE(shown(input));
+	EXPECT_FALSE(shown(list));
+	tool.Layout({ 0, 0, 300, 500 }, 144);
+	EXPECT_FALSE(shown(input));
+	tool.Layout({ 0, 0, 260, 600 }, 96);
+	toggleChanges();
+	EXPECT_TRUE(shown(input));
+	EXPECT_TRUE(shown(list));
+	wchar_t draft[32]{};
+	ASSERT_GT(::GetWindowTextW(input, draft, 32), 0);
+	EXPECT_STREQ(L"unfinished", draft);
+	EXPECT_EQ(L"unfinished", tool.CommitMessage());
+}
+
+TEST(GitSourceControlView, PaintsBasenameBeforeTheDirectoryAndKeepsTheFullResourceIdentity)
+{
+	SourceControlService service;
+	GitScmPublisher publisher(&service, Owner());
+	auto state = RepositoryState();
+	state.changes = { Change(L"backend/shared.cpp", L'.', L'M'), Change(L"frontend/shared.cpp", L'.', L'M') };
+	ASSERT_EQ(EScmOperationStatus::Succeeded, publisher.Publish(L"C:\\repo", state));
+	CScmWorkbenchTool tool;
+	ASSERT_TRUE(tool.Create(HWND_MESSAGE));
+	tool.SetSourceControlService(&service);
+	constexpr int width = 218;
+	tool.Layout({ 0, 0, width, 600 }, 96);
+	const auto pane = tool.GetHwnd();
+	const auto list = ::GetDlgItem(pane, 1);
+	ASSERT_EQ(3, ::SendMessageW(list, LB_GETCOUNT, 0, 0));
+	std::array<RECT, 3> rows{};
+	for (std::size_t index = 0; index < rows.size(); ++index) {
+		ASSERT_NE(LB_ERR, ListBox_GetItemRect(list, index, &rows[index]));
+	}
+	std::array<wchar_t, 128> name{};
+	ASSERT_GT(ListBox_GetText(list, 1, name.data()), 0);
+	EXPECT_STREQ(L"C:\\repo\\backend\\shared.cpp", name.data());
+	ASSERT_GT(ListBox_GetText(list, 2, name.data()), 0);
+	EXPECT_STREQ(L"C:\\repo\\frontend\\shared.cpp", name.data());
+
+	rendering::CGdiBackBuffer buffer;
+	const HDC reference = ::GetDC(nullptr);
+	const bool ready = buffer.Ensure(reference, width, rows.back().bottom);
+	::ReleaseDC(nullptr, reference);
+	ASSERT_TRUE(ready);
+	for (const auto mode : { theme::ThemeMode::Dark, theme::ThemeMode::Light }) {
+		SCOPED_TRACE(static_cast<int>(mode));
+		const auto palette = theme::CThemeService::PaletteFor(mode);
+		tool.SetPalette(palette);
+		for (std::size_t index = 0; index < rows.size(); ++index) {
+			DRAWITEMSTRUCT draw{};
+			draw.CtlType = ODT_LISTBOX;
+			draw.CtlID = 1;
+			draw.itemID = static_cast<UINT>(index);
+			draw.hwndItem = list;
+			draw.hDC = buffer.Dc();
+			draw.rcItem = rows[index];
+			ASSERT_TRUE(::SendMessageW(pane, WM_DRAWITEM, 1, reinterpret_cast<LPARAM>(&draw)));
+		}
+		const auto background = palette.sideBar.ToColorRef();
+		bool filenamePainted = false;
+		bool parentsDiffer = false;
+		bool countPaintedOutsideScrollbar = false;
+		for (LONG y = 0; y < rows[1].bottom - rows[1].top; ++y) {
+			for (LONG x = 40; x < 76; ++x) {
+				const auto first = ::GetPixel(buffer.Dc(), x, rows[1].top + y);
+				EXPECT_EQ(first, ::GetPixel(buffer.Dc(), x, rows[2].top + y)) << x << ',' << y;
+				filenamePainted |= first != background;
+			}
+			for (LONG x = 101; x < 178; ++x) {
+				parentsDiffer |= ::GetPixel(buffer.Dc(), x, rows[1].top + y)
+					!= ::GetPixel(buffer.Dc(), x, rows[2].top + y);
+			}
+			for (LONG x = width - 30; x < width - 13; ++x) {
+				countPaintedOutsideScrollbar |= ::GetPixel(buffer.Dc(), x, rows[0].top + y) != background;
+			}
+		}
+		EXPECT_TRUE(filenamePainted);
+		EXPECT_TRUE(parentsDiffer);
+		EXPECT_TRUE(countPaintedOutsideScrollbar);
+	}
 }
 
 TEST(ScmViewStackLayout, TheSashStraddlesTheBoundaryAndTheGraphCannotStarveTheChangeList)

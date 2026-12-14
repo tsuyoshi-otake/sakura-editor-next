@@ -4097,6 +4097,17 @@ void CDlgFuncList::SetWindowText( const WCHAR* szTitle )
 void CDlgFuncList::SyncColor( void )
 {
 	if( IsWorkbenchMode() ){
+		// Native theme application can reset the retained controls behind
+		// the cached palette. Repair colors without rebuilding symbol text.
+		const auto tree = GetItemHwnd( IDC_TREE_FL );
+		const auto list = GetItemHwnd( IDC_LIST_FL );
+		if( (tree && (TreeView_GetBkColor(tree) != m_workbenchBackground
+			|| TreeView_GetTextColor(tree) != m_workbenchText))
+			|| (list && (ListView_GetBkColor(list) != m_workbenchBackground
+			|| ListView_GetTextBkColor(list) != m_workbenchBackground
+			|| ListView_GetTextColor(list) != m_workbenchText)) ){
+			m_workbenchAppearanceDirty = true;
+		}
 		ApplyWorkbenchAppearance();
 		return;
 	}

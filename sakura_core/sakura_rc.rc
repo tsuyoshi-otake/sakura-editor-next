@@ -2524,7 +2524,7 @@ BEGIN
     STR_WORKBENCH_DEBUG_CALL_STACK "呼び出し履歴"
     STR_WORKBENCH_DEBUG_BREAKPOINTS "ブレークポイント"
     STR_WORKBENCH_DEBUG_TOGGLE_BREAKPOINT "ブレークポイントの切り替え"
-    STR_WORKBENCH_DEBUG_NO_CONFIG ".vscode/launch.json で起動構成を指定してください。"
+    STR_WORKBENCH_DEBUG_NO_CONFIG ".vscode/launch.json に起動構成が必要です。"
     STR_WORKBENCH_DEBUG_NO_FILE "ファイルを開き、対象の行にカーソルを移動してください。"
     STR_WORKBENCH_DEBUG_NO_SESSION "デバッグ セッションなし"
     STR_WORKBENCH_DEBUG_STARTING "開始中"

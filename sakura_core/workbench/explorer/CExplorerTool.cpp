@@ -737,6 +737,7 @@ struct CExplorerTool::Impl {
 	int wheelDeltaRemainder{};
 	HTREEITEM pointerDownItem{};
 	HTREEITEM pointerHoverItem{};
+	HTREEITEM pointerActivationHoverItem{};
 	ExplorerFileActivationKind pointerActivationKind{ ExplorerFileActivationKind::Preview };
 	HTREEITEM clickNotificationItem{};
 	bool clickNotificationItemReady{};
@@ -967,9 +968,9 @@ struct CExplorerTool::Impl {
 		DrawExplorerIcon(dc, twistie, filesPaneExpanded ? L"chevron-down" : L"chevron-right", palette.text);
 		RECT title{ header.left + ScaleDip(kHeaderTitleInsetDip), header.top,
 			header.right - ScaleDip(kHeaderInsetDip), header.bottom };
-		for (const auto& bounds : headerActionRects) {
-			if (bounds.right > bounds.left) {
-				title.right = std::max(title.left, bounds.left - ScaleDip(4));
+		for (const auto& actionBounds : headerActionRects) {
+			if (actionBounds.right > actionBounds.left) {
+				title.right = std::max(title.left, actionBounds.left - ScaleDip(4));
 				break;
 			}
 		}
@@ -1077,14 +1078,51 @@ struct CExplorerTool::Impl {
 		scrollbar.Update();
 	}
 
-	[[nodiscard]] HTREEITEM HitTestFileActivationItem(POINT point) const noexcept
+	[[nodiscard]] RECT TreeRowBounds(HTREEITEM item) const noexcept
 	{
-		if (tree == nullptr) return nullptr;
+		RECT row{};
+		RECT client{};
+		if (tree == nullptr || item == nullptr || !TreeView_GetItemRect(tree, item, &row, FALSE)
+			|| !::GetClientRect(tree, &client)) return {};
+		row.left = client.left;
+		row.right = client.right;
+		return row;
+	}
+
+	void InvalidateTreeRow(HTREEITEM item) const noexcept
+	{
+		const RECT row = TreeRowBounds(item);
+		if (!::IsRectEmpty(&row)) ::InvalidateRect(tree, &row, FALSE);
+	}
+
+	[[nodiscard]] TVHITTESTINFO HitTestTree(POINT point) const noexcept
+	{
 		TVHITTESTINFO hit{};
 		hit.pt = point;
-		const auto item = TreeView_HitTest(tree, &hit);
+		if (tree != nullptr) (void)TreeView_HitTest(tree, &hit);
+		return hit;
+	}
+
+	[[nodiscard]] static HTREEITEM FileActivationItem(const TVHITTESTINFO& hit) noexcept
+	{
 		constexpr UINT kActivationFlags = TVHT_ONITEMICON | TVHT_ONITEMLABEL;
-		return item != nullptr && (hit.flags & kActivationFlags) != 0 ? item : nullptr;
+		return (hit.flags & kActivationFlags) != 0 ? hit.hItem : nullptr;
+	}
+
+	void SetTreeHoverItem(HTREEITEM item) noexcept
+	{
+		if (pointerHoverItem == item) return;
+		InvalidateTreeRow(pointerHoverItem);
+		pointerHoverItem = item;
+		InvalidateTreeRow(pointerHoverItem);
+	}
+
+	HTREEITEM UpdateTreePointerHover(POINT point) noexcept
+	{
+		const auto hit = HitTestTree(point);
+		SetTreeHoverItem(hit.hItem);
+		pointerActivationHoverItem = FileActivationItem(hit);
+		return pointerActivationHoverItem;
 	}
 
 	[[nodiscard]] HTREEITEM HitTestFileActivationAtCursor() const noexcept
@@ -1093,7 +1131,7 @@ struct CExplorerTool::Impl {
 		const DWORD position = ::GetMessagePos();
 		POINT messagePoint{ GET_X_LPARAM(position), GET_Y_LPARAM(position) };
 		if (::ScreenToClient(tree, &messagePoint)) {
-			if (const auto item = HitTestFileActivationItem(messagePoint); item != nullptr) return item;
+			if (const auto item = FileActivationItem(HitTestTree(messagePoint)); item != nullptr) return item;
 		}
 		// NM_CLICK is sent synchronously from the TreeView's pointer handling, but
 		// synthetic input and some capture transitions can leave GetMessagePos on
@@ -1101,7 +1139,7 @@ struct CExplorerTool::Impl {
 		// this route is mouse-only and still requires an icon/label hit.
 		POINT cursorPoint{};
 		if (!::GetCursorPos(&cursorPoint) || !::ScreenToClient(tree, &cursorPoint)) return nullptr;
-		return HitTestFileActivationItem(cursorPoint);
+		return FileActivationItem(HitTestTree(cursorPoint));
 	}
 
 	[[nodiscard]] HTREEITEM ResolveClickNotificationItem() noexcept
@@ -1113,7 +1151,7 @@ struct CExplorerTool::Impl {
 			return item;
 		}
 		if (const auto item = HitTestFileActivationAtCursor(); item != nullptr) return item;
-		return pointerHoverItem;
+		return pointerActivationHoverItem;
 	}
 
 	void QueueFileActivation(HTREEITEM item, ExplorerFileActivationKind kind, bool allowMore = true)
@@ -1200,7 +1238,7 @@ struct CExplorerTool::Impl {
 	}
 
 	/*!
-		Keeps a folder row's rename box over the label PaintDirectoryRow drew.
+		Keeps a folder row's rename box over the label PaintTreeRow drew.
 		The control places its label edit at the item's text rectangle, which
 		still starts after the icon slot a folder row does not paint (#205).
 		Without this the hand-drawn name stays visible to the left of the box
@@ -1259,31 +1297,23 @@ struct CExplorerTool::Impl {
 		HTREEITEM releasedItem = nullptr;
 		HTREEITEM pressedItem = nullptr;
 		if (impl != nullptr) {
+			const POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 			if (message == WM_MOUSEMOVE) {
-				const auto hovered = impl->HitTestFileActivationItem(
-					POINT{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
-				if (impl->pointerHoverItem != hovered) {
-					impl->pointerHoverItem = hovered;
-					::InvalidateRect(hwnd, nullptr, FALSE);
-				}
+				impl->UpdateTreePointerHover(point);
 				if (!impl->trackingTreeMouseLeave) {
 					TRACKMOUSEEVENT tracking{ sizeof(tracking), TME_LEAVE, hwnd, 0 };
 					impl->trackingTreeMouseLeave = ::TrackMouseEvent(&tracking) != FALSE;
 				}
 			} else if (message == WM_LBUTTONDOWN || message == WM_LBUTTONDBLCLK) {
-				impl->pointerDownItem = impl->HitTestFileActivationItem(
-					POINT{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
-				impl->pointerHoverItem = impl->pointerDownItem;
+				impl->pointerDownItem = impl->UpdateTreePointerHover(point);
 				impl->pointerActivationKind = message == WM_LBUTTONDBLCLK
 					? ExplorerFileActivationKind::Pinned : ExplorerFileActivationKind::Preview;
 				impl->clickNotificationItemReady = false;
 				impl->clickNotificationItem = nullptr;
 			} else if (message == WM_LBUTTONUP) {
 				pressedItem = impl->pointerDownItem;
-				releasedItem = impl->HitTestFileActivationItem(
-					POINT{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) });
+				releasedItem = impl->UpdateTreePointerHover(point);
 				impl->pointerDownItem = nullptr;
-				impl->pointerHoverItem = releasedItem;
 				impl->clickNotificationItem = pressedItem != nullptr && pressedItem == releasedItem
 					? releasedItem : nullptr;
 				impl->clickNotificationItemReady = true;
@@ -1296,10 +1326,8 @@ struct CExplorerTool::Impl {
 				impl->clickNotificationItemReady = false;
 			} else if (message == WM_MOUSELEAVE) {
 				impl->trackingTreeMouseLeave = false;
-				if (impl->pointerHoverItem != nullptr) {
-					impl->pointerHoverItem = nullptr;
-					::InvalidateRect(hwnd, nullptr, FALSE);
-				}
+				impl->pointerActivationHoverItem = nullptr;
+				impl->SetTreeHoverItem(nullptr);
 			}
 		}
 		const LRESULT result = ::DefSubclassProc(hwnd, message, wParam, lParam);
@@ -1331,7 +1359,7 @@ struct CExplorerTool::Impl {
 			|| message == TVM_SELECTITEM || message == TVM_EXPAND || message == TVM_DELETEITEM
 			|| message == TVM_INSERTITEMW || message == WM_SETFOCUS || message == WM_KILLFOCUS)) {
 			impl->UpdateOverlayScrollbar();
-			if (message == WM_SETFOCUS || message == WM_KILLFOCUS) ::InvalidateRect(hwnd, nullptr, FALSE);
+			if (message == WM_SETFOCUS || message == WM_KILLFOCUS) impl->InvalidateTreeRow(TreeView_GetSelection(hwnd));
 		}
 		return result;
 	}
@@ -1632,7 +1660,7 @@ struct CExplorerTool::Impl {
 	}
 
 	//! Moves a folder row's rename box left by the icon slot the row does not
-	//! paint, so it covers the hand-drawn label (see PaintDirectoryRow). The
+	//! paint, so it covers the hand-drawn label (see PaintTreeRow). The
 	//! subclass shifts the move made here and every later one the control makes.
 	void AlignDirectoryLabelEdit(HWND edit) const
 	{
@@ -1904,19 +1932,11 @@ struct CExplorerTool::Impl {
 		is not. Both are composited over the row's own fill, since `iconlabel.css`
 		draws them at an opacity GDI cannot carry in a text color.
 	*/
-	void PaintNodeBadge(HDC dc, const Node& node,
-		const decorations::ResolvedFileDecoration& decoration, COLORREF rowBackground) const
+	void PaintNodeBadge(HDC dc,
+		const decorations::ResolvedFileDecoration& decoration, const RECT& row, const RECT& label,
+		COLORREF rowBackground, COLORREF rowForeground) const
 	{
-		if (dc == nullptr || tree == nullptr || node.item == nullptr) return;
 		if (!decorationOptions.badges) return;
-		const COLORREF base = decorationOptions.colors
-				&& decoration.color != decorations::EFileDecorationColor::None
-			? palette.decorationColors[static_cast<std::size_t>(decoration.color)]
-			: palette.text;
-		RECT row{};
-		if (!TreeView_GetItemRect(tree, node.item, &row, FALSE)) return;
-		RECT label{};
-		if (!TreeView_GetItemRect(tree, node.item, &label, TRUE)) return;
 		if (decoration.containsChildren) {
 			const int side = ScaleDip(kDecorationBubbleSideDip);
 			const int right = static_cast<int>(row.right) - ScaleDip(kDecorationBubbleRightInsetDip);
@@ -1925,7 +1945,7 @@ struct CExplorerTool::Impl {
 			if (right - side <= label.right) return;
 			const RECT bubble{ right - side, top, right, top + side };
 			DrawExplorerIcon(dc, bubble, L"circle-filled",
-				BlendColor(base, rowBackground, kDecorationBubbleOpacity));
+				BlendColor(rowForeground, rowBackground, kDecorationBubbleOpacity));
 			return;
 		}
 		if (decoration.badge.empty()) return;
@@ -1940,7 +1960,7 @@ struct CExplorerTool::Impl {
 		if (box.right > box.left) {
 			const int previousMode = ::SetBkMode(dc, TRANSPARENT);
 			const COLORREF previousColor = ::SetTextColor(dc,
-				BlendColor(base, rowBackground, kDecorationBadgeOpacity));
+				BlendColor(rowForeground, rowBackground, kDecorationBadgeOpacity));
 			::DrawTextW(dc, decoration.badge.c_str(), static_cast<int>(decoration.badge.size()), &box,
 				DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 			::SetTextColor(dc, previousColor);
@@ -1965,123 +1985,102 @@ struct CExplorerTool::Impl {
 		return ::CreateFontIndirectW(&description);
 	}
 
-	//! The fill the row actually shows, which is what a translucent badge sits on.
-	[[nodiscard]] COLORREF RowBackground(bool selected, bool hovered) const noexcept
+	void PaintNodeIcon(HDC dc, const Node& node, const RECT& label,
+		COLORREF labelColor, COLORREF glyphColor) const
 	{
-		if (selected) return ::GetFocus() == tree ? palette.focus : palette.inactiveSelection;
-		return hovered ? palette.hover : palette.background;
-	}
-
-	void PaintNodeIcon(HDC dc, const Node& node) const
-	{
-		if (dc == nullptr || tree == nullptr || node.item == nullptr) return;
-		RECT label{};
-		if (!TreeView_GetItemRect(tree, node.item, &label, TRUE)) return;
 		const int side = IconSizeForDpi(dpi);
 		const int top = static_cast<int>(label.top) +
 			std::max(0, (static_cast<int>(label.bottom - label.top) - side) / 2);
 		const RECT box{ std::max(0, static_cast<int>(label.left) - side - ScaleDip(2)), top,
 			std::max(0, static_cast<int>(label.left) - ScaleDip(2)), top + side };
 		if (icons::CSetiFont::Instance().IsAvailable()) {
-			// The bundled `vs-seti` theme, which is what VS Code selects by default.
-			// It contributes no folder association at all, so a directory row draws
-			// its twistie and its name and no glyph, exactly as upstream does.
-			// The `light` section belongs to ColorThemeKind.Light alone, which is a
-			// property of the active color theme rather than of this palette, so it
-			// is read from the theme service the way the syntax overlay is.
-			const auto icon = icons::seti::ResolveSetiFileIcon(node.name, node.isDirectory,
+			// The Seti `light` section belongs to ColorThemeKind.Light alone.
+			const auto icon = icons::seti::ResolveSetiFileIcon(node.name, false,
 				theme::CThemeService::IsActiveColorThemeLightKind()
 					? icons::seti::EIconVariant::Light
 					: icons::seti::EIconVariant::Dark);
 			if (!icon) return;
 			DrawSetiIcon(dc, box, icon->character,
 				icon->color == icons::seti::kInheritColor
-					? palette.text
+					? labelColor
 					: ColorRefFromThemeRgb(icon->color));
 			return;
 		}
 		// seti.ttf could not be registered. Its code points mean nothing in another
 		// face, so fall back to the first-party Codicon table instead of drawing
 		// unrelated glyphs.
-		const bool expanded = (TreeView_GetItemState(tree, node.item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
 		const std::wstring_view iconId = ResolveExplorerFileIconCodicon(
-			node.name, node.isDirectory, expanded, node.isWorkspaceRoot);
-		DrawExplorerIcon(dc, box, iconId, palette.text);
+			node.name, false, false, false);
+		DrawExplorerIcon(dc, box, iconId, glyphColor);
 	}
 
 	/*!
-		@brief Draws a folder row without the icon slot the control reserves for it
+		@brief Draws the Explorer row over the native TreeView's item geometry.
 
 		VS Code's default `vs-seti` icon theme contributes no folder association, so
 		upstream leaves `hasFolderIcons` false and a folder row is its twistie and its
 		name with nothing in between. A native TreeView cannot express that through the
 		item model: it reserves the image-list width for every item, and `I_IMAGENONE`
 		does not opt one item out. Reclaiming the slot therefore requires drawing the
-		row by hand under `CDRF_SKIPDEFAULT`, which is what this does.
-
-		Only folder rows take this path. A file row's label already sits exactly one
-		icon width right of its twistie, which is where upstream puts it too, so it
-		keeps the control's own drawing. A file row also has no twistie, so the chevron
-		drawn here is the only disclosure glyph in the view and no row is left without
-		one; `CDRF_SKIPDEFAULT` suppresses the control's button glyph, not its
-		button hit region, so expanding by clicking the chevron is unaffected.
-
-		The label is placed at the reserved slot's left edge rather than being nudged
-		in post-paint over text the control already drew, and the highlight keeps the
-		control's own width so a selected folder and a selected file still match.
+		row under `CDRF_SKIPDEFAULT`. The same path draws file rows so all list states
+		fill the full width without any native label fill drawn over it. TreeView
+		continues to own selection, disclosure hit testing, and label editing.
 	*/
-	[[nodiscard]] bool PaintDirectoryRow(HDC dc, const Node& node, bool selected, bool hovered) const
+	[[nodiscard]] bool PaintTreeRow(HDC dc, const Node& node) const
 	{
 		if (dc == nullptr || tree == nullptr || node.item == nullptr) return false;
 		RECT text{};
-		RECT row{};
 		if (!TreeView_GetItemRect(tree, node.item, &text, TRUE)) return false;
-		if (!TreeView_GetItemRect(tree, node.item, &row, FALSE)) return false;
-		const int side = IconSizeForDpi(dpi);
-		const int labelLeft = std::max(0, static_cast<int>(text.left) - side);
-		const bool focused = ::GetFocus() == tree;
+		const RECT row = TreeRowBounds(node.item);
+		if (::IsRectEmpty(&row)) return false;
+		if (node.isDirectory) {
+			const int side = IconSizeForDpi(dpi);
+			text.left = std::max(0L, text.left - side);
+			text.right = std::max(text.left, text.right - side);
+		}
+		const auto state = TreeView_GetItemState(tree, node.item, TVIS_SELECTED | TVIS_EXPANDED);
+		const bool selected = (state & TVIS_SELECTED) != 0;
+		const bool activeSelection = selected && ::GetFocus() == tree;
 		const COLORREF background = selected
-			? (focused ? palette.focus : palette.inactiveSelection)
-			: (hovered ? palette.hover : palette.background);
-		// `iconlabel.css` gives a focused list's selected row `color: inherit
-		// !important`, so a decoration never repaints the label there; everywhere
-		// else the decoration's color wins over the view's text color.
+			? (activeSelection ? palette.focus : palette.inactiveSelection)
+			: (pointerHoverItem == node.item ? palette.hover : palette.background);
+		const COLORREF glyph = activeSelection ? palette.selectionText : palette.text;
+		// `iconlabel.css` makes the selected label and its decoration inherit the
+		// active selection foreground while the list has keyboard focus.
 		const auto decoration = DecorationFor(node);
-		const auto decorated = DecorationTextColor(decoration);
-		const COLORREF foreground = selected && focused
-			? palette.selectionText
-			: (decorated ? *decorated : palette.text);
-		if (const HBRUSH brush = ::CreateSolidBrush(palette.background); brush != nullptr) {
+		const COLORREF foreground = activeSelection
+			? palette.selectionText : DecorationTextColor(decoration).value_or(palette.text);
+		if (const HBRUSH brush = ::CreateSolidBrush(background); brush != nullptr) {
 			::FillRect(dc, &row, brush);
 			::DeleteObject(brush);
 		}
-		if (background != palette.background) {
-			const RECT fill{ labelLeft, row.top,
-				labelLeft + static_cast<int>(text.right - text.left), row.bottom };
-			if (const HBRUSH brush = ::CreateSolidBrush(background); brush != nullptr) {
-				::FillRect(dc, &fill, brush);
+		const auto outline = activeSelection ? palette.selectionOutline : palette.inactiveSelectionOutline;
+		if (selected && outline) {
+			if (const HBRUSH brush = ::CreateSolidBrush(*outline); brush != nullptr) {
+				::FrameRect(dc, &row, brush);
 				::DeleteObject(brush);
 			}
 		}
-		const bool expanded = (TreeView_GetItemState(tree, node.item, TVIS_EXPANDED) & TVIS_EXPANDED) != 0;
-		const int chevron = ScaleDip(12);
-		const int chevronTop = static_cast<int>(row.top)
-			+ std::max(0, static_cast<int>(row.bottom - row.top) - chevron) / 2;
-		// The glyph sits back from the label by upstream's own twistie whitespace:
-		// `.monaco-tl-twistie` is a 16-DIP box holding a chevron that inks about
-		// two thirds of it, so the name never touches the glyph that discloses it.
-		const int gap = ScaleDip(4);
-		const RECT twistie{ std::max(0, labelLeft - chevron - gap), chevronTop,
-			std::max(0, labelLeft - gap), chevronTop + chevron };
-		DrawExplorerIcon(dc, twistie, expanded ? L"chevron-down" : L"chevron-right", foreground);
-		RECT label{ labelLeft, row.top, std::max(labelLeft, static_cast<int>(row.right)), row.bottom };
+		if (node.isDirectory) {
+			const bool expanded = (state & TVIS_EXPANDED) != 0;
+			const int chevron = ScaleDip(12);
+			const LONG top = row.top + std::max(0L, row.bottom - row.top - chevron) / 2;
+			// Keep upstream's whitespace between the chevron ink and the label.
+			const int gap = ScaleDip(4);
+			const RECT twistie{ std::max(0L, text.left - chevron - gap), top,
+				std::max(0L, text.left - gap), top + chevron };
+			DrawExplorerIcon(dc, twistie, expanded ? L"chevron-down" : L"chevron-right", glyph);
+		} else {
+			PaintNodeIcon(dc, node, text, foreground, glyph);
+		}
+		RECT label{ text.left, row.top, std::max(text.left, row.right), row.bottom };
 		const int previousBackgroundMode = ::SetBkMode(dc, TRANSPARENT);
 		const COLORREF previousTextColor = ::SetTextColor(dc, foreground);
 		::DrawTextW(dc, node.name.c_str(), static_cast<int>(node.name.size()), &label,
 			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 		::SetTextColor(dc, previousTextColor);
 		::SetBkMode(dc, previousBackgroundMode);
-		if (decoration) PaintNodeBadge(dc, node, *decoration, background);
+		if (decoration) PaintNodeBadge(dc, *decoration, row, text, background, foreground);
 		return true;
 	}
 
@@ -2979,7 +2978,7 @@ struct CExplorerTool::Impl {
 		::KillTimer(window, kRefreshTimer);
 		pendingMoreNodeId = 0;
 		pendingActivationPath.clear();
-		pointerDownItem = pointerHoverItem = clickNotificationItem = nullptr;
+		pointerDownItem = pointerHoverItem = pointerActivationHoverItem = clickNotificationItem = nullptr;
 		clickNotificationItemReady = false;
 		if (headerClickArmed && ::GetCapture() == window) (void)::ReleaseCapture();
 		headerClickArmed = false;
@@ -3369,6 +3368,7 @@ void CExplorerTool::SetPalette(ExplorerPalette palette)
 		TreeView_SetTextColor(m_impl->tree, palette.text);
 	}
 	m_impl->RebuildIconImages();
+	if (m_impl->tree != nullptr) ::InvalidateRect(m_impl->tree, nullptr, FALSE);
 	if (m_impl->window != nullptr) ::InvalidateRect(m_impl->window, nullptr, FALSE);
 	m_impl->UpdateOverlayScrollbar();
 }
@@ -3664,6 +3664,8 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 		}
 		if (notification->code == TVN_SELCHANGEDW) {
 			const auto* changed = reinterpret_cast<const NMTREEVIEWW*>(lParam);
+			impl.InvalidateTreeRow(changed->itemOld.hItem);
+			impl.InvalidateTreeRow(changed->itemNew.hItem);
 			if (impl.remoteTree && changed->action != TVC_UNKNOWN) impl.remoteTree->RequestSelection({});
 			if (changed->action == TVC_BYKEYBOARD) {
 				impl.QueueFileActivation(changed->itemNew.hItem, ExplorerFileActivationKind::Preview, false);
@@ -3682,48 +3684,12 @@ LRESULT CALLBACK CExplorerTool::WindowProc(HWND window, UINT message, WPARAM wPa
 			return 0;
 		}
 		if (notification->code == NM_CUSTOMDRAW) {
-			auto* draw = reinterpret_cast<NMTVCUSTOMDRAW*>(lParam);
+			const auto* draw = reinterpret_cast<const NMTVCUSTOMDRAW*>(lParam);
 			if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
 			if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
-				const auto item = reinterpret_cast<HTREEITEM>(draw->nmcd.dwItemSpec);
-				const bool selected = (draw->nmcd.uItemState & CDIS_SELECTED) != 0;
-				const bool hovered = !selected && impl.pointerHoverItem == item;
-				// A folder row draws itself so its label can reclaim the icon slot the
-				// control reserves but the Seti theme never fills; see PaintDirectoryRow.
-				if (auto* directory = impl.FindNodeByItem(item);
-					directory != nullptr && directory->isDirectory
-					&& impl.PaintDirectoryRow(draw->nmcd.hdc, *directory, selected, hovered)) {
+				const auto* node = impl.FindNode(static_cast<std::uint64_t>(draw->nmcd.lItemlParam));
+				if (node != nullptr && impl.PaintTreeRow(draw->nmcd.hdc, *node)) {
 					return CDRF_SKIPDEFAULT;
-				}
-				auto* const node = impl.FindNodeByItem(item);
-				const auto decoration = node == nullptr
-					? std::nullopt : impl.DecorationFor(*node);
-				const auto decorated = impl.DecorationTextColor(decoration);
-				const bool focused = ::GetFocus() == impl.tree;
-				if (selected) {
-					draw->clrText = focused ? impl.palette.selectionText : impl.palette.text;
-					draw->clrTextBk = focused ? impl.palette.focus : impl.palette.inactiveSelection;
-				} else if (hovered) {
-					draw->clrText = impl.palette.text;
-					draw->clrTextBk = impl.palette.hover;
-				}
-				// A focused list's selected row keeps `color: inherit !important`;
-				// every other row takes the decoration's color.
-				if (decorated && !(selected && focused)) draw->clrText = *decorated;
-				return CDRF_NOTIFYPOSTPAINT
-					| (selected || hovered || decorated ? CDRF_NEWFONT : 0);
-			}
-			if (draw->nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT) {
-				const auto item = reinterpret_cast<HTREEITEM>(draw->nmcd.dwItemSpec);
-				if (auto* node = impl.FindNodeByItem(item); node != nullptr) {
-					impl.PaintNodeIcon(draw->nmcd.hdc, *node);
-					// The control drew this row, so the badge follows it rather than
-					// being drawn into a fill the control is about to overwrite.
-					if (const auto decoration = impl.DecorationFor(*node); decoration) {
-						const bool selected = (draw->nmcd.uItemState & CDIS_SELECTED) != 0;
-						impl.PaintNodeBadge(draw->nmcd.hdc, *node, *decoration,
-							impl.RowBackground(selected, !selected && impl.pointerHoverItem == item));
-					}
 				}
 				return CDRF_DODEFAULT;
 			}

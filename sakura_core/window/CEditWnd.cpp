@@ -3282,7 +3282,7 @@ bool CEditWnd::InitializeWorkbench()
 		} catch (const std::exception&) {
 			source.configurations.clear();
 		}
-		if (source.configurations.empty()) source.diagnostic = LocalizedWorkbenchString(STR_WORKBENCH_DEBUG_FOLDER);
+		if (source.workspaceFolder.empty()) source.diagnostic = LocalizedWorkbenchString(STR_WORKBENCH_DEBUG_FOLDER);
 		return source;
 	});
 	m_runAndDebug->SetOpenLocation([this](std::wstring_view path, int line) {

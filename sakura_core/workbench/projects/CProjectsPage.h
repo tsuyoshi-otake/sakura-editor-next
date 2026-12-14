@@ -152,6 +152,11 @@ struct ProjectsPageOptions final {
 [[nodiscard]] std::unique_ptr<viewcontainer::IViewContainerPage>
 CreateProjectsPage(HWND parkingParent, ProjectsPageOptions options) noexcept;
 
+//! A Sessions row already belongs to the active folder. Paint its title
+//! without an exact "[folder] " prefix when a nonempty title follows it.
+[[nodiscard]] std::wstring_view SessionTitleForDisplay(
+	std::wstring_view title, std::wstring_view folder) noexcept;
+
 struct ProjectsRowTextSplit final {
 	int labelWidth{};
 	int trailingWidth{};

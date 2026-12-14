@@ -45,6 +45,16 @@
   belongs to an extension-details editor and must not be rendered as an inline
   card in the list. Until that editor exists, rows remain non-activating rather
   than opening an unrelated or fabricated surface.
+- The View composes the visible rows, diagnostics and actions together into a
+  single GDI viewport buffer. Native `BUTTON` children retain input, focus and
+  accessible labels. Their erase, print and owner-draw messages never publish
+  pixels directly. A refresh derives the row text and action controls from one
+  management snapshot. Resize and scroll update geometry and paint only the
+  visible rows, without reading the service or remeasuring action labels.
+- Keep the compact three-line row. Name and description use the full details
+  width. The footer keeps status before publisher and version as width shrinks.
+  Install uses the primary button palette. The directly exposed SENP management
+  actions use sidebar foreground, a list hover background and a focus outline.
 - Overflow uses the shared workbench overlay scrollbar over the View body. Do
   not restore a native `WS_VSCROLL` gutter.
 - File-picker and drag-and-drop installation are two projections of the same
@@ -82,4 +92,5 @@ Unlike VS Code's product-owned built-in extensions, SENP uses `builtIn` only for
 the embedded source and integrity trust class. Sakura Editor NEXT intentionally
 allows a user to uninstall a SENP built-in from the active profile. The embedded
 package remains in the executable so the same catalog row can reinstall it
-without a marketplace or network connection.
+without a marketplace or network connection. SENP exposes the supported actions
+directly on the row. VS Code groups installed-extension actions behind Manage.

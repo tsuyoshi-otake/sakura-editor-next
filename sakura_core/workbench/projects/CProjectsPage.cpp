@@ -2232,14 +2232,14 @@ private:
 
 	//! Draws the label and the right-aligned trailing text in the widths
 	//! SplitProjectsRowText gives them, then the focus outline.
-	void EndRow(const DRAWITEMSTRUCT& item, RECT labelRect, const std::wstring& label,
+	void EndRow(const DRAWITEMSTRUCT& item, RECT labelRect, const std::wstring_view label,
 		const std::wstring& trailing, const RowColors colors) noexcept
 	{
 		if (!trailing.empty()) {
 			SIZE trailingSize{}, labelSize{};
 			(void)::GetTextExtentPoint32W(item.hDC, trailing.c_str(),
 				static_cast<int>(trailing.size()), &trailingSize);
-			(void)::GetTextExtentPoint32W(item.hDC, label.c_str(),
+			(void)::GetTextExtentPoint32W(item.hDC, label.data(),
 				static_cast<int>(label.size()), &labelSize);
 			const auto split = SplitProjectsRowText(labelRect.right - labelRect.left,
 				labelSize.cx, trailingSize.cx, ScaleDip(kColumnGapDip, m_dpi));
@@ -2253,7 +2253,7 @@ private:
 			labelRect.right = labelRect.left + split.labelWidth;
 		}
 		(void)::SetTextColor(item.hDC, colors.primary);
-		::DrawTextW(item.hDC, label.c_str(), static_cast<int>(label.size()), &labelRect,
+		::DrawTextW(item.hDC, label.data(), static_cast<int>(label.size()), &labelRect,
 			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
 		if ((item.itemState & ODS_FOCUS) != 0) {
 			::SetDCBrushColor(item.hDC, m_palette.listFocusAndSelectionOutline.ToColorRef());
@@ -2377,7 +2377,7 @@ private:
 		} catch (...) {
 			trailing.clear();
 		}
-		EndRow(item, labelRect, row.label, trailing, colors);
+		EndRow(item, labelRect, SessionTitleForDisplay(row.label, m_sessionsFolder), trailing, colors);
 		if (savedDc != 0) ::RestoreDC(item.hDC, savedDc);
 		return true;
 	}
@@ -2517,6 +2517,21 @@ private:
 };
 
 } // namespace
+
+std::wstring_view SessionTitleForDisplay(const std::wstring_view title, std::wstring_view folder) noexcept
+{
+	const auto folderEnd = folder.find_last_not_of(L"/\\");
+	if (folderEnd == std::wstring_view::npos) return title;
+	folder = folder.substr(0, folderEnd + 1);
+	const auto separator = folder.find_last_of(L"/\\");
+	if (separator != std::wstring_view::npos) folder.remove_prefix(separator + 1);
+	if (folder.ends_with(L':') || title.size() <= folder.size() + 3 || title.front() != L'['
+		|| title.substr(1, folder.size()) != folder || title[folder.size() + 1] != L']'
+		|| title[folder.size() + 2] != L' ') return title;
+	const auto suffix = title.substr(folder.size() + 3);
+	const auto first = suffix.find_first_not_of(L" \t");
+	return first == std::wstring_view::npos ? title : suffix.substr(first);
+}
 
 std::unique_ptr<viewcontainer::IViewContainerPage> CreateProjectsPage(
 	HWND parkingParent, ProjectsPageOptions options) noexcept

@@ -46,6 +46,7 @@
 #include <ranges>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -80,6 +81,7 @@ constexpr int kRowInsetDip = viewcontainer::kViewPaneRowInsetDip;
 //! `.scm-provider > .icon`, which is `$(repo)` for a provider with no `iconPath`.
 constexpr int kRepositoryIconDip = viewcontainer::kViewPaneIconDip;
 constexpr int kRepositoryIconGapDip = 6;
+constexpr int kRepositoryActionInsetDip = 3;
 //! Padding inside one toolbar button, on each side of its rendered label.
 constexpr int kActionInsetDip = 6;
 //! `scm.inputMinLineCount` and `scm.inputMaxLineCount` at upstream's registered
@@ -133,18 +135,72 @@ constexpr int kGraphControlId = 4;
 //! They are literals here because the theme palette publishes no graph tokens
 //! yet; when it does, they must come from it rather than being re-tuned here.
 //!
-constexpr COLORREF kGraphLaneColors[kScmGraphColorCount] = {
-	RGB(0xFF, 0xB0, 0x00), RGB(0xDC, 0x26, 0x7F), RGB(0x99, 0x4F, 0x00),
-	RGB(0x40, 0xB0, 0xA6), RGB(0xB6, 0x6D, 0xFF),
+constexpr std::array<theme::ThemeColor, kScmGraphColorCount> kGraphLaneColors = {
+	theme::ThemeColor{ 0xFF, 0xB0, 0x00 }, { 0xDC, 0x26, 0x7F }, { 0x99, 0x4F, 0x00 },
+	{ 0x40, 0xB0, 0xA6 }, { 0xB6, 0x6D, 0xFF },
 };
 
-//! The history graph is painted into a GDI list box, but its node circles are
-//! vector shapes in VS Code's SVG. A DC render target gives those small shapes
-//! per-primitive antialiasing without changing the list's text or lane paths.
-//! The target is kept per SCM tool and rebound to the current row on every paint.
-class GraphNodePainter final {
+double RelativeLuminance(theme::ThemeColor color)
+{
+	static const auto channelLuminance = [] {
+		std::array<double, 256> values{};
+		for (std::size_t index = 0; index < values.size(); ++index) {
+			const double channel = static_cast<double>(index) / 255.0;
+			values[index] = channel <= 0.04045 ? channel / 12.92 : std::pow((channel + 0.055) / 1.055, 2.4);
+		}
+		return values;
+	}();
+	return 0.2126 * channelLuminance[color.red] + 0.7152 * channelLuminance[color.green]
+		+ 0.0722 * channelLuminance[color.blue];
+}
+
+//! Keep the theme hue wherever it already has sufficient contrast. When the
+//! painted surface obscures a lane or status, blend the minimum number of
+//! 1/8 steps toward the more legible end of the luminance scale.
+theme::ThemeColor ReadableScmColor(theme::ThemeColor ink, theme::ThemeColor surface, double minimumRatio)
+{
+	const double surfaceLuminance = RelativeLuminance(surface) + 0.05;
+	const bool preferBlack = surfaceLuminance * surfaceLuminance >= 0.05 * 1.05;
+	const theme::ThemeColor target = preferBlack ? theme::ThemeColor{} : theme::ThemeColor{ 255, 255, 255 };
+	for (int alpha = 255; alpha > 0; alpha -= 32) {
+		ink.alpha = static_cast<std::uint8_t>(alpha);
+		const auto candidate = theme::CompositeThemeColor(ink, target);
+		const double luminance = RelativeLuminance(candidate) + 0.05;
+		if (std::max(luminance, surfaceLuminance) >= minimumRatio * std::min(luminance, surfaceLuminance)) {
+			return candidate;
+		}
+	}
+	return target;
+}
+
+COLORREF ScmDescriptionColor(const theme::ThemePalette& palette, theme::ThemeColor surface, bool selected)
+{
+	auto ink = selected ? palette.listActiveSelectionForeground : palette.descriptionText;
+	if (selected || ink == palette.primaryText) {
+		ink.alpha = 0xB3;
+		ink = theme::CompositeThemeColor(ink, surface);
+	}
+	return ReadableScmColor(ink, surface, 4.5).ToColorRef();
+}
+
+void PaintScmBadge(HDC dc, const RECT& bounds, COLORREF color)
+{
+	const auto brush = ::CreateSolidBrush(color);
+	if (!brush) return;
+	const auto oldBrush = ::SelectObject(dc, brush);
+	const auto oldPen = ::SelectObject(dc, ::GetStockObject(NULL_PEN));
+	const LONG diameter = bounds.bottom - bounds.top;
+	::RoundRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom, diameter, diameter);
+	::SelectObject(dc, oldPen);
+	::SelectObject(dc, oldBrush);
+	::DeleteObject(brush);
+}
+
+//! The graph's circles and badges use the same Direct2D target for antialiased
+//! edges while GDI still owns the text and graph paths.
+class GraphShapePainter final {
 public:
-	[[nodiscard]] bool Paint(HDC dc, const RECT& clip, LONG circleX, LONG middle,
+	[[nodiscard]] bool PaintNode(HDC dc, const RECT& clip, LONG circleX, LONG middle,
 		int outerRadius, int strokeWidth, int innerRadius, int innerMergeRadius,
 		int headInnerStrokeWidth, bool isHead, bool isMerge, COLORREF circleColor,
 		COLORREF background) noexcept
@@ -201,6 +257,29 @@ public:
 		}
 		::RestoreDC(dc, saved);
 		return drawn;
+	}
+	[[nodiscard]] bool PaintBadge(HDC dc, const RECT& clip, COLORREF color) noexcept
+	{
+		if (dc == nullptr || ::IsRectEmpty(&clip) || !EnsureTarget()) return false;
+		const int saved = ::SaveDC(dc);
+		if (saved == 0) return false;
+		::GdiFlush();
+		HRESULT result = m_target->BindDC(dc, &clip);
+		Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> fill;
+		if (SUCCEEDED(result)) result = m_target->CreateSolidColorBrush(ToColor(color), &fill);
+		if (SUCCEEDED(result)) {
+			const auto width = static_cast<float>(clip.right - clip.left);
+			const auto height = static_cast<float>(clip.bottom - clip.top);
+			const float radius = std::min(width, height) / 2.0F;
+			const auto badge = D2D1::RoundedRect(D2D1::RectF(0.0F, 0.0F, width, height), radius, radius);
+			m_target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+			m_target->BeginDraw();
+			m_target->FillRoundedRectangle(badge, fill.Get());
+			result = m_target->EndDraw();
+		}
+		if (result == D2DERR_RECREATE_TARGET) m_target.Reset();
+		::RestoreDC(dc, saved);
+		return SUCCEEDED(result);
 	}
 
 private:
@@ -363,6 +442,7 @@ enum class EBandSegment : std::uint8_t {
 struct BandSegment final {
 	EBandSegment kind{ EBandSegment::Name };
 	RECT rect{};
+	int horizontalPadding{};
 	//! Rendered label runs. Only an action has them: the name is not parsed for
 	//! `$(name)`, exactly as upstream's `supportIcons: false` label is not.
 	std::vector<icons::SLabelRun> runs;
@@ -709,8 +789,11 @@ void WorkerMain(std::shared_ptr<SharedState> shared)
 //! list keeps the published order; only a resource carries a command or a path.
 struct ScmRow final {
 	bool header{};
+	//! Full display path remains the native list label. The painted file name
+	//! and parent description are separate so truncation cannot hide the name.
 	std::wstring label;
-	std::wstring text;
+	std::wstring filename;
+	std::wstring directory;
 	std::wstring windowsPath;
 	std::wstring remotePath;
 	bool untracked{};
@@ -720,6 +803,7 @@ struct ScmRow final {
 	std::wstring tooltip;
 	std::string groupKey;
 	wchar_t statusLetter{};
+	decorations::EFileDecorationColor statusColor{ decorations::EFileDecorationColor::None };
 	std::size_t resourceCount{};
 	bool faded{};
 	bool strikeThrough{};
@@ -879,7 +963,7 @@ struct CScmWorkbenchTool::Impl {
 	//! with separate scroll positions.
 	HWND graphList{};
 	controls::COverlayScrollbar graphScrollbar;
-	GraphNodePainter graphNodePainter;
+	GraphShapePainter graphShapePainter;
 	std::vector<GitHistoryItem> history;
 	//! `toISCMHistoryItemViewModelArray`'s output, one entry per `history` entry.
 	std::vector<ScmGraphRow> graphRows;
@@ -905,6 +989,7 @@ struct CScmWorkbenchTool::Impl {
 	int sashDragOriginY{};
 	int sashDragOriginDip{};
 	std::vector<BandSegment> bandSegments;
+	std::vector<GitMenuItem> bandOverflowActions;
 	RECT bandCountRect{};
 	HWND tooltip{};
 	//! Held for as long as the tooltip may read the pointer we hand it back.
@@ -1293,7 +1378,7 @@ struct CScmWorkbenchTool::Impl {
 		if (action == LinuxAction::Commit) {
 			if (!HasStagedChanges()) return RemoteMessage(RemoteText("GitRemoteNoStaged", L"Stage changes before committing."));
 			if (view->commit.find_first_not_of(L" \t\r\n") == view->commit.npos) {
-				if (input) ::SetFocus(input);
+				if (input && ::IsWindowVisible(input)) ::SetFocus(input);
 				return RemoteMessage(RemoteText("GitRemoteMessage", L"Enter a commit message for Linux Git."));
 			}
 			request->text = view->commit;
@@ -1338,11 +1423,11 @@ struct CScmWorkbenchTool::Impl {
 		SubmitRemoteCommand(view, request, std::move(detail));
 	}
 
-	void ShowRemoteMenu(POINT screen, const ScmRow* row = nullptr)
+	void ShowRemoteMenu(POINT screen, const ScmRow* row = nullptr, bool includeToolbar = false)
 	{
 		const auto view = remoteView;
 		if (!view || RemoteBusy() || statusRequest || diffRequest) return;
-		std::vector<GitMenuItem> items;
+		std::vector<GitMenuItem> items = includeToolbar ? bandOverflowActions : std::vector<GitMenuItem>{};
 		const bool enabled = remoteSource->GitAuthorized();
 		if (enabled && row && view->nativeStatus && !view->needsRefresh) {
 			const auto comparison = RemoteRowInput(*row);
@@ -1768,10 +1853,15 @@ struct CScmWorkbenchTool::Impl {
 	{
 		if (!window || !input) return;
 		MeasureInputLineHeight();
-		::ShowWindow(input, inputModel.visible ? SW_SHOW : SW_HIDE);
-		if (!inputModel.visible) return;
+		// The provider can still own a draft while Changes is collapsed. Its
+		// empty input frame starts exactly where the Graph header now belongs.
 		const RECT bounds = InputBounds();
-		const LONG width = std::max(0L, bounds.right - bounds.left);
+		if (::IsRectEmpty(&bounds)) {
+			if (::GetFocus() == input) ::SetFocus(window);
+			::ShowWindow(input, SW_HIDE);
+			return;
+		}
+		const LONG width = bounds.right - bounds.left;
 		const int lines = std::clamp(inputLineCount, inputMinLineCount, inputMaxLineCount);
 		const auto inputGeometry = BuildScmInputGeometry(width, inputLineHeight, lines, dpi);
 		const auto& editor = inputGeometry.editor;
@@ -1789,6 +1879,7 @@ struct CScmWorkbenchTool::Impl {
 		};
 		::SendMessageW(input, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&formatting));
 		inputFormattingRect = formatting;
+		::ShowWindow(input, SW_SHOWNA);
 	}
 	//! Re-measure how many rendered lines the box holds and resize if it changed.
 	void UpdateInputHeight()
@@ -2109,8 +2200,9 @@ struct CScmWorkbenchTool::Impl {
 	//! (`focusBorder`) replaces the border while the box has focus.
 	void PaintInputFrame(HDC dc)
 	{
-		if (!input || !inputModel.visible) return;
+		if (!input) return;
 		const RECT frame = InputBounds();
+		if (::IsRectEmpty(&frame)) return;
 		const HBRUSH background = ::CreateSolidBrush(palette.inputBackground.ToColorRef());
 		if (background != nullptr) {
 			::FillRect(dc, &frame, background);
@@ -2249,6 +2341,7 @@ struct CScmWorkbenchTool::Impl {
 	void LayoutBand()
 	{
 		bandSegments.clear();
+		bandOverflowActions.clear();
 		bandCountRect = RECT{};
 		bandDetailHeight = 0;
 		graphHeaderActionsLeft = 0;
@@ -2282,7 +2375,7 @@ struct CScmWorkbenchTool::Impl {
 	{
 		const int inset = icons::ScaleDip(kRowInsetDip, dpi);
 		const int gap = icons::ScaleDip(kRepositoryIconGapDip, dpi);
-		const int actionInset = icons::ScaleDip(kActionInsetDip, dpi);
+		const int actionInset = icons::ScaleDip(kRepositoryActionInsetDip, dpi);
 		const int iconSide = icons::ScaleDip(kRepositoryIconDip, dpi);
 
 		LONG right = std::max(bounds.left, bounds.right - inset);
@@ -2294,62 +2387,85 @@ struct CScmWorkbenchTool::Impl {
 		}
 
 		std::vector<BandSegment> actions;
-		int actionsWidth = 0;
-		for (const auto& command : band.commands) {
-			if (command.title.empty()) continue;
+		const auto appendAction = [&](std::wstring_view label, std::wstring tooltip, std::string command,
+			std::string arguments = {}) {
 			BandSegment segment;
 			segment.kind = EBandSegment::Action;
-			segment.runs = ParseRuns(ToWide(command.title));
-			segment.command = command.command;
-			segment.argumentsJson = command.argumentsJson;
-			segment.tooltip = ToWide(command.tooltip);
-			const int width = icons::MeasureLabelRuns(dc, segment.runs, iconSide) + 2 * actionInset;
-			segment.rect = RECT{ 0, bounds.top, width, bounds.bottom };
-			actionsWidth += width;
+			segment.horizontalPadding = actionInset;
+			segment.runs = ParseRuns(label);
+			segment.command = std::move(command);
+			segment.argumentsJson = std::move(arguments);
+			segment.tooltip = std::move(tooltip);
+			if (segment.tooltip.empty()) {
+				for (const auto& run : segment.runs) {
+					if (!run.icon) segment.tooltip += run.text;
+				}
+				if (segment.tooltip.empty()) segment.tooltip = ToWide(segment.command);
+			}
+			segment.rect.right = icons::MeasureLabelRuns(dc, segment.runs, iconSide) + 2 * actionInset;
 			actions.push_back(std::move(segment));
+		};
+		for (const auto& command : band.commands) {
+			if (command.title.empty()) continue;
+			appendAction(ToWide(command.title), ToWide(command.tooltip), command.command, command.argumentsJson);
 		}
 		// Upstream's `RepositoryRenderer` appends `scm/title`'s `navigation` group
 		// after the provider's `statusBarCommands`, then the `...` that opens the
 		// rest of that menu. The order here is that order.
 		for (const auto& action : BuildGitScmTitleToolbarActions(text)) {
 			if (remoteSource && action.commandId != "git.refresh") continue;
-			BandSegment segment;
-			segment.kind = EBandSegment::Action;
-			segment.runs = ParseRuns(action.icon);
-			segment.command = action.commandId;
-			segment.tooltip = action.tooltip;
-			const int width = icons::MeasureLabelRuns(dc, segment.runs, iconSide) + 2 * actionInset;
-			segment.rect = RECT{ 0, bounds.top, width, bounds.bottom };
-			actionsWidth += width;
-			actions.push_back(std::move(segment));
-		}
-		if (!remoteSource || remoteView) {
-			BandSegment overflow;
-			overflow.kind = EBandSegment::Overflow;
-			overflow.runs = ParseRuns(L"$(ellipsis)");
-			overflow.tooltip = ResolveViewTitle(EScmTextKey::MoreActions, L"More Actions...");
-			const int width = icons::MeasureLabelRuns(dc, overflow.runs, iconSide) + 2 * actionInset;
-			overflow.rect = RECT{ 0, bounds.top, width, bounds.bottom };
-			actionsWidth += width;
-			actions.push_back(std::move(overflow));
-		}
-		LONG cursor = std::max(bounds.left, right - actionsWidth);
-		const LONG actionsLeft = cursor;
-		for (auto& segment : actions) {
-			const LONG width = segment.rect.right;
-			segment.rect = RECT{ cursor, bounds.top, std::min(right, cursor + width), bounds.bottom };
-			cursor = std::min(right, cursor + width);
+			appendAction(action.icon, action.tooltip, action.commandId);
 		}
 
+		const bool hasOverflow = !remoteSource || remoteView;
+		const LONG buttonWidth = iconSide + 2 * actionInset;
+		const LONG overflowWidth = hasOverflow ? buttonWidth : 0;
+		const LONG left = std::min(right, bounds.left + inset);
+		SIZE nameExtent{};
+		::GetTextExtentPoint32W(dc, band.name.c_str(), static_cast<int>(band.name.size()), &nameExtent);
+		// The repository label keeps its measured width when possible. Leave one
+		// compact button beside the overflow, even for a very long name.
+		const LONG nameRight = std::min(left + iconSide + gap + nameExtent.cx,
+			std::max(left, right - overflowWidth - buttonWidth - gap));
+		LONG cursor = std::max(left, right - overflowWidth);
+		std::vector<BandSegment> visible;
+		LONG available = std::max(0L, cursor - nameRight - gap);
+		for (auto& action : actions) {
+			if (action.rect.right > available && !action.runs.empty() && action.runs.front().icon
+				&& buttonWidth <= available) {
+				action.runs.resize(1);
+				action.rect.right = buttonWidth;
+			}
+			if (action.rect.right > available && hasOverflow) {
+				bandOverflowActions.push_back({ std::move(action.command), std::move(action.tooltip), false,
+					std::move(action.argumentsJson) });
+				continue;
+			}
+			const LONG width = std::min(action.rect.right, available);
+			action.rect.right = width;
+			available -= width;
+			visible.push_back(std::move(action));
+		}
+		for (auto it = visible.rbegin(); it != visible.rend(); ++it) {
+			const LONG width = it->rect.right;
+			it->rect = RECT{ cursor - width, bounds.top, cursor, bounds.bottom };
+			cursor -= width;
+		}
 		BandSegment name;
 		name.kind = EBandSegment::Name;
-		name.rect = RECT{ bounds.left + inset, bounds.top,
-			std::max(bounds.left + inset, actionsLeft - gap), bounds.bottom };
-		// Upstream puts the provider label and the repository path in the row's
-		// `title`, which is the hover text; the row itself shows only the name.
+		name.rect = RECT{ left, bounds.top, std::max(left, cursor - gap), bounds.bottom };
 		name.tooltip = band.title;
 		bandSegments.push_back(std::move(name));
-		for (auto& segment : actions) bandSegments.push_back(std::move(segment));
+		for (auto& segment : visible) bandSegments.push_back(std::move(segment));
+		if (hasOverflow) {
+			BandSegment overflow;
+			overflow.kind = EBandSegment::Overflow;
+			overflow.horizontalPadding = actionInset;
+			overflow.runs = ParseRuns(L"$(ellipsis)");
+			overflow.tooltip = ResolveViewTitle(EScmTextKey::MoreActions, L"More Actions...");
+			overflow.rect = RECT{ std::max(left, right - overflowWidth), bounds.top, right, bounds.bottom };
+			bandSegments.push_back(std::move(overflow));
+		}
 	}
 	//! `MenuId.SCMHistoryTitle`'s `navigation` group, right-aligned in the Graph
 	//! pane header exactly as upstream right-aligns a view title's action bar. A
@@ -2368,6 +2484,7 @@ struct CScmWorkbenchTool::Impl {
 		for (const auto& action : BuildGitScmHistoryTitleToolbarActions(text)) {
 			BandSegment segment;
 			segment.kind = EBandSegment::Action;
+			segment.horizontalPadding = actionInset;
 			segment.runs = ParseRuns(action.icon);
 			segment.command = action.commandId;
 			segment.tooltip = action.tooltip;
@@ -2382,7 +2499,7 @@ struct CScmWorkbenchTool::Impl {
 		graphHeaderActionsLeft = cursor;
 		for (auto& segment : actions) {
 			const LONG extent = segment.rect.right;
-			segment.rect = RECT{ cursor, bounds.top, std::min(right, cursor + extent), bounds.bottom };
+			segment.rect = RECT{ cursor, bounds.top + 1, std::min(right, cursor + extent), bounds.bottom };
 			cursor = std::min(right, cursor + extent);
 			bandSegments.push_back(std::move(segment));
 		}
@@ -2402,7 +2519,6 @@ struct CScmWorkbenchTool::Impl {
 		if (bandSegments.empty()) return;
 		const int iconSide = icons::ScaleDip(kRepositoryIconDip, dpi);
 		const int gap = icons::ScaleDip(kRepositoryIconGapDip, dpi);
-		const int actionInset = icons::ScaleDip(kActionInsetDip, dpi);
 		for (std::size_t index = 0; index < bandSegments.size(); ++index) {
 			const auto& segment = bandSegments[index];
 			if (segment.rect.right <= segment.rect.left) continue;
@@ -2442,8 +2558,8 @@ struct CScmWorkbenchTool::Impl {
 				const HBRUSH brush = ::CreateSolidBrush(palette.raised.ToColorRef());
 				if (brush != nullptr) { ::FillRect(dc, &segment.rect, brush); ::DeleteObject(brush); }
 			}
-			const RECT content{ segment.rect.left + actionInset, segment.rect.top,
-				std::max(segment.rect.left + actionInset, segment.rect.right - actionInset), segment.rect.bottom };
+			const RECT content{ segment.rect.left + segment.horizontalPadding, segment.rect.top,
+				segment.rect.right - segment.horizontalPadding, segment.rect.bottom };
 			icons::DrawLabelRuns(dc, segment.runs, content, iconSide, palette.primaryText.ToColorRef(), GlyphFonts());
 		}
 		if (!band.count.empty() && bandCountRect.right > bandCountRect.left) {
@@ -2464,24 +2580,31 @@ struct CScmWorkbenchTool::Impl {
 	//! pair the resource-group headers already use, so one gesture reads the same
 	//! way everywhere in this view.
 	void PaintViewHeader(HDC dc, RECT bounds, EScmTextKey key, std::wstring_view fallback,
-		bool collapsed)
+		bool collapsed, LONG actionsLeft = 0)
 	{
 		RECT client{};
 		if (window) ::GetClientRect(window, &client);
+		bool separator = bounds.top > client.top;
+		if (actionsLeft > bounds.left) {
+			if (separator) {
+				const auto previous = ::SetDCBrushColor(dc, palette.border.ToColorRef());
+				const RECT line{ bounds.left, bounds.top, bounds.right, bounds.top + 1 };
+				::FillRect(dc, &line, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
+				::SetDCBrushColor(dc, previous);
+				separator = false;
+			}
+			// Only the title clips to the action bar. The section boundary
+			// runs beneath the whole row, including the toolbar.
+			bounds.right = std::max(bounds.left, actionsLeft - icons::ScaleDip(4, dpi));
+		}
 		const std::wstring title = ResolveViewTitle(key, fallback);
-		viewcontainer::PaintViewPaneHeader(dc, bounds, title, collapsed, bounds.top > client.top, dpi, palette);
+		viewcontainer::PaintViewPaneHeader(dc, bounds, title, collapsed, separator, dpi, palette);
 	}
 	void PaintGraph(HDC dc)
 	{
 		if (!GraphFrameVisible()) return;
-		RECT graphHeader = GraphHeaderBounds();
-		// Upstream's view title shrinks for its action bar rather than drawing under
-		// it, so a long title ellipsizes instead of colliding with the toolbar.
-		if (graphHeaderActionsLeft > graphHeader.left) {
-			graphHeader.right = std::max(graphHeader.left,
-				graphHeaderActionsLeft - icons::ScaleDip(4, dpi));
-		}
-		PaintViewHeader(dc, graphHeader, EScmTextKey::GraphTitle, L"Graph", graphCollapsed);
+		PaintViewHeader(dc, GraphHeaderBounds(), EScmTextKey::GraphTitle, L"Graph", graphCollapsed,
+			graphHeaderActionsLeft);
 		if (graphCollapsed) return;
 		RECT body = GraphBodyBounds();
 		if (body.right <= body.left || body.bottom <= body.top) return;
@@ -2551,12 +2674,7 @@ struct CScmWorkbenchTool::Impl {
 		if (written <= 0) return {};
 		return std::wstring(buffer, static_cast<std::size_t>(written));
 	}
-	[[nodiscard]] static COLORREF LaneColor(std::size_t index) noexcept
-	{
-		return kGraphLaneColors[index % kScmGraphColorCount];
-	}
-	//! One history row: the swimlanes, this commit's circle, its ref badges, its
-	//! subject, and a right-aligned author and date.
+	//! One history row: the swimlanes, the subject and author, then ref badges.
 	void PaintGraphRow(HDC dc, int index, const RECT& bounds, UINT itemState)
 	{
 		if (index < 0 || static_cast<std::size_t>(index) >= history.size()) return;
@@ -2564,12 +2682,18 @@ struct CScmWorkbenchTool::Impl {
 		const auto& item = history[static_cast<std::size_t>(index)];
 		const auto& row = graphRows[static_cast<std::size_t>(index)];
 		const int previousBackgroundMode = ::SetBkMode(dc, TRANSPARENT);
-		const bool focused = (::GetFocus() == graphList);
 		const bool selected = (itemState & ODS_SELECTED) != 0;
-		COLORREF background = palette.sideBar.ToColorRef();
-		if (selected) background = (focused ? palette.accent : palette.raised).ToColorRef();
+		const bool activeSelection = selected && ::GetFocus() == graphList;
+		const auto surface = activeSelection ? palette.listActiveSelectionBackground
+			: selected ? palette.raised : palette.sideBar;
+		const COLORREF background = surface.ToColorRef();
 		const HBRUSH brush = ::CreateSolidBrush(background);
 		if (brush != nullptr) { ::FillRect(dc, &bounds, brush); ::DeleteObject(brush); }
+		std::array<COLORREF, kScmGraphColorCount> laneColors{};
+		std::ranges::transform(kGraphLaneColors, laneColors.begin(), [surface](theme::ThemeColor color) {
+			return ReadableScmColor(color, surface, 3.0).ToColorRef();
+		});
+		const auto laneColor = [&](std::size_t index) { return laneColors[index % laneColors.size()]; };
 
 		const int inset = icons::ScaleDip(kRowInsetDip, dpi);
 		const int lane = icons::ScaleDip(kGraphLaneWidthDip, dpi);
@@ -2612,7 +2736,7 @@ struct CScmWorkbenchTool::Impl {
 			penY = y;
 		};
 		const auto stroke = [&](std::size_t color, const auto& path) {
-			const HPEN pen = ::CreatePen(PS_SOLID, std::max(1, icons::ScaleDip(1, dpi)), LaneColor(color));
+			const HPEN pen = ::CreatePen(PS_SOLID, std::max(1, icons::ScaleDip(1, dpi)), laneColor(color));
 			if (pen == nullptr) return;
 			const HGDIOBJ previousPen = ::SelectObject(dc, pen);
 			path();
@@ -2714,7 +2838,7 @@ struct CScmWorkbenchTool::Impl {
 		// `CIRCLE_STROKE_WIDTH` hole, a multi-parent commit is `CIRCLE_RADIUS + 2`, and
 		// every other commit is `CIRCLE_RADIUS + 1`. Direct2D owns the circles so the
 		// small diagonal edge pixels are antialiased like the SVG renderer.
-		const COLORREF circleColor = LaneColor(circleColorIndex);
+		const COLORREF circleColor = laneColor(circleColorIndex);
 		const LONG circleX = gx(circleIndex + 1);
 		const bool isHead = std::ranges::any_of(item.refs, [](const GitHistoryRef& ref) {
 			return ref.kind == EGitHistoryRefKind::Head;
@@ -2742,7 +2866,7 @@ struct CScmWorkbenchTool::Impl {
 			if (pen != nullptr) ::DeleteObject(pen);
 			if (fill != nullptr) ::DeleteObject(fill);
 		};
-		if (!graphNodePainter.Paint(dc, bounds, circleX, middle,
+		if (!graphShapePainter.PaintNode(dc, bounds, circleX, middle,
 			outerRadius, strokeWidth, innerRadius, innerMergeRadius, headInnerStrokeWidth,
 			isHead, isMerge, circleColor, background)) {
 			if (isHead) {
@@ -2759,42 +2883,40 @@ struct CScmWorkbenchTool::Impl {
 		const std::size_t lanes = std::max<std::size_t>(1,
 			std::max(row.inputSwimlanes.size(), row.outputSwimlanes.size()));
 		LONG cursor = laneX(lanes) + icons::ScaleDip(4, dpi);
-		const LONG contentRight = bounds.right - inset;
-		const COLORREF textColor = selected && focused ? palette.highlightText.ToColorRef()
-			: palette.primaryText.ToColorRef();
-		const COLORREF mutedColor = selected && focused ? palette.highlightText.ToColorRef()
-			: palette.descriptionText.ToColorRef();
-		const int iconSide = icons::ScaleDip(kRepositoryIconDip, dpi);
+		const LONG contentRight = bounds.right - std::max(inset, controls::OverlayScrollbarThickness(dpi));
+		const COLORREF textColor = (activeSelection ? palette.listActiveSelectionForeground : palette.primaryText).ToColorRef();
+		const COLORREF mutedColor = ScmDescriptionColor(palette, surface, activeSelection);
+		const int iconSide = icons::ScaleDip(12, dpi);
 
 		// Upstream's row is the graph, then one `IconLabel` whose label is the subject
 		// and whose description is the author, then the badge container -- so a ref
-		// badge trails the text rather than preceding it. The badges are measured
-		// first so the subject ellipsizes into whatever they leave, exactly as that
-		// flex row does.
+		// badge trails the text. Cap their combined width to give the subject
+		// priority in a narrow native sidebar.
 		struct GraphBadge final {
 			std::vector<icons::SLabelRun> runs;
-			int width{};
+			LONG width{};
+			EGitHistoryRefKind kind{};
 		};
 		std::vector<GraphBadge> badges;
-		const LONG badgePadding = icons::ScaleDip(4, dpi);
+		const LONG badgePadding = icons::ScaleDip(3, dpi);
 		const LONG badgeGap = icons::ScaleDip(4, dpi);
+		const LONG minimumBadgeWidth = iconSide + 2 * badgePadding;
+		const LONG badgeBudget = std::max(0L, (contentRight - cursor) / 3);
+		const LONG maximumNamedBadgeWidth = icons::ScaleDip(64, dpi);
 		LONG badgesWidth = 0;
-		// Upstream's badge container sits in a flex row beside the label, so a long
-		// ref name shrinks rather than pushing the subject out of the row entirely.
-		// Half of the remaining width is the share a badge may take here.
-		const LONG badgeWidthLimit = std::max<LONG>(0, (contentRight - cursor) / 2);
-		bool named = true;
 		for (const auto& ref : item.refs) {
 			if (ref.name.empty()) continue;
-			std::wstring label = GraphRefIcon(ref.kind);
-			if (named) label += L" " + ref.name;
-			GraphBadge badge;
-			badge.runs = ParseRuns(label);
-			badge.width = icons::MeasureLabelRuns(dc, badge.runs, iconSide) + 2 * static_cast<int>(badgePadding);
-			badge.width = static_cast<int>(std::min<LONG>(badge.width, badgeWidthLimit));
+			const LONG available = badgeBudget - badgesWidth - badgeGap;
+			if (available < minimumBadgeWidth) break;
+			GraphBadge badge{ ParseRuns(GraphRefIcon(ref.kind)), minimumBadgeWidth, ref.kind };
+			if (badges.empty() && available >= minimumBadgeWidth + icons::ScaleDip(20, dpi)) {
+				// A literal ref name cannot introduce codicon runs.
+				badge.runs.push_back({ .text = L" " + ref.name });
+				badge.width = std::min({ static_cast<LONG>(icons::MeasureLabelRuns(dc, badge.runs, iconSide))
+					+ 2 * badgePadding, available, maximumNamedBadgeWidth });
+			}
 			badgesWidth += badge.width + badgeGap;
 			badges.push_back(std::move(badge));
-			named = false;
 		}
 		const LONG textRight = std::max<LONG>(cursor, contentRight - badgesWidth);
 
@@ -2810,31 +2932,33 @@ struct CScmWorkbenchTool::Impl {
 		};
 		drawRun(item.subject, textColor);
 		if (!item.authorName.empty()) {
-			cursor += icons::ScaleDip(6, dpi);
+			cursor = std::min<LONG>(textRight, cursor + icons::ScaleDip(6, dpi));
 			drawRun(item.authorName, mutedColor);
 		}
 
 		cursor += badgeGap;
 		for (const auto& badge : badges) {
-			const LONG right = std::min<LONG>(contentRight, cursor + badge.width);
-			if (right <= cursor) break;
+			const LONG right = cursor + badge.width;
+			if (right > contentRight) break;
 			RECT box{ cursor, bounds.top + icons::ScaleDip(3, dpi), right,
 				bounds.bottom - icons::ScaleDip(3, dpi) };
-			const HBRUSH fill = ::CreateSolidBrush(circleColor);
-			const HPEN pen = ::CreatePen(PS_SOLID, 1, circleColor);
-			if (fill != nullptr && pen != nullptr) {
-				const HGDIOBJ previousBrush = ::SelectObject(dc, fill);
-				const HGDIOBJ previousPen = ::SelectObject(dc, pen);
-				const int corner = views::WelcomeButtonCornerRadius(dpi);
-				::RoundRect(dc, box.left, box.top, box.right, box.bottom, corner, corner);
-				::SelectObject(dc, previousPen);
-				::SelectObject(dc, previousBrush);
+			// Upstream gives the checked-out ref charts.blue and the remote ref
+			// charts.purple. Ordinary refs use the neutral badge colors.
+			auto badgeColor = theme::CompositeThemeColor({ 128, 128, 128, 0x40 }, surface);
+			auto badgeInk = activeSelection ? palette.listActiveSelectionForeground : palette.primaryText;
+			const bool light = RelativeLuminance(palette.sideBar) >= 0.5;
+			if (badge.kind == EGitHistoryRefKind::Head || badge.kind == EGitHistoryRefKind::RemoteBranch) {
+				badgeColor = badge.kind == EGitHistoryRefKind::Head
+					? (light ? theme::ThemeColor{ 0x00, 0x63, 0xD3 } : theme::ThemeColor{ 0x59, 0xA4, 0xF9 })
+					: (light ? theme::ThemeColor{ 0x65, 0x2D, 0x90 } : theme::ThemeColor{ 0xB1, 0x80, 0xD7 });
+				badgeInk = palette.bottomPanel;
 			}
-			if (pen != nullptr) ::DeleteObject(pen);
-			if (fill != nullptr) ::DeleteObject(fill);
+			if (!graphShapePainter.PaintBadge(dc, box, badgeColor.ToColorRef())) {
+				PaintScmBadge(dc, box, badgeColor.ToColorRef());
+			}
 			RECT label{ box.left + badgePadding, bounds.top, right - badgePadding, bounds.bottom };
 			icons::DrawLabelRuns(dc, badge.runs, label, iconSide,
-				palette.buttonForeground.ToColorRef(), GlyphFonts());
+				ReadableScmColor(badgeInk, badgeColor, 4.5).ToColorRef(), GlyphFonts());
 			cursor = right + badgeGap;
 		}
 		::SetBkMode(dc, previousBackgroundMode);
@@ -2868,12 +2992,12 @@ struct CScmWorkbenchTool::Impl {
 		case 3: graphCollapsed = !graphCollapsed; break;
 		default: return false;
 		}
-		RelayoutStack();
+		RelayoutStack(true);
 		return true;
 	}
 	//! Every band moved, so every band is laid out again. Collapsing one section
 	//! moves the input, the button, both lists, and the welcome content.
-	void RelayoutStack()
+	void RelayoutStack(bool publish = false)
 	{
 		const bool previousDefer = deferChildRepaint;
 		deferChildRepaint = true;
@@ -2887,8 +3011,10 @@ struct CScmWorkbenchTool::Impl {
 			// Invalidate the complete stack once, after all sibling HWNDs have their
 			// final rectangles. Do not erase first: every SCM surface paints its own
 			// background and an erase pass exposes a blank intermediate frame.
+			// A header gesture owns this frame. During a page switch the host
+			// publishes the frame after its title and all pages have settled.
 			::RedrawWindow(window, nullptr, nullptr,
-				RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN);
+				RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN | (publish ? RDW_UPDATENOW : 0));
 		}
 	}
 	//! The Changes/Graph boundary's drag handle. It is an overlay band, exactly as
@@ -2965,9 +3091,7 @@ struct CScmWorkbenchTool::Impl {
 		// and are mutually exclusive, exactly as upstream's tree body and its
 		// `viewsWelcome` overlay are: showing both would draw an "open a folder"
 		// prompt over rows that do not exist.
-		if (list) {
-			::ShowWindow(list, welcomeModel.content == EGitScmWelcomeContent::None ? SW_SHOW : SW_HIDE);
-		}
+		LayoutList();
 		LayoutWelcome();
 		if (window) ::InvalidateRect(window, nullptr, FALSE);
 	}
@@ -3139,9 +3263,23 @@ struct CScmWorkbenchTool::Impl {
 			PaintWelcomeButton(dc, segment.rect, segment.label, hoveredWelcomeSegment == index + 1, false);
 		}
 	}
-	//! `scm/resourceGroup/context`'s `inline` group, laid out right to left from
-	//! the count the row already draws. One function serves both the paint and the
-	//! hit test so a button can never be drawn where a press does not land.
+	//! Counts and resource letters share a gutter beside the scrollbar.
+	[[nodiscard]] RECT RowDecorationBounds(const RECT& bounds, LONG textWidth = 0) const
+	{
+		const LONG right = std::max(bounds.left,
+			bounds.right - controls::OverlayScrollbarThickness(dpi) - icons::ScaleDip(3, dpi));
+		const LONG width = std::max(static_cast<LONG>(icons::ScaleDip(22, dpi)),
+			textWidth + 2 * icons::ScaleDip(4, dpi));
+		return RECT{ std::max(bounds.left, right - width), bounds.top, right, bounds.bottom };
+	}
+	[[nodiscard]] RECT GroupCountBounds(HDC dc, const RECT& bounds, const std::wstring& count) const
+	{
+		SIZE extent{};
+		::GetTextExtentPoint32W(dc, count.c_str(), static_cast<int>(count.size()), &extent);
+		return RowDecorationBounds(bounds, extent.cx);
+	}
+	//! `scm/resourceGroup/context`'s `inline` group starts left of the count.
+	//! Paint and hit testing use these same action rectangles.
 	[[nodiscard]] std::vector<GroupRowAction> GroupRowActions(HDC dc, const ScmRow& row,
 		const RECT& bounds) const
 	{
@@ -3151,14 +3289,10 @@ struct CScmWorkbenchTool::Impl {
 		// it is the same value the row's context menu is built with.
 		const auto built = BuildGitResourceGroupInlineActions(*row.group, EUntrackedChangesPolicy::Mixed);
 		if (built.empty()) return actions;
-		const int inset = icons::ScaleDip(kRowInsetDip, dpi);
 		const int iconSide = icons::ScaleDip(16, dpi);
 		const int actionInset = icons::ScaleDip(kActionInsetDip, dpi);
 		const int width = iconSide + 2 * actionInset;
-		const std::wstring count = std::to_wstring(row.resourceCount);
-		SIZE extent{};
-		(void)::GetTextExtentPoint32W(dc, count.c_str(), static_cast<int>(count.size()), &extent);
-		LONG right = bounds.right - inset - extent.cx - icons::ScaleDip(5, dpi);
+		LONG right = GroupCountBounds(dc, bounds, std::to_wstring(row.resourceCount)).left - icons::ScaleDip(4, dpi);
 		for (auto entry = built.rbegin(); entry != built.rend(); ++entry) {
 			const LONG left = right - width;
 			if (left <= bounds.left) break;
@@ -3220,8 +3354,8 @@ struct CScmWorkbenchTool::Impl {
 	{
 		if (!remoteView || !remoteView->nativeStatus || remoteView->needsRefresh || !row.group
 			|| row.header || row.remotePath.empty() || RemoteBusy() || !remoteSource->GitAuthorized()) return {};
-		const auto right = bounds.right - icons::ScaleDip(kRowInsetDip + 22, dpi);
-		return RECT{ right - icons::ScaleDip(22, dpi), bounds.top, right, bounds.bottom };
+		const LONG right = RowDecorationBounds(bounds).left - icons::ScaleDip(2, dpi);
+		return RECT{ std::max(bounds.left, right - icons::ScaleDip(22, dpi)), bounds.top, right, bounds.bottom };
 	}
 
 	bool InvokeRemoteStage(int index, POINT point)
@@ -3246,35 +3380,69 @@ struct CScmWorkbenchTool::Impl {
 		ToggleGroupAt(index);
 		return true;
 	}
+	[[nodiscard]] theme::ThemeColor ResourceStatusInk(decorations::EFileDecorationColor color) const noexcept
+	{
+		using Role = decorations::EFileDecorationColor;
+		switch (color) {
+		case Role::GitAdded: return palette.gitAddedResourceForeground;
+		case Role::GitModified: return palette.gitModifiedResourceForeground;
+		case Role::GitDeleted: return palette.gitDeletedResourceForeground;
+		case Role::GitRenamed: return palette.gitRenamedResourceForeground;
+		case Role::GitStageModified: return palette.gitStageModifiedResourceForeground;
+		case Role::GitStageDeleted: return palette.gitStageDeletedResourceForeground;
+		case Role::GitUntracked: return palette.gitUntrackedResourceForeground;
+		case Role::GitConflicting: return palette.gitConflictingResourceForeground;
+		default: return palette.secondaryText;
+		}
+	}
+	void PaintResourceLabel(HDC dc, const ScmRow& row, RECT bounds, COLORREF filenameInk, COLORREF directoryInk) const
+	{
+		if (::IsRectEmpty(&bounds)) return;
+		constexpr UINT format = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX;
+		SIZE filenameExtent{};
+		::GetTextExtentPoint32W(dc, row.filename.c_str(), static_cast<int>(row.filename.size()), &filenameExtent);
+		::SetTextColor(dc, filenameInk);
+		::DrawTextW(dc, row.filename.c_str(), static_cast<int>(row.filename.size()), &bounds, format);
+		const LONG filenameEnd = std::min(bounds.right, bounds.left + filenameExtent.cx);
+		if (row.strikeThrough) {
+			const LONG y = (bounds.top + bounds.bottom) / 2;
+			const RECT line{ bounds.left, y, filenameEnd, y + 1 };
+			const auto oldBrush = ::SetDCBrushColor(dc, filenameInk);
+			::FillRect(dc, &line, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
+			::SetDCBrushColor(dc, oldBrush);
+		}
+		bounds.left = filenameEnd + icons::ScaleDip(6, dpi);
+		if (!row.directory.empty() && !::IsRectEmpty(&bounds)) {
+			::SetTextColor(dc, directoryInk);
+			::DrawTextW(dc, row.directory.c_str(), static_cast<int>(row.directory.size()), &bounds, format);
+		}
+	}
 	void PaintRow(HDC dc, int index, const RECT& bounds, UINT itemState)
 	{
 		if (index < 0 || static_cast<std::size_t>(index) >= rows.size()) return;
 		const int previousBackgroundMode = ::SetBkMode(dc, TRANSPARENT);
 		const COLORREF previousTextColor = ::GetTextColor(dc);
 		const auto& row = rows[static_cast<std::size_t>(index)];
-		const bool focused = (::GetFocus() == list);
 		const bool selected = (itemState & ODS_SELECTED) != 0;
+		const bool activeSelection = selected && ::GetFocus() == list;
 		const bool hovered = index == listHoverIndex;
-		COLORREF background = palette.sideBar.ToColorRef();
-		if (selected) background = (focused ? palette.accent : palette.raised).ToColorRef();
-		else if (hovered) background = palette.raised.ToColorRef();
-		const HBRUSH brush = ::CreateSolidBrush(background);
+		const auto surface = activeSelection ? palette.listActiveSelectionBackground
+			: selected ? palette.raised : hovered ? palette.listHoverBackground : palette.sideBar;
+		const HBRUSH brush = ::CreateSolidBrush(surface.ToColorRef());
 		if (brush != nullptr) { ::FillRect(dc, &bounds, brush); ::DeleteObject(brush); }
 		const int inset = icons::ScaleDip(kRowInsetDip, dpi);
 		const int iconSide = icons::ScaleDip(16, dpi);
 		RECT iconRect{ bounds.left + inset, bounds.top + (bounds.bottom - bounds.top - iconSide) / 2,
 			bounds.left + inset + iconSide, bounds.top + (bounds.bottom - bounds.top - iconSide) / 2 + iconSide };
-		const COLORREF textColor = selected && focused ? palette.highlightText.ToColorRef()
+		const COLORREF textColor = activeSelection ? palette.listActiveSelectionForeground.ToColorRef()
 			: (row.faded ? palette.descriptionText.ToColorRef() : palette.primaryText.ToColorRef());
 		if (row.header) {
 			const bool collapsed = collapsedGroups.contains(row.groupKey);
-			DrawScmIcon(dc, collapsed ? L"chevron-right" : L"chevron-down", iconRect, palette.secondaryText.ToColorRef());
+			DrawScmIcon(dc, collapsed ? L"chevron-right" : L"chevron-down", iconRect, textColor);
 			const std::wstring count = std::to_wstring(row.resourceCount);
-			SIZE countExtent{};
-			(void)::GetTextExtentPoint32W(dc, count.c_str(), static_cast<int>(count.size()), &countExtent);
-			RECT countRect{ bounds.right - inset - countExtent.cx, bounds.top, bounds.right - inset, bounds.bottom };
+			RECT countRect = GroupCountBounds(dc, bounds, count);
 			const auto actions = GroupRowActions(dc, row, bounds);
-			LONG labelRight = countRect.left - icons::ScaleDip(5, dpi);
+			LONG labelRight = countRect.left - icons::ScaleDip(4, dpi);
 			for (const auto& action : actions) {
 				const bool actionHovered = hovered && ::PtInRect(&action.rect, listPointer);
 				if (actionHovered) {
@@ -3297,49 +3465,34 @@ struct CScmWorkbenchTool::Impl {
 			::SetTextColor(dc, textColor);
 			::DrawTextW(dc, row.label.c_str(), static_cast<int>(row.label.size()), &label,
 				DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-			::SetTextColor(dc, palette.descriptionText.ToColorRef());
+			auto countSurface = theme::CompositeThemeColor({ 128, 128, 128, 0x40 }, surface);
+			RECT badge = countRect;
+			::InflateRect(&badge, 0, -icons::ScaleDip(3, dpi));
+			PaintScmBadge(dc, badge, countSurface.ToColorRef());
+			const auto countInk = activeSelection ? palette.listActiveSelectionForeground : palette.primaryText;
+			::SetTextColor(dc, ReadableScmColor(countInk, countSurface, 4.5).ToColorRef());
 			::DrawTextW(dc, count.c_str(), static_cast<int>(count.size()), &countRect,
-				DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+				DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 		} else {
 			iconRect.left += inset;
 			iconRect.right += inset;
-			DrawScmFileIcon(dc, row.label, iconRect, palette.secondaryText.ToColorRef());
+			DrawScmFileIcon(dc, row.filename, iconRect, palette.secondaryText.ToColorRef());
+			RECT statusRect = RowDecorationBounds(bounds);
 			RECT label{ iconRect.right + icons::ScaleDip(4, dpi), bounds.top,
-				bounds.right - inset - icons::ScaleDip(22, dpi), bounds.bottom };
+				statusRect.left - icons::ScaleDip(4, dpi), bounds.bottom };
 			if (hovered && remoteView) {
 				const auto button = RemoteStageButton(row, bounds);
 				if (button.right > button.left) {
-					label.right = button.left;
+					label.right = button.left - icons::ScaleDip(2, dpi);
 					const auto left = button.left + (button.right - button.left - iconSide) / 2;
 					const RECT glyph{ left, iconRect.top, left + iconSide, iconRect.bottom };
 					DrawScmIcon(dc, row.group == EGitResourceGroup::Index ? L"remove" : L"add", glyph, textColor);
 				}
 			}
-			::SetTextColor(dc, textColor);
-			::DrawTextW(dc, row.label.c_str(), static_cast<int>(row.label.size()), &label,
-				DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-			if (row.strikeThrough) {
-				SIZE extent{};
-				::GetTextExtentPoint32W(dc, row.label.c_str(), static_cast<int>(row.label.size()), &extent);
-				const int y = (label.top + label.bottom) / 2;
-				const HPEN pen = ::CreatePen(PS_SOLID, 1, textColor);
-				if (pen != nullptr) {
-					const HGDIOBJ previousPen = ::SelectObject(dc, pen);
-					::MoveToEx(dc, label.left, y, nullptr);
-					::LineTo(dc, std::min<LONG>(label.right, label.left + extent.cx), y);
-					::SelectObject(dc, previousPen);
-					::DeleteObject(pen);
-				}
-			}
-			if (row.statusLetter != L' ') {
-				COLORREF status = palette.secondaryText.ToColorRef();
-				switch (row.statusLetter) {
-				case L'A': case L'U': status = palette.accent.ToColorRef(); break;
-				case L'M': case L'C': status = palette.warning.ToColorRef(); break;
-				case L'D': status = palette.danger.ToColorRef(); break;
-				default: break;
-				}
-				RECT statusRect{ bounds.right - inset - icons::ScaleDip(16, dpi), bounds.top, bounds.right - inset, bounds.bottom };
+			PaintResourceLabel(dc, row, label, textColor, ScmDescriptionColor(palette, surface, activeSelection));
+			if (row.statusLetter != L' ' && !::IsRectEmpty(&statusRect)) {
+				const auto statusInk = ResourceStatusInk(row.statusColor);
+				const COLORREF status = ReadableScmColor(statusInk, surface, 4.5).ToColorRef();
 				::SetTextColor(dc, status);
 				::DrawTextW(dc, &row.statusLetter, 1, &statusRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 			}
@@ -3606,7 +3759,6 @@ struct CScmWorkbenchTool::Impl {
 				header.header = true;
 				header.group = groupKind;
 				header.label = ToWide(group.label);
-				header.text = header.label;
 				header.groupKey = groupKey;
 				header.resourceCount = group.resources.size();
 				nextRows.push_back(std::move(header));
@@ -3641,11 +3793,20 @@ struct CScmWorkbenchTool::Impl {
 					// A provider we did not publish has no badge of ours, and
 					// inventing one would claim a status nobody reported.
 					row.statusLetter = found == decorationByUri.end() ? L' ' : found->second->letter;
+					if (found != decorationByUri.end()) row.statusColor = GitFileStatusDecorationColor(found->second->status);
 					row.untracked = remoteSource && found != decorationByUri.end() &&
 						found->second->status == EGitFileStatus::Untracked;
 					row.label = remoteSource ? row.remotePath :
 						(row.windowsPath.empty() ? uri : RelativeDisplayPath(root, row.windowsPath));
-					row.text = row.label;
+					const std::wstring_view displayPath = !remoteSource && row.windowsPath.empty() && !resource.resourceUri.Path().empty()
+						? resource.resourceUri.Path() : row.label;
+					const auto separator = displayPath.find_last_of(row.windowsPath.empty() ? L"/" : L"/\\");
+					if (separator != displayPath.npos && separator + 1 < displayPath.size()) {
+						row.filename = displayPath.substr(separator + 1);
+						row.directory = displayPath.substr(0, separator == 0 ? 1 : separator);
+					} else {
+						row.filename = displayPath;
+					}
 					nextRows.push_back(std::move(row));
 				}
 			}
@@ -3803,12 +3964,22 @@ struct CScmWorkbenchTool::Impl {
 	//! The repository row toolbar's `...`: `scm/title`'s secondary actions.
 	void ShowTitleOverflowMenu(POINT screen)
 	{
-		if (remoteSource) return ShowRemoteMenu(screen);
-		const auto chosen = TrackMenu(BuildGitScmTitleOverflowMenu(text), screen);
+		if (remoteSource) return ShowRemoteMenu(screen, nullptr, true);
+		auto items = bandOverflowActions;
+		auto secondary = BuildGitScmTitleOverflowMenu(text);
+		std::erase_if(secondary, [&](const GitMenuItem& item) {
+			return std::ranges::any_of(items, [&](const GitMenuItem& moved) {
+				return item.commandId == moved.commandId && item.argumentsJson == moved.argumentsJson;
+			});
+		});
+		if (!items.empty() && !secondary.empty()) items.push_back({ {}, {}, true });
+		for (auto& item : secondary) {
+			item.argumentsJson.clear();
+			items.push_back(std::move(item));
+		}
+		const auto chosen = TrackMenu(items, screen);
 		if (!chosen || chosen->commandId.empty() || !runCommand) return;
-		// Every `scm/title` command is repository-scoped upstream and takes no
-		// operand, so none of them carries arguments here either.
-		(void)RunCommand(chosen->commandId, {});
+		(void)RunCommand(chosen->commandId, chosen->argumentsJson);
 	}
 	//!
 	//! @brief `scm/resourceState/context` and `scm/resourceGroup/context`, tracked.
@@ -4181,29 +4352,11 @@ void CScmWorkbenchTool::Layout(const RECT& rect, unsigned int dpi)
 	::SetWindowPos(m_impl->window, nullptr, rect.left, rect.top,
 		rect.right - rect.left, rect.bottom - rect.top,
 		SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW);
-	m_impl->LayoutBand();
-	// The box is laid out before the Changes list; the list's body begins below
-	// the current input height and ends above the reserved Graph frame.
-	m_impl->LayoutInput();
-	m_impl->LayoutActionButton();
-	m_impl->LayoutList();
-	m_impl->LayoutWelcome();
 	m_impl->deferChildRepaint = previousDefer;
-	if (!previousDefer) {
-		// Commit parent chrome and both native controls before returning from the
-		// geometry transaction. The Graph subclass turns its WM_PAINT into one
-		// retained visible-row frame rather than exposing WM_DRAWITEM row batches.
-		::RedrawWindow(m_impl->window, nullptr, nullptr,
-			RDW_INVALIDATE | RDW_NOERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
-		::RedrawWindow(m_impl->list, nullptr, nullptr,
-			RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
-		::RedrawWindow(m_impl->graphList, nullptr, nullptr,
-			RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW);
-		// RedrawWindow completes WM_PAINT dispatch, but GDI may still hold the row
-		// blits in this UI thread's batch. Flush only this thread's commands; unlike
-		// DwmFlush this never waits for the compositor or another application thread.
-		(void)::GdiFlush();
-	}
+	// The ViewContainer host may still be attaching this page under the old
+	// title. Reserve a single repaint for the committed frame, including both
+	// retained list surfaces and the native draft editor.
+	m_impl->RelayoutStack();
 }
 
 void CScmWorkbenchTool::Activate()
@@ -4216,12 +4369,17 @@ void CScmWorkbenchTool::Activate()
 	}
 	// Upstream's `SCMViewPane.focus` focuses the rendered input widget when the
 	// tree has no focused element, and the tree otherwise.
-	const bool listHasFocusRow = m_impl->list != nullptr
+	const bool listVisible = m_impl->list && ::IsWindowVisible(m_impl->list);
+	const bool listHasFocusRow = listVisible
 		&& ::SendMessageW(m_impl->list, LB_GETCURSEL, 0, 0) != LB_ERR;
-	if (m_impl->input != nullptr && m_impl->inputModel.visible && !listHasFocusRow) {
+	if (m_impl->input && ::IsWindowVisible(m_impl->input) && !listHasFocusRow) {
 		::SetFocus(m_impl->input);
-	} else if (m_impl->list != nullptr) {
+	} else if (listVisible) {
 		::SetFocus(m_impl->list);
+	} else if (m_impl->graphList && ::IsWindowVisible(m_impl->graphList)) {
+		::SetFocus(m_impl->graphList);
+	} else if (m_impl->window) {
+		::SetFocus(m_impl->window);
 	}
 	Refresh();
 }

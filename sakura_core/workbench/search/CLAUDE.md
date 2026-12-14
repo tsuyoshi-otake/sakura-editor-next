@@ -49,6 +49,12 @@ and `searchWidget.ts`, read as source rather than inferred from a screenshot.
   pixel inside the painted box -- shows as a different colour within it.
 - Results are grouped by file, one header row per file with its match rows below,
   and a row is activated by a single click.
+- File result text is clipped before the count badge (#470). The filename uses
+  the available text area first and the folder path takes the remainder. The
+  badge reserves 10 DIP from the text and uses the 12-DIP trailing inset from
+  [Search's upstream CSS](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/contrib/search/browser/media/searchview.css).
+  Hover actions keep their existing slots, and match runs keep their original
+  positions and highlight widths within the available area.
 - `Replace All`, per-file replace, and single-match replace are the three replace
   operations, matching upstream's row-level, file-level, and global actions.
 - Regular expressions run through `CBregexp` (bregonig). `InitRegexp` is called

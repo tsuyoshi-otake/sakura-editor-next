@@ -73,6 +73,10 @@ public:
 		return m_dc != nullptr && m_bitmap != nullptr && m_previous != nullptr;
 	}
 	[[nodiscard]] HDC Dc() const noexcept { return m_dc; }
+	[[nodiscard]] LRESULT PrintClient(HWND window) const noexcept
+	{
+		return ::SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(m_dc), 0);
+	}
 	[[nodiscard]] COLORREF Pixel(int x, int y) const noexcept { return ::GetPixel(m_dc, x, y); }
 
 private:
@@ -334,7 +338,7 @@ TEST(ExtensionsWorkbenchTool, CreatesNativeViewDuringSynchronousWindowMessages)
 	EXPECT_TRUE(created) << "CreateWindowExW failed with error " << ::GetLastError();
 	if (!created) return;
 
-	const HWND view = tool.GetHwnd();
+	const auto view = tool.GetHwnd();
 	ASSERT_NE(nullptr, view);
 	EXPECT_TRUE(::IsWindow(view));
 	EXPECT_EQ(parent, ::GetParent(view));
@@ -363,7 +367,7 @@ TEST(ExtensionsWorkbenchTool, UsesOneCompactListWithoutSearchOrSectionHeaders)
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 320 }, 96);
-	const HWND view = tool.GetHwnd();
+	const auto view = tool.GetHwnd();
 	ASSERT_NE(nullptr, view);
 	EXPECT_EQ(nullptr, ::GetDlgItem(view, 1));
 	EXPECT_EQ(nullptr, ::GetDlgItem(view, 2));
@@ -394,7 +398,7 @@ TEST(ExtensionsWorkbenchTool, UsesOneCompactListWithoutSearchOrSectionHeaders)
 
 	MemorySurface surface(480, 320);
 	ASSERT_TRUE(surface.IsValid());
-	ASSERT_EQ(0, ::SendMessageW(view, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(surface.Dc()), 0));
+	ASSERT_EQ(0, surface.PrintClient(view));
 	// The first extension starts at the top of the ViewContainer body. There is
 	// no search header, Built-in section, Installed section, or README card.
 	EXPECT_EQ(palette.sideBar.ToColorRef(), surface.Pixel(2, 0));
@@ -844,7 +848,7 @@ TEST(ExtensionsWorkbenchTool, RowStatusPaintsTheWindowExclusionBeforeThePackageS
 	});
 	MemorySurface surface(480, 320);
 	ASSERT_TRUE(surface.IsValid());
-	ASSERT_EQ(0, ::SendMessageW(tool.GetHwnd(), WM_PRINTCLIENT, reinterpret_cast<WPARAM>(surface.Dc()), 0));
+	ASSERT_EQ(0, surface.PrintClient(tool.GetHwnd()));
 	EXPECT_EQ(1, queries);
 	tool.Close();
 }
@@ -897,14 +901,22 @@ TEST(ExtensionsWorkbenchTool, InstallsAnAvailableBuiltInFromItsRowButton)
 
 	MemorySurface surface(expectedInstallWidth, 16);
 	ASSERT_TRUE(surface.IsValid());
+	constexpr COLORREF sentinel = RGB(0x64, 0x24, 0x13);
+	ASSERT_TRUE(::SetPixelV(surface.Dc(), 2, 2, sentinel));
 	ASSERT_EQ(1, ::SendMessageW(button, WM_ERASEBKGND,
 		reinterpret_cast<WPARAM>(surface.Dc()), 0));
-	EXPECT_EQ(palette.buttonBackground.ToColorRef(), surface.Pixel(2, 2));
+	EXPECT_EQ(sentinel, surface.Pixel(2, 2));
 	const DRAWITEMSTRUCT draw{ ODT_BUTTON, static_cast<UINT>(::GetDlgCtrlID(button)), 0,
 		ODA_DRAWENTIRE, 0, button, surface.Dc(), RECT{ 0, 0, expectedInstallWidth, 16 }, 0 };
 	ASSERT_EQ(TRUE, ::SendMessageW(tool.GetHwnd(), WM_DRAWITEM, draw.CtlID,
 		reinterpret_cast<LPARAM>(&draw)));
-	EXPECT_EQ(palette.buttonBackground.ToColorRef(), surface.Pixel(2, 2));
+	EXPECT_EQ(sentinel, surface.Pixel(2, 2));
+	ASSERT_EQ(0, surface.PrintClient(button));
+	EXPECT_EQ(sentinel, surface.Pixel(2, 2));
+	MemorySurface viewport(480, 320);
+	ASSERT_TRUE(viewport.IsValid());
+	ASSERT_EQ(0, viewport.PrintClient(tool.GetHwnd()));
+	EXPECT_EQ(palette.buttonBackground.ToColorRef(), viewport.Pixel(bounds.left + 2, bounds.top + 2));
 
 	(void)::SendMessageW(button, BM_CLICK, 0, 0);
 	EXPECT_EQ(L"sakura-indent-rainbow", service.lastBuiltInInstall);
@@ -982,6 +994,74 @@ TEST(ExtensionsWorkbenchTool, UninstallsAnInstalledBuiltInFromItsRowButton)
 	EXPECT_EQ(470, installBounds.right);
 	EXPECT_EQ(66, installBounds.bottom);
 	EXPECT_EQ(expectedInstallWidth, installBounds.right - installBounds.left);
+}
+
+TEST(ExtensionsWorkbenchTool, ComposesRowStatusAndSecondaryActionAcrossWidthsAndThemes)
+{
+	const auto parent = ::CreateWindowExW(0, L"STATIC", L"Extensions viewport test parent", WS_POPUP,
+		0, 0, 800, 600, nullptr, nullptr, ::GetModuleHandleW(nullptr), nullptr);
+	ASSERT_NE(nullptr, parent);
+	WindowGuard parentGuard(parent);
+	workbench::extensions::CExtensionsWorkbenchTool tool;
+	ASSERT_TRUE(tool.Create(parent));
+	tool.Layout(RECT{ 0, 0, 400, 320 }, 96);
+	FakeManagementService service;
+	service.snapshot.state = senp::EManagementState::Ready;
+	service.snapshot.extensions.push_back({
+		.id = L"sakura-viewport-fixture",
+		.displayName = L"Extension fixture",
+		.version = L"0.1.0",
+		.publisher = L"sakura.builtin",
+		.description = L"A compact built-in extension row.",
+		.installed = true,
+		.builtIn = true,
+		.enabled = true,
+	});
+	tool.SetManagementService(&service);
+	const auto view = tool.GetHwnd();
+	const auto uninstall = ExtensionActionLabel(true);
+	const auto button = ::FindWindowExW(view, nullptr, L"BUTTON", uninstall.c_str());
+	ASSERT_NE(nullptr, button);
+	const std::wstring status(CSelectLang::LoadStringW(STR_WORKBENCH_EXTENSIONS_STATUS_BUILT_IN));
+	ASSERT_FALSE(status.empty());
+	const int statusWidth = MeasureActionButtonWidth(view, button, status) - 12;
+	ASSERT_GT(statusWidth, 0);
+	MemorySurface surface(400, 320);
+	ASSERT_TRUE(surface.IsValid());
+	const auto hasInk = [&surface](RECT bounds, COLORREF background) {
+		for (int y = bounds.top; y < bounds.bottom; ++y) {
+			for (int x = bounds.left; x < bounds.right; ++x) {
+				if (surface.Pixel(x, y) != background) return true;
+			}
+		}
+		return false;
+	};
+	for (const auto mode : { theme::ThemeMode::Dark, theme::ThemeMode::Light }) {
+		const auto palette = theme::CThemeService::PaletteFor(mode);
+		tool.SetPalette(palette);
+		const COLORREF background = palette.sideBar.ToColorRef();
+		for (const int width : { 400, 280, 218, 400 }) {
+			SCOPED_TRACE(width);
+			tool.Layout(RECT{ 0, 0, width, 320 }, 96);
+			EXPECT_EQ(button, ::FindWindowExW(view, nullptr, L"BUTTON", uninstall.c_str()));
+			RECT action{};
+			ASSERT_TRUE(::GetWindowRect(button, &action));
+			::MapWindowPoints(nullptr, view, reinterpret_cast<POINT*>(&action), 2);
+			const LONG textLeft = width == 218 ? 52 : 64;
+			EXPECT_GE(action.left - 6, textLeft + statusWidth);
+			ASSERT_EQ(0, surface.PrintClient(view));
+			EXPECT_EQ(background, surface.Pixel(action.left + 1, action.top + 1));
+			EXPECT_TRUE(hasInk(action, background));
+			EXPECT_TRUE(hasInk(RECT{ textLeft, 4, width - 10, 24 }, background));
+			EXPECT_TRUE(hasInk(RECT{ textLeft, 24, width - 10, 45 }, background));
+			EXPECT_TRUE(hasInk(RECT{ textLeft, 50, textLeft + statusWidth, 66 }, background));
+
+			::SendMessageW(button, WM_MOUSEMOVE, 0, MAKELPARAM(1, 1));
+			ASSERT_EQ(0, surface.PrintClient(view));
+			EXPECT_EQ(palette.listHoverBackground.ToColorRef(), surface.Pixel(action.left + 1, action.top + 1));
+			::SendMessageW(button, WM_MOUSELEAVE, 0, 0);
+		}
+	}
 }
 
 TEST(ExtensionsWorkbenchTool, InstallsOneDroppedSenpPackageAfterDeveloperConfirmation)
@@ -1121,7 +1201,7 @@ TEST(ExtensionsWorkbenchTool, UsesSharedOverlayScrollbarForOverflowingViews)
 	workbench::extensions::CExtensionsWorkbenchTool tool;
 	ASSERT_TRUE(tool.Create(parent));
 	tool.Layout(RECT{ 0, 0, 480, 240 }, 96);
-	const HWND view = tool.GetHwnd();
+	const auto view = tool.GetHwnd();
 	ASSERT_NE(nullptr, view);
 	EXPECT_EQ(0, ::GetWindowLongPtrW(view, GWL_STYLE) & WS_VSCROLL);
 

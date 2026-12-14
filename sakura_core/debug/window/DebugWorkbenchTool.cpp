@@ -13,8 +13,10 @@
 #include "debug/runtime/LocalDebugService.h"
 #include "workbench/controls/CInputBoxGeometry.h"
 #include "workbench/layout/WorkbenchIds.h"
+#include "workbench/viewcontainer/ViewPaneChrome.h"
 
 #include <CommCtrl.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <array>
@@ -26,7 +28,9 @@ namespace {
 
 using State = runtime::LocalDebugState;
 using Snapshot = runtime::LocalDebugSnapshot;
+namespace panes = workbench::viewcontainer;
 constexpr wchar_t kClassName[] = L"SakuraDebugWorkbenchTool";
+constexpr UINT kStatusTextFlags = DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL;
 
 enum Control {
 	Configuration = 1, Start, Continue, Restart, Stop, Session, Status,
@@ -144,6 +148,7 @@ private:
 	unsigned dpi = 96;
 	bool closed = false;
 	bool visible = false;
+	bool sidebarLayoutDirty = true;
 	std::array<bool, 3> expanded{ true, true, true };
 
 	// Keep labels and the represented row identities together. Launch payloads
@@ -182,30 +187,33 @@ private:
 		for (int i = 1; i < Count; ++i) {
 			if (!controls[i]) continue;
 			const auto font = (i == Transcript || i == Expression) ? text.Get() : chrome.Get();
-			::SendMessageW(controls[i], WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+			SetWindowFont(controls[i], font, IsConsole());
 		}
 	}
 
 	bool CreateControls(HINSTANCE instance)
 	{
 		auto add = [&](Control id, LPCWSTR type, DWORD style) {
-			controls[id] = ::CreateWindowExW(0, type, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style,
+			const auto visibility = IsConsole() ? WS_VISIBLE : 0;
+			controls[id] = ::CreateWindowExW(0, type, L"", WS_CHILD | WS_CLIPSIBLINGS | visibility | style,
 				0, 0, 0, 0, window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
 			return controls[id] != nullptr;
 		};
 		constexpr auto dropdown = CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP;
 		constexpr auto button = BS_OWNERDRAW | WS_TABSTOP;
 		if (!IsConsole()) {
-			if (!add(Configuration, L"COMBOBOX", dropdown)) return false;
-			for (auto id : { Start, Continue, Restart, Stop, ToggleBreakpoint }) {
+			if (!add(Start, L"BUTTON", button) || !add(Configuration, L"COMBOBOX", dropdown)) return false;
+			for (auto id : { Continue, Restart, Stop }) {
 				if (!add(id, L"BUTTON", button)) return false;
 			}
+			if (!add(Session, L"COMBOBOX", dropdown) || !add(Status, L"STATIC", SS_OWNERDRAW)) return false;
 			for (std::size_t i = 0; i < lists.size(); ++i) {
-				if (!add(headings[i], L"BUTTON", button) ||
-					!add(lists[i], L"LISTBOX", WS_VSCROLL | WS_HSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT)) {
+				if (!add(headings[i], L"BUTTON", button)) return false;
+				if (lists[i] == Breakpoints && !add(ToggleBreakpoint, L"BUTTON", button)) return false;
+				if (!add(lists[i], L"LISTBOX", WS_VSCROLL | WS_HSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT))
 					return false;
-				}
 			}
+			return true;
 		} else {
 			if (!add(Transcript, L"EDIT", ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL | WS_TABSTOP)
 				|| !add(Expression, L"EDIT", WS_TABSTOP | ES_AUTOHSCROLL)) return false;
@@ -219,33 +227,25 @@ private:
 	{
 		RECT rect{};
 		if (!window || !::GetClientRect(window, &rect)) return;
+		if (!IsConsole()) {
+			ArrangeSidebar(static_cast<int>(rect.right), static_cast<int>(rect.bottom));
+			return;
+		}
 		const int gap = Scale(4);
 		const int width = (std::max)(0, static_cast<int>(rect.right) - 2 * gap);
 		const int height = static_cast<int>(rect.bottom);
 		const int row = Scale(26);
-		const int header = Scale(22);
 		int top = gap;
 		auto place = [&](Control id, int x, int y, int w, int h) {
 			if (!controls[id]) return;
 			::SetWindowPos(controls[id], nullptr, x, y, (std::max)(0, w), (std::max)(0, h),
 				SWP_NOZORDER | SWP_NOACTIVATE);
 		};
-		if (!IsConsole()) {
-			const int start = (std::min)(Scale(68), width / 3);
-			place(Start, gap, top, start, row);
-			place(Configuration, start + gap * 2, top, width - start - gap, row * 9);
-			top += row + gap;
-			const int third = (width - gap * 2) / 3;
-			place(Continue, gap, top, third, row);
-			place(Restart, third + gap * 2, top, third, row);
-			place(Stop, (third + gap) * 2 + gap, top, width - (third + gap) * 2, row);
-			top += row + gap;
-		}
-		if (IsConsole()) ::ShowWindow(controls[Session], displayed.sessions.empty() ? SW_HIDE : SW_SHOWNA);
-		if (IsConsole() && displayed.sessions.empty()) {
+		::ShowWindow(controls[Session], displayed.sessions.empty() ? SW_HIDE : SW_SHOWNA);
+		if (displayed.sessions.empty()) {
 			place(Status, gap, top + gap, width, row);
 			top += row + gap;
-		} else if (IsConsole() && width >= Scale(420)) {
+		} else if (width >= Scale(420)) {
 			const int selector = (std::min)(width / 2, Scale(320));
 			place(Session, gap, top, selector, row * 9);
 			place(Status, selector + 2 * gap, top, width - selector - gap, row + gap);
@@ -256,31 +256,111 @@ private:
 			place(Status, gap, top, width, Scale(36));
 			top += Scale(36) + gap;
 		}
-		if (IsConsole()) {
-			const int inputTop = (std::max)(0, height - row - gap);
-			place(Transcript, gap, top, width, inputTop - top - gap);
-			expressionFrame = { gap, inputTop, gap + width, inputTop + row };
-			const auto line = workbench::controls::CenterSingleLineEditor(
-				expressionFrame, expressionLineHeight, Scale(5), Scale(16));
-			place(Expression, line.left, line.top, line.right - line.left, line.bottom - line.top);
-			::InvalidateRect(window, nullptr, TRUE);
-			return;
+		const int inputTop = (std::max)(0, height - row - gap);
+		place(Transcript, gap, top, width, inputTop - top - gap);
+		expressionFrame = { gap, inputTop, gap + width, inputTop + row };
+		const auto line = workbench::controls::CenterSingleLineEditor(
+			expressionFrame, expressionLineHeight, Scale(5), Scale(16));
+		place(Expression, line.left, line.top, line.right - line.left, line.bottom - line.top);
+		::InvalidateRect(window, nullptr, TRUE);
+	}
+
+	int MeasureStatus(int width) const
+	{
+		const auto label = ReadText(controls[Status]);
+		RECT bounds{ 0, 0, width, 0 };
+		if (const auto dc = ::GetDC(window)) {
+			const auto previous = ::SelectObject(dc, chrome.Get());
+			::DrawTextW(dc, label.c_str(), -1, &bounds, kStatusTextFlags | DT_CALCRECT);
+			if (previous) ::SelectObject(dc, previous);
+			::ReleaseDC(window, dc);
 		}
-		int remaining = (std::max)(0, height - top - header * 3 - row - gap * 2);
-		auto open = std::count(expanded.begin(), expanded.end(), true);
-		for (std::size_t i = 0; i < headings.size(); ++i) {
-			place(headings[i], 0, top, rect.right, header);
-			top += header;
-			if (expanded[i]) {
-				const int size = remaining / static_cast<int>(open);
-				place(lists[i], gap, top, width, size);
-				remaining -= size;
-				--open;
-				top += size;
+		return (std::max)(Scale(18), static_cast<int>(bounds.bottom));
+	}
+
+	void ArrangeSidebar(int width, int height)
+	{
+		if (!controls[Status]) return;
+		sidebarLayoutDirty = false;
+		std::array<RECT, Count> bounds{};
+		const bool hasLaunch = !configurations.empty();
+		const bool hasSession = !displayed.sessions.empty();
+		const int inset = Scale(panes::kViewPaneRowInsetDip);
+		const int gap = Scale(4);
+		const int row = Scale(26);
+		const int header = Scale(panes::kViewPaneHeaderDip);
+		const int innerWidth = (std::max)(0, width - 2 * inset);
+		int top = Scale(8);
+		auto place = [&](Control id, int left, int y, int w, int h) {
+			if (w > 0 && h > 0) bounds[id] = { left, y, left + w, y + h };
+		};
+		if (hasLaunch) {
+			const int button = (std::min)(Scale(64), innerWidth / 3);
+			place(Start, inset, top, button, row);
+			place(Configuration, inset + button + gap, top, innerWidth - button - gap, row * 9);
+			top += row + gap;
+		}
+		const int statusHeight = MeasureStatus(innerWidth);
+		place(Status, inset, top + gap, innerWidth, statusHeight);
+		top += statusHeight + 2 * gap;
+		if (hasSession) {
+			place(Session, inset, top, innerWidth, row * 9);
+			top += row + gap;
+			if (::IsWindowEnabled(controls[Continue]) || ::IsWindowEnabled(controls[Restart]) || ::IsWindowEnabled(controls[Stop])) {
+				const int buttonsWidth = (std::max)(0, innerWidth - gap * 2);
+				for (const auto id : { Continue, Restart, Stop }) {
+					const int index = id - Continue;
+					const int left = index * buttonsWidth / 3;
+					place(id, inset + left + index * gap, top, (index + 1) * buttonsWidth / 3 - left, row);
+				}
+				top += row + gap;
 			}
-			::ShowWindow(controls[lists[i]], expanded[i] ? SW_SHOWNA : SW_HIDE);
 		}
-		place(ToggleBreakpoint, gap, top + gap, width, row);
+		const auto first = hasLaunch || hasSession ? std::size_t{ 0 } : lists.size() - 1;
+		const int actionHeight = row + 2 * gap;
+		const std::array<panes::ViewPaneSize, 3> sizes{{
+			{ !expanded[0], 40, 0 }, { !expanded[1], 30, 0 }, { !expanded[2], 20 + actionHeight, actionHeight },
+		}};
+		const auto stack = panes::BuildViewPaneStackLayout(std::span(sizes).subspan(first),
+			(std::max)(0, height - top), header);
+		for (std::size_t i = first; i < lists.size() && stack.valid; ++i) {
+			const auto& frame = stack.panes[i - first];
+			place(headings[i], 0, top + frame.top, width, header);
+			if (!expanded[i]) continue;
+			int bodyTop = frame.headerBottom;
+			if (lists[i] == Breakpoints) {
+				place(ToggleBreakpoint, inset, top + bodyTop + gap, innerWidth, row);
+				bodyTop += actionHeight;
+			}
+			place(lists[i], 0, top + bodyTop, width, frame.bottom - bodyTop);
+		}
+
+		// Position and show style commit together. Repaint the parent and all
+		// children after the batch so no old body survives a pane collapse.
+		const auto focus = ::GetFocus();
+		const auto flags = [](const RECT& rect) {
+			return SWP_NOREDRAW | SWP_NOACTIVATE | SWP_NOZORDER |
+				(::IsRectEmpty(&rect) ? SWP_HIDEWINDOW : SWP_SHOWWINDOW);
+		};
+		HDWP batch = ::BeginDeferWindowPos(Count - 1);
+		for (int i = 1; i < Count && batch; ++i) {
+			if (!controls[i]) continue;
+			const auto& rect = bounds[i];
+			batch = ::DeferWindowPos(batch, controls[i], nullptr, rect.left, rect.top,
+				rect.right - rect.left, rect.bottom - rect.top, flags(rect));
+		}
+		if (!batch || !::EndDeferWindowPos(batch)) {
+			for (int i = 1; i < Count; ++i) {
+				if (!controls[i]) continue;
+				const auto& rect = bounds[i];
+				::SetWindowPos(controls[i], nullptr, rect.left, rect.top,
+					rect.right - rect.left, rect.bottom - rect.top, flags(rect));
+			}
+		}
+		if (focus && ::IsChild(window, focus) && !::IsWindowVisible(focus) && ::IsWindowVisible(window)) {
+			::SetFocus(controls[headings[first]]);
+		}
+		::RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 	}
 
 	void Labels()
@@ -305,26 +385,44 @@ private:
 	{
 		const auto section = std::find(headings.begin(), headings.end(), static_cast<Control>(item.CtlID));
 		const bool heading = section != headings.end();
+		const auto previousFont = ::SelectObject(item.hDC, chrome.Get());
+		const auto label = ReadText(item.hwndItem);
 		const bool primary = !heading && (item.itemState & ODS_DISABLED) == 0
 			&& (item.CtlID == Start || item.CtlID == Continue);
-		const auto color = primary
+		const auto color = heading ? palette.sideBar : primary
 			? ((item.itemState & ODS_SELECTED) ? palette.buttonHoverBackground : palette.buttonBackground) : palette.raised;
 		const auto foreground = (item.itemState & ODS_DISABLED) ? palette.disabledText
 			: (primary ? palette.buttonForeground : palette.primaryText);
+		const auto brush = static_cast<HBRUSH>(::GetStockObject(DC_BRUSH));
 		::SetDCBrushColor(item.hDC, color.ToColorRef());
-		::FillRect(item.hDC, &item.rcItem, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
-		::SetTextColor(item.hDC, foreground.ToColorRef());
-		::SetBkMode(item.hDC, TRANSPARENT);
+		::FillRect(item.hDC, &item.rcItem, brush);
 		RECT content = item.rcItem;
-		std::wstring label;
 		if (heading) {
-			label = expanded[section - headings.begin()] ? L"\u25BE  " : L"\u25B8  ";
-			content.left += Scale(6);
+			panes::PaintViewPaneHeader(item.hDC, content, label, !expanded[section - headings.begin()],
+				true, dpi, palette);
+		} else {
+			::SetTextColor(item.hDC, foreground.ToColorRef());
+			::SetBkMode(item.hDC, TRANSPARENT);
+			::DrawTextW(item.hDC, label.c_str(), -1, &content,
+				DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_CENTER);
 		}
-		label += ReadText(item.hwndItem);
-		::DrawTextW(item.hDC, label.c_str(), -1, &content, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS
-			| DT_NOPREFIX | (heading ? DT_LEFT : DT_CENTER));
-		if ((item.itemState & ODS_FOCUS) != 0) ::DrawFocusRect(item.hDC, &item.rcItem);
+		if (::GetFocus() == item.hwndItem && !(item.itemState & ODS_NOFOCUSRECT)) {
+			::SetDCBrushColor(item.hDC, palette.accent.ToColorRef());
+			::FrameRect(item.hDC, &item.rcItem, brush);
+		}
+		if (previousFont) ::SelectObject(item.hDC, previousFont);
+	}
+
+	void DrawStatus(const DRAWITEMSTRUCT& item) const
+	{
+		const auto font = ::SelectObject(item.hDC, chrome.Get());
+		::FillRect(item.hDC, &item.rcItem, background);
+		::SetTextColor(item.hDC, palette.primaryText.ToColorRef());
+		::SetBkMode(item.hDC, TRANSPARENT);
+		auto bounds = item.rcItem;
+		const auto label = ReadText(item.hwndItem);
+		::DrawTextW(item.hDC, label.c_str(), -1, &bounds, kStatusTextFlags);
+		if (font) ::SelectObject(item.hDC, font);
 	}
 
 	void ReadLaunchOptions(const DebugLaunchContext& source)
@@ -338,10 +436,10 @@ private:
 		const auto index = sameFolder && found != names.end() ? static_cast<int>(found - names.begin()) : 0;
 		selectedName = names.empty() ? std::wstring{} : names[index];
 		if (controls[Configuration] && (!sameFolder || names != configurations || previous != selectedName
-			|| ::SendMessageW(controls[Configuration], CB_GETCOUNT, 0, 0) == 0)) {
-			if (names.empty()) SetItems(controls[Configuration], { LS(STR_WORKBENCH_DEBUG_CONFIGURATION) }, 0, true);
-			else SetItems(controls[Configuration], names, index, true);
+			|| (!names.empty() && ::SendMessageW(controls[Configuration], CB_GETCOUNT, 0, 0) == 0))) {
+			SetItems(controls[Configuration], names, index, true);
 		}
+		sidebarLayoutDirty |= configurations.empty() != names.empty();
 		configurations = std::move(names);
 		folder = source.workspaceFolder;
 		launchDiagnostic = source.diagnostic;
@@ -435,6 +533,7 @@ private:
 
 	void RenderSidebar(const Snapshot& next, bool relabel)
 	{
+		sidebarLayoutDirty |= displayed.state != next.state || displayed.sessions.empty() != next.sessions.empty();
 		const bool paused = next.state == State::Paused;
 		const bool running = paused || next.state == State::Running;
 		::EnableWindow(controls[Continue], paused);
@@ -534,7 +633,13 @@ private:
 		if (label.empty() && !IsConsole()) label = launchDiagnostic;
 		if (label.empty() && IsConsole() && next.pendingEvaluations) label = LS(STR_WORKBENCH_DEBUG_BUSY);
 		if (label.empty()) label = StateLabel(next.state);
-		if (label != ReadText(controls[Status])) ::SetWindowTextW(controls[Status], label.c_str());
+		if (label != ReadText(controls[Status])) {
+			const bool defer = !IsConsole() && (::GetWindowLongPtrW(controls[Status], GWL_STYLE) & WS_VISIBLE) != 0;
+			if (defer) ::SendMessageW(controls[Status], WM_SETREDRAW, FALSE, 0);
+			::SetWindowTextW(controls[Status], label.c_str());
+			if (defer) ::SendMessageW(controls[Status], WM_SETREDRAW, TRUE, 0);
+			sidebarLayoutDirty = true;
+		}
 		if (IsConsole()) {
 			RenderConsole(next);
 		} else {
@@ -543,7 +648,7 @@ private:
 		const bool sessionVisibilityChanged = IsConsole() && (relabel ||
 			displayed.sessions.empty() != next.sessions.empty());
 		displayed = std::move(next);
-		if (sessionVisibilityChanged) Arrange();
+		if (IsConsole() ? sessionVisibilityChanged : sidebarLayoutDirty) Arrange();
 	}
 
 	bool IsCurrent() const
@@ -670,22 +775,25 @@ private:
 				self->window = nullptr;
 				self->closed = true;
 				break;
-			case WM_SIZE:
-				self->Arrange();
-				return 0;
 			case WM_COMMAND:
 				if (LOWORD(wParam) == Expression && (HIWORD(wParam) == EN_SETFOCUS || HIWORD(wParam) == EN_KILLFOCUS))
 					::InvalidateRect(hwnd, &self->expressionFrame, TRUE);
 				if (LOWORD(wParam) > 0 && LOWORD(wParam) < Count && lParam &&
-					reinterpret_cast<HWND>(lParam) == self->controls[LOWORD(wParam)]) {
+					GET_WM_COMMAND_HWND(wParam, lParam) == self->controls[LOWORD(wParam)]) {
 					self->Command(static_cast<Control>(LOWORD(wParam)), HIWORD(wParam));
 					return 0;
 				}
 				break;
 			case WM_DRAWITEM:
-				if (lParam && reinterpret_cast<DRAWITEMSTRUCT*>(lParam)->CtlType == ODT_BUTTON) {
-					self->DrawButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
-					return TRUE;
+				if (const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)) {
+					if (item->CtlType == ODT_BUTTON) {
+						self->DrawButton(*item);
+						return TRUE;
+					}
+					if (item->CtlType == ODT_STATIC && item->hwndItem == self->controls[Status]) {
+						self->DrawStatus(*item);
+						return TRUE;
+					}
 				}
 				break;
 			case WM_ERASEBKGND:
@@ -776,7 +884,7 @@ void DebugWorkbenchTool::Layout(const RECT& rect, unsigned int dpi)
 	}
 	::SetWindowPos(view.window, nullptr, rect.left, rect.top,
 		(std::max)(0L, rect.right - rect.left), (std::max)(0L, rect.bottom - rect.top),
-		SWP_NOACTIVATE | SWP_NOZORDER);
+		SWP_NOACTIVATE | SWP_NOZORDER | (view.IsConsole() ? 0 : SWP_NOREDRAW));
 	view.Arrange();
 }
 
@@ -792,7 +900,8 @@ void DebugWorkbenchTool::Activate()
 	if (view.IsConsole()) {
 		::SetFocus(view.controls[::IsWindowEnabled(view.controls[Expression]) ? Expression : Transcript]);
 	} else {
-		::SetFocus(view.controls[view.configurations.empty() ? ToggleBreakpoint : Configuration]);
+		::SetFocus(view.controls[!view.configurations.empty() ? Configuration :
+			view.displayed.sessions.empty() ? BreakpointsHeading : VariablesHeading]);
 	}
 }
 

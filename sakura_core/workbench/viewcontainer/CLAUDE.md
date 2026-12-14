@@ -47,6 +47,13 @@
   `UiaReturnRawElementProvider(hwnd, 0, 0, nullptr)` at WM_DESTROY; reject
   WM_GETOBJECT during revocation. Invalidation alone does not clear Windows'
   HWND/event map and failed the combined UIA test despite passing in isolation.
+- **Side Bar presentation (#470).** The left and right `CWorkbenchPanelHost`
+  windows buffer their own title, actions and descendant page windows together.
+  Keep that boundary at the Side Bar. The bottom Panel owns its presentation.
+  Reserve repaint during page attachment, and let the committed layout present
+  the final state. A synchronous child paint can expose the previous title.
+  Verify both themes by capturing the visible Part throughout the switch.
+  Check the title and body separately against the two settled frames.
 - **Who publishes the frame decides whether a switch flickers (2026-09-11, #298).**
   `CSenpViewContainers::Impl::Layout` runs several times for one Side Bar page
   switch -- `Attach`, `LayoutProjection`, then `SetProjectionVisible` -- so a
@@ -104,6 +111,12 @@
   Paint both `WM_PAINT` and `WM_PRINTCLIENT`, and invalidate visible wrappers
   when the palette changes. `ContributedPageTransaction.EmptyOutlinePagePaintsTheSelectedSideBarColor`
   checks the empty page and both dark and light palette projections.
+- A retained Outline uses the shared ViewPane header and can outlive a native
+  child theme reset. On repeated palette projection, `CDlgFuncList::SyncColor`
+  checks the tree and list colors before reusing the cached appearance.
+  In Light, compare the Outline background before and after Explorer to
+  Search to Explorer, then resize it. The empty native tree must keep the
+  Side Bar background throughout.
 - Current supported placement is within this owner cohort. A product-owned or
   foreign cohort page without a retained-View transfer contract returns
   `Unsupported`. The pure catalog can describe a wider destination; that alone

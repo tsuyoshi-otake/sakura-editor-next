@@ -64,6 +64,28 @@ TEST(ActivityBarModel, HorizontalLayoutUsesNormalOrderForGlobalActions)
 	EXPECT_EQ(35, model.GetPreferredHeightPixels());
 }
 
+TEST(ActivityBarModel, SourceControlBadgeUsesThePublishedCountAndVSCodeNumberFormat)
+{
+	ActivityBarModel model(ActivityBarOrientation::Horizontal);
+	constexpr auto id = "workbench.view.scm";
+	model.SetViewContainerBadge(id, ActivityBarNumberBadge{ 1 });
+	model.SetEntries({ ViewContainer(id), ViewContainer("other") });
+	model.SetViewport(260, 35, 96);
+	ASSERT_TRUE(model.GetButton(0).badge);
+	EXPECT_EQ(L"1", FormatActivityBarBadge(model.GetButton(0).badge->Number()));
+	EXPECT_FALSE(model.GetButton(1).badge);
+	EXPECT_EQ(L"99", FormatActivityBarBadge(99));
+	EXPECT_EQ(L"100", FormatActivityBarBadge(100));
+	EXPECT_EQ(L"999", FormatActivityBarBadge(999));
+	EXPECT_EQ(L"1K", FormatActivityBarBadge(1000));
+	EXPECT_EQ(L"1K+", FormatActivityBarBadge(1001));
+	EXPECT_EQ(L"12K", FormatActivityBarBadge(12000));
+	EXPECT_EQ(L"12K+", FormatActivityBarBadge(12345));
+	model.SetViewContainerBadge(id, ActivityBarNumberBadge{ 0 });
+	EXPECT_FALSE(model.GetButton(0).badge);
+	EXPECT_TRUE(FormatActivityBarBadge(0).empty());
+}
+
 TEST(ActivityBarModel, HorizontalCompactGeometryScalesAtSupportedDpis)
 {
 	struct Expectation {

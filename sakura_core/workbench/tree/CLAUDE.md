@@ -100,6 +100,13 @@
   unnecessary nested drag-detection loop. Set `TVS_NONEVENHEIGHT` so 22 DIP is
   exactly 33 pixels at 144 DPI. Share the View/SCM palette, 22-DIP rows, 16-DIP
   icons and overlay scrollbar, and update the surface palette when moving Parts.
+- The contributed row painter fits the full item label before spending any
+  width on its description, with a 12-DIP trailing inset shared by inline
+  actions. This follows VS Code's inline resource label and
+  [custom tree gutter](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/browser/parts/views/media/views.css).
+  The Explorer-sized disclosure chevron sits in the native expand region and
+  an optional status icon uses the same content origin as an iconless label.
+  Native TreeView hit regions and hierarchy determine row indentation.
 - A single native timer covers the earliest admitted load deadline and stops
   when no request remains. A posted, coalesced UI update handles changed
   branches. No idle timer, automatic error retry, or per-item polling is allowed.

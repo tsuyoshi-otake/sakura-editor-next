@@ -27,8 +27,7 @@ constexpr int kDefaultDpi = 96;
 std::wstring FormatActivityBarBadge(int number)
 {
 	if (number <= 0) return {};
-	if (number > 999) return std::to_wstring(number / 1000) + L"K+";
-	if (number > 99) return L"99+";
+	if (number >= 1000) return std::to_wstring(number / 1000) + (number % 1000 == 0 ? L"K" : L"K+");
 	return std::to_wstring(number);
 }
 

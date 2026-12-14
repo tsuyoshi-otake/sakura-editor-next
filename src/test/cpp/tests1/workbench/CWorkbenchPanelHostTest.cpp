@@ -220,6 +220,18 @@ TEST(WorkbenchPanelHost, CancelResizeDoesNotCallModelCommit)
 	host.Close();
 }
 
+TEST(WorkbenchPanelHost, BuffersTheTitleAndNativePageTogetherOnlyInTheSideBars)
+{
+	for (const auto edge : { workbench::WorkbenchEdge::Left, workbench::WorkbenchEdge::Right,
+		workbench::WorkbenchEdge::Bottom }) {
+		workbench::CWorkbenchPanelHost host(edge, 280);
+		ASSERT_TRUE(host.Create(::GetDesktopWindow(), ::GetModuleHandleW(nullptr), std::make_unique<RecordingTool>()));
+		const auto style = ::GetWindowLongPtrW(host.GetHwnd(), GWL_EXSTYLE);
+		EXPECT_EQ(edge != workbench::WorkbenchEdge::Bottom, (style & WS_EX_COMPOSITED) != 0);
+		host.Close();
+	}
+}
+
 TEST(WorkbenchPanelHost, GivesBottomToolTheCompleteClientForItsOwnedHeader)
 {
 	workbench::CWorkbenchPanelHost host(workbench::WorkbenchEdge::Bottom, 220);
@@ -281,7 +293,7 @@ TEST(WorkbenchPanelHost, OwnsViewContainerTitleOverflowGeometry)
 	host.Layout(RECT{ 0, 0, 360, 500 }, 96);
 	host.Show();
 
-	const HWND button = ::FindWindowExW(host.GetHwnd(), nullptr, L"BUTTON",
+	const auto button = ::FindWindowExW(host.GetHwnd(), nullptr, L"BUTTON",
 		LS(STR_WORKBENCH_PANEL_MORE_ACTIONS));
 	ASSERT_NE(nullptr, button);
 	EXPECT_NE(0L, ::GetWindowLongPtrW(button, GWL_STYLE) & WS_VISIBLE);

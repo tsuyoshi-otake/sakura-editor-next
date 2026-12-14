@@ -1708,8 +1708,8 @@ TEST(ExplorerTool, ProductionWorkerRejectsOldRootsAndDebouncesDirectoryChanges)
 	::DestroyWindow(parent);
 }
 
-//! Client pixels of `window` as PrintWindow renders them, top-down BGRA.
-std::vector<std::uint32_t> CaptureClient(HWND window, int& width, int& height)
+//! Request a fresh client paint for row tests. PrintWindow includes the child rename box.
+std::vector<std::uint32_t> CaptureClient(HWND window, int& width, int& height, bool includeChildren = true)
 {
 	RECT client{};
 	if (!::GetClientRect(window, &client)) return {};
@@ -1728,7 +1728,11 @@ std::vector<std::uint32_t> CaptureClient(HWND window, int& width, int& height)
 	std::vector<std::uint32_t> pixels;
 	if (bitmap != nullptr && bits != nullptr) {
 		const auto previous = ::SelectObject(memory, bitmap);
-		(void)::PrintWindow(window, memory, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
+		if (includeChildren) {
+			(void)::PrintWindow(window, memory, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
+		} else {
+			::SendMessageW(window, WM_PRINTCLIENT, reinterpret_cast<WPARAM>(memory), PRF_CLIENT);
+		}
 		::GdiFlush();
 		const auto* first = static_cast<const std::uint32_t*>(bits);
 		pixels.assign(first, first + static_cast<std::size_t>(width) * height);
@@ -1738,6 +1742,98 @@ std::vector<std::uint32_t> CaptureClient(HWND window, int& width, int& height)
 	::DeleteDC(memory);
 	::ReleaseDC(nullptr, screen);
 	return pixels;
+}
+
+TEST(ExplorerTool, ResourceRowsPaintFullWidthSelectionAndHover)
+{
+	TemporaryDirectory root;
+	const auto folderPath = root.Path() / L"child";
+	ASSERT_TRUE(std::filesystem::create_directory(folderPath));
+	CreateEmptyFile(folderPath / L"nested.txt");
+	CreateEmptyFile(root.Path() / L"first.txt");
+	const cxx::ResourceHolder<&::DestroyWindow> parent{ CreateHiddenParentWindow() };
+	ASSERT_NE(nullptr, parent.get());
+	CExplorerTool tool;
+	tool.SetRoot(root.Path().wstring());
+	ASSERT_TRUE(tool.Create(parent.get()));
+	tool.Layout(RECT{ 0, 0, 400, 300 }, 96);
+	::ShowWindow(parent.get(), SW_SHOWNOACTIVATE);
+	const auto tree = ::FindWindowExW(tool.GetHwnd(), nullptr, WC_TREEVIEWW, nullptr);
+	ASSERT_NE(nullptr, tree);
+	ASSERT_TRUE(PumpMessagesUntil([&] {
+		return FindDirectChild(tree, kWorkspaceLevel, L"child")
+			&& FindDirectChild(tree, kWorkspaceLevel, L"first.txt");
+	}, std::chrono::seconds(2)));
+	const auto folder = FindDirectChild(tree, kWorkspaceLevel, L"child");
+	const auto file = FindDirectChild(tree, kWorkspaceLevel, L"first.txt");
+	ASSERT_TRUE(TreeView_Expand(tree, folder, TVE_EXPAND));
+	ASSERT_TRUE(PumpMessagesUntil([&] {
+		return FindDirectChild(tree, folder, L"nested.txt") != nullptr;
+	}, std::chrono::seconds(2)));
+	RECT folderText{};
+	RECT fileText{};
+	RECT nestedText{};
+	ASSERT_TRUE(TreeView_GetItemRect(tree, folder, &folderText, TRUE));
+	ASSERT_TRUE(TreeView_GetItemRect(tree, file, &fileText, TRUE));
+	ASSERT_TRUE(TreeView_GetItemRect(tree, FindDirectChild(tree, folder, L"nested.txt"), &nestedText, TRUE));
+	EXPECT_GE(nestedText.left - fileText.left, 12);
+	EXPECT_LE(nestedText.left - fileText.left, 16);
+
+	ExplorerPalette palette;
+	palette.background = RGB(248, 248, 248);
+	palette.text = RGB(59, 59, 59);
+	palette.focus = RGB(232, 232, 232);
+	palette.selectionText = RGB(200, 0, 0);
+	palette.inactiveSelection = RGB(228, 230, 241);
+	palette.hover = RGB(242, 242, 242);
+	tool.SetPalette(palette);
+
+	// A 32-bit DIB stores B, G, R in increasing byte order.
+	const auto dibColor = [](COLORREF color) {
+		return static_cast<std::uint32_t>(GetBValue(color) | (GetGValue(color) << 8) | (GetRValue(color) << 16));
+	};
+	auto expectRow = [&](const RECT& text, COLORREF fill, bool checkTwistie = false) {
+		int width = 0;
+		int height = 0;
+		const auto pixels = CaptureClient(tree, width, height, false);
+		ASSERT_FALSE(pixels.empty());
+		ASSERT_GT(width, 32);
+		ASSERT_GE(height, text.bottom);
+		const auto at = [&](int x, int y) {
+			return pixels[static_cast<std::size_t>(y) * width + x] & 0x00FFFFFFu;
+		};
+		const auto center = (text.top + text.bottom) / 2;
+		EXPECT_EQ(dibColor(fill), at(2, center));
+		EXPECT_EQ(dibColor(fill), at(width - 24, center));
+		if (checkTwistie) {
+			bool hasIcon = false;
+			const int folderLabelLeft = text.left - 16;
+			for (int y = text.top + 2; y < text.bottom - 2; ++y) {
+				for (int x = std::max(0, folderLabelLeft - 16); x < folderLabelLeft; ++x) {
+					const auto pixel = at(x, y);
+					if (((pixel >> 16) & 0xFF) > ((pixel >> 8) & 0xFF) + 20) hasIcon = true;
+				}
+			}
+			EXPECT_TRUE(hasIcon);
+		}
+	};
+
+	ASSERT_TRUE(TreeView_SelectItem(tree, folder));
+	::SetFocus(tree);
+	ASSERT_EQ(tree, ::GetFocus());
+	expectRow(folderText, palette.focus, true);
+	ASSERT_TRUE(TreeView_SelectItem(tree, file));
+	expectRow(fileText, palette.focus);
+	::SetFocus(parent.get());
+	ASSERT_NE(tree, ::GetFocus());
+	expectRow(fileText, palette.inactiveSelection);
+
+	// The row's trailing whitespace participates in hover.
+	::SendMessageW(tree, WM_MOUSEMOVE, 0, MAKELPARAM(300, (folderText.top + folderText.bottom) / 2));
+	expectRow(folderText, palette.hover);
+	::SendMessageW(tree, WM_MOUSELEAVE, 0, 0);
+	expectRow(folderText, palette.background);
+	EXPECT_EQ(file, TreeView_GetSelection(tree));
 }
 
 // #205: a folder row paints its own label one icon width left of where the

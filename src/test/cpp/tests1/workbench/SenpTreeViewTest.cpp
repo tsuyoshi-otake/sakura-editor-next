@@ -10,6 +10,7 @@
 #include "workbench/SenpExtensionActivation.h"
 #include "workbench/viewcontainer/ViewContainerPagePool.h"
 #include "workbench/layout/WorkbenchLayoutStateService.h"
+#include "workbench/rendering/CGdiBackBuffer.h"
 #include <CommCtrl.h>
 #include <oleacc.h>
 #include <UIAutomation.h>
@@ -211,6 +212,66 @@ TEST_F(SenpTreeView, LazyNativeHierarchyKeepsLeafAndCommandSemantics)
 	}
 	EXPECT_EQ(2, runtime->Calls().size());
 }
+TEST_F(SenpTreeView, LongTitleKeepsItsPaintWidthWhenADescriptionIsPresent)
+{
+	Create();
+	ASSERT_NE(nullptr, body);
+	auto longTitle = NativeItem(L"long");
+	longTitle.label = L"#470 " + std::wstring(84, L'W');
+	longTitle.description = L"Open - @contributor";
+	auto plainLong = longTitle;
+	plainLong.id = L"plainLong";
+	plainLong.description.clear();
+	auto shortTitle = longTitle;
+	shortTitle.id = L"short";
+	shortTitle.label = L"#471 Fix paint";
+	auto plainShort = shortTitle;
+	plainShort.id = L"plainShort";
+	plainShort.description.clear();
+	Complete({ longTitle, plainLong, shortTitle, plainShort });
+
+	rendering::CGdiBackBuffer buffer;
+	const HDC reference = ::GetDC(nullptr);
+	const bool ready = buffer.Ensure(reference, 400, 100);
+	::ReleaseDC(nullptr, reference);
+	ASSERT_TRUE(ready);
+	for (const auto mode : { theme::ThemeMode::Dark, theme::ThemeMode::Light }) {
+		Projection()->SetProjectionPalette(theme::CThemeService::PaletteFor(mode));
+		for (const int width : { 218, 280, 400 }) {
+			SCOPED_TRACE(width);
+			Projection()->LayoutProjection({ 0, 0, width, 620 }, { 0, 0, width, 620 }, 96);
+			std::array<RECT, 4> bounds{};
+			const auto first = TreeView_GetRoot(tree);
+			EXPECT_EQ(longTitle.label + L" - " + longTitle.description, Text(first));
+			auto item = first;
+			for (auto& row : bounds) {
+				ASSERT_NE(nullptr, item);
+				ASSERT_TRUE(TreeView_GetItemRect(tree, item, &row, FALSE));
+				NMTVCUSTOMDRAW draw{};
+				draw.nmcd.hdr = { tree, 1, NM_CUSTOMDRAW };
+				draw.nmcd.dwDrawStage = CDDS_ITEMPREPAINT;
+				draw.nmcd.hdc = buffer.Dc();
+				draw.nmcd.dwItemSpec = reinterpret_cast<DWORD_PTR>(item);
+				ASSERT_EQ(CDRF_SKIPDEFAULT, ::SendMessageW(body->Window(), WM_NOTIFY, 1, reinterpret_cast<LPARAM>(&draw)));
+				item = TreeView_GetNextSibling(tree, item);
+			}
+			RECT client{};
+			ASSERT_TRUE(::GetClientRect(tree, &client));
+			const auto differs = [&](std::size_t a, std::size_t b) {
+				for (int y = 0; y < TreeView_GetItemHeight(tree); ++y) {
+					for (int x = 0; x < client.right; ++x) {
+						if (::GetPixel(buffer.Dc(), x, bounds[a].top + y)
+							!= ::GetPixel(buffer.Dc(), x, bounds[b].top + y)) return true;
+					}
+				}
+				return false;
+			};
+			EXPECT_FALSE(differs(0, 1));
+			EXPECT_TRUE(differs(2, 3));
+		}
+	}
+}
+
 TEST_F(SenpTreeView, LocalizedHostRowsRefreshWithoutReloadingProviderState)
 {
 	Create();

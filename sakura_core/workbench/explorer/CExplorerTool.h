@@ -52,6 +52,8 @@ struct ExplorerPalette {
 	COLORREF inactiveSelection = RGB(0x38, 0x3E, 0x49);
 	COLORREF hover = RGB(0x2A, 0x2E, 0x36);
 	COLORREF selectionText = RGB(0xFF, 0xFF, 0xFF);
+	std::optional<COLORREF> selectionOutline;
+	std::optional<COLORREF> inactiveSelectionOutline;
 	COLORREF button = RGB(0xEB, 0x6A, 0x9A);
 	COLORREF buttonHover = RGB(0xF2, 0x83, 0xAD);
 	COLORREF buttonText = RGB(0xFF, 0xFF, 0xFF);

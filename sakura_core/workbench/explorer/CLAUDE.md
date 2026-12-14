@@ -90,10 +90,9 @@ Recorded divergences of this flow (omit, don't fake):
   `workbench.files.action.collapseExplorerFolders`. They resolve the active
   TreeView selection/root in `CExplorerTool`; the command registry remains the
   execution authority.
-- Tree rows are 22 DIP and use native disclosure buttons without the legacy
-  dotted TreeView connector lines. A transparent native image slot preserves
-  the TreeView geometry while the bundled icon theme paints each row. File rows
-  draw Seti, VS Code's own default file icon theme; see the icon section below.
+- Tree rows are 22 DIP and keep the native disclosure hit regions. A transparent
+  native image slot preserves the TreeView geometry. Explorer draws the row,
+  including Seti file icons, over that geometry.
 - **The icon-slot spacer needs a real mask, not a null one.** The image list is
   created with `ILC_COLOR32 | ILC_MASK`, and `ImageList_Add` with a `nullptr`
   mask on such a list does not mean "no mask": the entry keeps an all-zero,
@@ -111,12 +110,9 @@ Recorded divergences of this flow (omit, don't fake):
   reserves the image width for every item as soon as it has an image list, and
   `I_IMAGENONE` does not opt one item out. Verified 2026-08-19 on x64 Debug, both
   when the value is applied at insertion time and when it is applied afterwards
-  through `TVM_SETITEM`: folder and file labels stayed aligned. `PaintDirectoryRow`
-  therefore draws the folder row -- background, twistie, and label -- under
-  `CDRF_SKIPDEFAULT`, which is the only correct way to place the label. Do not
-  "fix" this by shifting the label in post-paint over text the control already
-  drew, and do not extend the hand-drawn path to file rows: a file label already
-  sits one icon width right of its twistie, which is where upstream puts it too.
+  through `TVM_SETITEM`: folder and file labels stayed aligned. `PaintTreeRow`
+  draws resource rows under `CDRF_SKIPDEFAULT`. Files keep the native text
+  column and the icon slot. Folders reclaim the icon slot for their labels.
   - The label's left edge is the reserved slot's left edge (`text.left - side`),
     so a folder name lines up with the column a sibling file's icon starts in,
     exactly as upstream does.
@@ -126,10 +122,24 @@ Recorded divergences of this flow (omit, don't fake):
     touches the name it discloses. Measured against real VS Code on 2026-08-20,
     upstream leaves about 6 px between the chevron ink and the label and this
     leaves about 5 px.
-  - `CDRF_SKIPDEFAULT` suppresses the control's button *glyph*, not its button
-    *hit region*, so expansion still runs through the control's own input
-    handling and `TVN_ITEMEXPANDING`. The selection fill keeps the control's own
-    width at the new left edge, so a selected folder and a selected file match.
+  - Expansion still runs through the control's own button hit region, keyboard
+    handling, and `TVN_ITEMEXPANDING`.
+  - **List states span the full row (#470).** The resource row fill covers the
+    twistie, icon, label, and decoration columns. Selection changes invalidate
+    both involved rows, focus changes invalidate the selected row, and moving
+    the pointer invalidates the previous and current hover rows. Hover covers
+    the whole row while file activation still uses the native icon and label
+    hit regions. Loading and provisional create labels keep native painting.
+  - **Theme projection.** The row consumes `list.activeSelectionBackground`,
+    `list.activeSelectionForeground`, `list.hoverBackground`, and
+    `list.focusAndSelectionOutline`. The palette still lacks custom overrides
+    for `list.inactiveSelectionBackground` and `list.activeSelectionIconForeground`
+    in this projection. It uses VS Code's per-kind inactive selection defaults
+    and the selected label foreground for the codicon. Windows High Contrast
+    uses system colors and a visible outline in both focus states.
+  - `ExplorerTool.ResourceRowsPaintFullWidthSelectionAndHover` samples the row
+    fill on both sides of the text, checks the selected chevron, and exercises
+    inactive selection, hover past the label, and native expansion geometry.
   - A file row is a leaf and carries no twistie, so this hand-drawn chevron is
     the only disclosure glyph in the view; no row is left without one.
   - **A folder's rename box follows the hand-drawn label (#205).** The control
@@ -143,7 +153,7 @@ Recorded divergences of this flow (omit, don't fake):
     applied per move and never accumulates. File rows and the create row
     (lParam 0, painted by the control) keep the control's own placement.
     - Tried and not kept, because disabling each left the regression test
-      green: clipping the edit out of `PaintDirectoryRow`, and
+      green: clipping the edit out of the custom row painter, and
       `SWP_NOCOPYBITS` on the shifted move.
     - Scrolling never re-applies the shift. The control dismisses the box on
       `WM_VSCROLL` (the scrollbar and the wheel, which sends the same
@@ -385,10 +395,9 @@ provider half.
   The bubble is 14 DIP at `opacity: .4` with a 14 DIP right inset. GDI has no
   alpha, so both opacities are composited against the row's actual fill by
   `BlendColor`; do not substitute a hand-picked dimmer color.
-- A selected row in a focused list keeps the selection foreground, never the
-  decoration color. That is upstream's
-  `.monaco-list:focus .selected .monaco-icon-label { color: inherit !important }`,
-  not a legibility workaround, so it must survive any repaint change here.
+- A selected row in a focused list uses the selection foreground for both label
+  and badge. This follows upstream's focused `.selected .monaco-icon-label` and
+  `.monaco-decoration-badge-content` rules.
 - `git.decorations.enabled`, `explorer.decorations.colors`, and
   `explorer.decorations.badges` are read by `CEditWnd`. Disabling colors or
   badges suppresses that half only; disabling the feature clears the table so no

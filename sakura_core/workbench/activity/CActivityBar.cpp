@@ -36,12 +36,6 @@ constexpr int kIndicatorWidthDip = 2;
 constexpr UINT kLocationDefaultCommand = 1;
 constexpr UINT kLocationTopCommand = 2;
 constexpr UINT kLocationBottomCommand = 3;
-// The activity indicator dot is anchored to the glyph rather than its action
-// item so it remains inside both the 42-DIP vertical and 26-DIP compact item.
-// See PaintBadge for why this is a dot and not upstream's number pill.
-constexpr int kBadgeDotDiameterDip = 8;
-constexpr int kBadgeDotLeftFromIconRightDip = 7;
-constexpr int kBadgeDotTopFromIconBottomDip = 3;
 
 [[nodiscard]] int ScaleDip(int dip, unsigned int dpi) noexcept
 {
@@ -611,51 +605,66 @@ void CActivityBar::EnsureIconFont() noexcept
 	m_iconFont = ::CreateFontIndirectW(&font);
 }
 
-/*!
-	@brief Draws one ViewContainer's activity indicator.
-
-	Documented divergence (owner request, 2026-08-20): upstream's
-	`compositeBarActions.css` renders a `NumberBadge` as a pill carrying the count,
-	and this paints a plain dot at the glyph's bottom-right corner instead. The
-	count still decides *whether* the indicator appears -- upstream's own
-	"hide at zero or below" rule -- so nothing is faked here; only the count's
-	digits are dropped from the presentation. The dot uses the same
-	`activityBarBadge.background` role the pill would have used.
-*/
+//! paneCompositePart.css (compact) and activityaction.css (vertical).
 void CActivityBar::PaintBadge(HDC dc, const RECT& bounds, int number) noexcept
 {
-	if (dc == nullptr || number <= 0) return;
-	const unsigned int dpi = m_model.GetDpi();
-	const int diameter = std::max(2, ScaleDip(kBadgeDotDiameterDip, dpi));
-	const auto iconBounds = icons::CenteredIconBounds(
-		{ bounds.left, bounds.top, bounds.right, bounds.bottom }, m_model.GetIconSizeDip(), dpi);
-	RECT dot{ iconBounds.right - ScaleDip(kBadgeDotLeftFromIconRightDip, dpi),
-		iconBounds.bottom - ScaleDip(kBadgeDotTopFromIconBottomDip, dpi), 0, 0 };
-	dot.right = dot.left + diameter;
-	dot.bottom = dot.top + diameter;
-	if (dot.left < bounds.left) dot.left = bounds.left;
-	if (dot.top < bounds.top) dot.top = bounds.top;
-	if (dot.right > bounds.right) {
-		dot.right = bounds.right;
-		dot.left = std::max(bounds.left, dot.right - diameter);
+	if (!dc || number <= 0 || ::IsRectEmpty(&bounds)) return;
+	const auto text = activity::FormatActivityBarBadge(number);
+	const int length = static_cast<int>(text.size());
+	const auto dpi = m_model.GetDpi();
+	const bool compact = m_model.GetOrientation() == ActivityBarOrientation::Horizontal;
+	const bool smallText = compact && length >= 3;
+	const int height = ScaleDip(compact ? 13 : 16, dpi);
+	const int padding = ScaleDip(compact ? (smallText ? 3 : 2) : 4, dpi);
+
+	// At 96 DPI a compact pill is only 13 pixels high. Rasterize just the badge
+	// at 4x so GDI rounds neither the corners nor each digit to whole pixels.
+	constexpr int scale = 4;
+	const HFONT font = ::CreateFontW(-ScaleDip((smallText ? 8 : 9) * scale, dpi), 0, 0, 0,
+		FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+		ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+	const HDC layer = ::CreateCompatibleDC(dc);
+	if (font && layer) {
+		const auto oldFont = ::SelectObject(layer, font);
+		SIZE size{};
+		::GetTextExtentPoint32W(layer, text.data(), length, &size);
+		const int width = std::max(height, ::MulDiv(size.cx, 1, scale) + 2 * padding);
+		// The compact action is inset 1 DIP from the strip. The vertical
+		// action uses the same centre-relative offsets as VS Code's 48 DIP slot.
+		const LONG top = bounds.top + (compact ? ScaleDip(18, dpi) : (bounds.bottom - bounds.top) / 2);
+		const LONG right = compact ? bounds.right : (bounds.left + bounds.right) / 2 + ScaleDip(16, dpi);
+		const LONG left = std::max(bounds.left, right - width);
+		const int w = width * scale;
+		const int h = height * scale;
+		const HBITMAP bitmap = ::CreateCompatibleBitmap(dc, w, h);
+		if (bitmap) {
+			const auto oldBitmap = ::SelectObject(layer, bitmap);
+			// Preserve the icon and hover/selection colour under the rounded corners.
+			::StretchBlt(layer, 0, 0, w, h, dc, left, top, right - left, height, SRCCOPY);
+			::SelectObject(layer, ::GetStockObject(NULL_PEN));
+			::SelectObject(layer, ::GetStockObject(DC_BRUSH));
+			::SetDCBrushColor(layer, m_palette.badgeBackground);
+			::RoundRect(layer, 0, 0, w + 1, h + 1, h, h);
+			::SetBkMode(layer, TRANSPARENT);
+			::SetTextColor(layer, m_palette.badgeForeground);
+			// Centre the digits on the pixel grid. Segoe UI's line box leaves
+			// the ink half a pixel low, and GDI rounds odd advances to the right.
+			RECT label{ 0, 0, w - 1, h - scale };
+			::DrawTextW(layer, text.data(), length, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+			const int saved = ::SaveDC(dc);
+			if (saved) {
+				::SetStretchBltMode(dc, HALFTONE);
+				::SetBrushOrgEx(dc, 0, 0, nullptr);
+				::StretchBlt(dc, left, top, right - left, height, layer, 0, 0, w, h, SRCCOPY);
+				::RestoreDC(dc, saved);
+			}
+			::SelectObject(layer, oldBitmap);
+			::DeleteObject(bitmap);
+		}
+		::SelectObject(layer, oldFont);
 	}
-	if (dot.bottom > bounds.bottom) {
-		dot.bottom = bounds.bottom;
-		dot.top = std::max(bounds.top, dot.bottom - diameter);
-	}
-	const HBRUSH fill = ::CreateSolidBrush(m_palette.badgeBackground);
-	const HPEN pen = ::CreatePen(PS_SOLID, 1, m_palette.badgeBackground);
-	if (fill != nullptr && pen != nullptr) {
-		const HGDIOBJ previousBrush = ::SelectObject(dc, fill);
-		const HGDIOBJ previousPen = ::SelectObject(dc, pen);
-		// `Ellipse` excludes the right/bottom edge, so ask for one past the dot to
-		// get the requested diameter rather than one pixel less.
-		::Ellipse(dc, dot.left, dot.top, dot.right + 1, dot.bottom + 1);
-		::SelectObject(dc, previousPen);
-		::SelectObject(dc, previousBrush);
-	}
-	if (pen != nullptr) ::DeleteObject(pen);
-	if (fill != nullptr) ::DeleteObject(fill);
+	if (layer) ::DeleteDC(layer);
+	if (font) ::DeleteObject(font);
 }
 
 void CActivityBar::Paint() noexcept
@@ -771,7 +780,9 @@ void CActivityBar::Paint() noexcept
 		borderRect = { std::max(client.left, client.right - borderWidth), client.top,
 			client.right, client.bottom };
 	}
-	if (borderRect.right > borderRect.left && borderRect.bottom > borderRect.top) {
+	// An empty pane keeps its horizontal drop target but has no tab divider.
+	const bool showBorder = m_location == ActivityBarLocation::Default || !m_model.Entries().empty();
+	if (showBorder && borderRect.right > borderRect.left && borderRect.bottom > borderRect.top) {
 		const HBRUSH borderBrush = ::CreateSolidBrush(m_palette.border);
 		::FillRect(buffer, &borderRect, borderBrush);
 		::DeleteObject(borderBrush);

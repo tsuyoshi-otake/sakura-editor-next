@@ -103,8 +103,6 @@ public:
 private:
 	LRESULT HandleMessage(UINT message, WPARAM wParam, LPARAM lParam);
 	void LayoutChildren();
-	[[nodiscard]] HFONT AcquireCodiconFont(int height) noexcept;
-	void ReleaseCodiconFont() noexcept;
 	void Paint();
 	//! Draws an inset, vertically-centered, word-wrapped status message over the whole
 	//! client area, in the secondary text color.
@@ -130,8 +128,6 @@ private:
 	RECT m_bounds{};
 	RECT m_outlineHeader{};
 	unsigned int m_dpi = 96;
-	HFONT m_codiconFont = nullptr;
-	int m_codiconFontHeight = 0;
 	rendering::CGdiBackBuffer m_backBuffer;
 	//! The rendered ViewContainer's ID, empty for none.
 	std::string m_page;

@@ -1078,6 +1078,17 @@ TEST(ProjectsModel, PreferredAgentIdentitySelectsTheMatchingRowAndFallsBackWhenU
 
 // #411: the Sessions View lists the folder's sessions newest first, as top-level
 // rows of their own; the Projects View's tree no longer carries them.
+TEST(ProjectsPage, SessionTitleOmitsOnlyAKnownFolderPrefixWhenPainted)
+{
+	EXPECT_EQ(L"Fix the build", SessionTitleForDisplay(L"[project] Fix the build", L"C:\\code\\project"));
+	EXPECT_EQ(L"Fix the launch", SessionTitleForDisplay(L"[project]  Fix the launch", L"C:/code/project/"));
+	EXPECT_EQ(L"[other] Fix the build", SessionTitleForDisplay(L"[other] Fix the build", L"C:\\code\\project"));
+	EXPECT_EQ(L"[project]", SessionTitleForDisplay(L"[project]", L"C:\\code\\project"));
+	EXPECT_EQ(L"[project]   ", SessionTitleForDisplay(L"[project]   ", L"C:\\code\\project"));
+	EXPECT_EQ(L"[project]Fix the build", SessionTitleForDisplay(L"[project]Fix the build", L"C:\\code\\project"));
+	EXPECT_EQ(L"[project] Fix the build", SessionTitleForDisplay(L"[project] Fix the build", L""));
+}
+
 TEST(ProjectsModel, SessionsViewListsTheFolderSessionsApartFromTheProjectTree)
 {
 	const std::vector<ProjectEntry> projects{
@@ -2255,8 +2266,8 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	const std::wstring codexId = L"019a0000-0000-7000-8000-000000000001";
 	const std::wstring claudeId = L"0f1e2d3c-4b5a-4968-8776-655443322110";
 	const std::vector<AgentSessionRecord> available{
-		{ EAgentSessionProvider::Codex, codexId, L"Add a sessions node", now - 120 },
-		{ EAgentSessionProvider::ClaudeCode, claudeId, L"Fix login bug", now - 7200 },
+		{ EAgentSessionProvider::Codex, codexId, L"[current] Add a sessions node", now - 120 },
+		{ EAgentSessionProvider::ClaudeCode, claudeId, L"[current] Fix login bug", now - 7200 },
 	};
 	std::vector<std::pair<AgentSessionRecord, std::wstring>> resumed;
 
@@ -2372,8 +2383,8 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	// Git discovery finishing does not finish session discovery.
 	EXPECT_TRUE(ListBoxRows(sessionsList).empty());
 
-	const std::wstring codexRow = L"Add a sessions node, Codex, 2m";
-	const std::wstring claudeRow = L"Fix login bug, Claude Code, 2h";
+	const std::wstring codexRow = L"[current] Add a sessions node, Codex, 2m";
+	const std::wstring claudeRow = L"[current] Fix login bug, Claude Code, 2h";
 	ASSERT_NE(FALSE, ::SetEvent(release));
 	for (int attempt = 0; attempt < 400; ++attempt) {
 		(void)::SendMessageW(pageWindow, WM_TIMER, 0x7073, 0);
@@ -2403,7 +2414,7 @@ TEST(ProjectsPage, SessionsLoadOffTheUiThreadResumeFromTheRowAndCancelOnClose)
 	ASSERT_NE(nullptr, tooltip);
 	EXPECT_EQ(tooltip, FindListTooltip(projectsList));
 	(void)::SendMessageW(sessionsList, WM_MOUSEMOVE, 0, rowPoint(sessionsList, claudeIndex));
-	EXPECT_EQ(L"Fix login bug\nClaude Code - " + claudeId + L"\nDouble-click to resume in a new terminal",
+	EXPECT_EQ(L"[current] Fix login bug\nClaude Code - " + claudeId + L"\nDouble-click to resume in a new terminal",
 		ListTooltipText(tooltip, sessionsList));
 
 	// Double-click resumes the session in its own folder, and so does Enter.

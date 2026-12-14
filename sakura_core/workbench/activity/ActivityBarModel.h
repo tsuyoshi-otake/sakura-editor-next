@@ -100,8 +100,8 @@ private:
 /*!
 	@brief Upstream's badge text rule from `compositeBarActions.ts`.
 
-	Over 999 collapses to `<n/1000>K+`, over 99 to `99+`, and anything at or below
-	zero renders nothing at all.
+	Show up to three digits. Abbreviate thousands with K, adding + only when
+	the count has a remainder. Non-positive counts have no badge.
 */
 [[nodiscard]] std::wstring FormatActivityBarBadge(int number);
 

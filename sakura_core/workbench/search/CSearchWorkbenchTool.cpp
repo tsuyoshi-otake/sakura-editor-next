@@ -133,6 +133,8 @@ constexpr int kRowActionDip = 22;
 //! The count badge on a file row.
 constexpr int kBadgeMinimumWidthDip = 18;
 constexpr int kBadgeHeightDip = 16;
+constexpr int kBadgeGapDip = 10;
+constexpr int kBadgeRightInsetDip = 12;
 
 [[nodiscard]] int Scale(int dip, unsigned int dpi) noexcept
 {
@@ -889,17 +891,19 @@ public:
 
 	//! Draws one text run and advances `x`.
 	void DrawRun(HDC dc, int& x, int top, int bottom, int right, std::wstring_view text,
-		COLORREF color, COLORREF background, bool hasBackground) const
+		COLORREF color, COLORREF background, bool hasBackground, UINT flags = 0) const
 	{
 		if (text.empty() || x >= right) return;
 		SIZE size{};
 		::GetTextExtentPoint32W(dc, text.data(), static_cast<int>(text.size()), &size);
-		RECT run{ x, top, std::min<LONG>(right, x + size.cx), bottom };
-		if (hasBackground) FillRectangle(dc, run, background);
+		if (hasBackground) {
+			const RECT highlight{ x, top, std::min<LONG>(right, x + size.cx), bottom };
+			FillRectangle(dc, highlight, background);
+		}
 		::SetTextColor(dc, color);
-		RECT clip = run;
+		RECT clip{ x, top, right, bottom };
 		::DrawTextW(dc, text.data(), static_cast<int>(text.size()), &clip,
-			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | flags);
 		x += size.cx;
 	}
 
@@ -963,20 +967,21 @@ public:
 			icon.bottom = icon.top + Dip(kIconDip);
 			DrawResultFileIcon(dc, file.fileName, icon, text);
 			x = icon.right + Dip(kIconGapDip);
-			// The badge is reserved before the description so the count never
-			// scrolls out from under a long folder path.
+			// Reserve the badge and its gutter before fitting the filename and path.
 			SIZE badgeText{};
 			const std::wstring count = std::to_wstring(file.matches.size());
 			::GetTextExtentPoint32W(dc, count.c_str(), static_cast<int>(count.size()), &badgeText);
 			const LONG badgeWidth = std::max<LONG>(Dip(kBadgeMinimumWidthDip), badgeText.cx + Dip(8));
-			RECT badge{ right - badgeWidth, rect.top + (rect.bottom - rect.top - Dip(kBadgeHeightDip)) / 2,
-				right, 0 };
+			const LONG badgeRight = hovered ? right - Dip(kRowActionGapDip) : rect.right - Dip(kBadgeRightInsetDip);
+			RECT badge{ badgeRight - badgeWidth, rect.top + (rect.bottom - rect.top - Dip(kBadgeHeightDip)) / 2,
+				badgeRight, 0 };
 			badge.bottom = badge.top + Dip(kBadgeHeightDip);
-			DrawRun(dc, x, rect.top, rect.bottom, badge.left - Dip(kIconGapDip), file.fileName, text, 0, false);
+			const int labelRight = badge.left - Dip(kBadgeGapDip);
+			DrawRun(dc, x, rect.top, rect.bottom, labelRight, file.fileName, text, 0, false, DT_END_ELLIPSIS);
 			if (!file.folderLabel.empty()) {
 				x += Dip(kIconGapDip);
-				DrawRun(dc, x, rect.top, rect.bottom, badge.left - Dip(kIconGapDip), file.folderLabel,
-					secondary, 0, false);
+				DrawRun(dc, x, rect.top, rect.bottom, labelRight, file.folderLabel,
+					secondary, 0, false, DT_END_ELLIPSIS);
 			}
 			FillRectangle(dc, badge, palette.activityBarBadgeBackground.ToColorRef());
 			::SetTextColor(dc, palette.activityBarBadgeForeground.ToColorRef());

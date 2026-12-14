@@ -20,6 +20,12 @@ namespace {
 constexpr wchar_t kClass[] = L"SakuraSenpTreeView";
 constexpr UINT kSync = WM_APP + 0x5e8, kInvoke = WM_APP + 0x5e9;
 constexpr UINT_PTR kDeadlineTimer = 1, kTreeSubclass = 296;
+constexpr int kRowRightInsetDip = 12;
+constexpr int kInlineActionGapDip = 4;
+constexpr int kTreeIndentDip = 12;
+constexpr int kTwistieGapDip = 4;
+constexpr int kTreeContentInsetDip = 6;
+constexpr int kLabelGapDip = 6;
 //! English fallback per host failure reason, indexed by TreeFailureReason.
 //! A view whose owner never installs a localized table still never shows a
 //! raw token or an empty row.
@@ -189,8 +195,8 @@ public:
 	bool Metrics()
 	{
 		if (!font.Recreate(theme::ThemeFontKind::Chrome, dpi)) return false;
-		::SendMessageW(tree, WM_SETFONT, reinterpret_cast<WPARAM>(font.Get()), FALSE);
-		TreeView_SetItemHeight(tree, Dip(viewcontainer::kViewPaneRowDip, dpi)); TreeView_SetIndent(tree, Dip(12, dpi));
+		SetWindowFont(tree, font.Get(), FALSE);
+		TreeView_SetItemHeight(tree, Dip(viewcontainer::kViewPaneRowDip, dpi)); TreeView_SetIndent(tree, Dip(kTreeIndentDip, dpi));
 		TreeView_SetBkColor(tree, Surface().ToColorRef()); TreeView_SetTextColor(tree, palette.primaryText.ToColorRef());
 		scrollbar.SetDpi(dpi); scrollbar.SetColors(controls::ResolveOverlayScrollbarColors(palette, Surface()));
 		return true;
@@ -383,8 +389,8 @@ public:
 		if (!row || row->kind != RowKind::Item || (item != hover && item != TreeView_GetSelection(tree))) return result;
 		RECT line{}; if (!TreeView_GetItemRect(tree, item, &line, FALSE)) return result;
 		RECT client{}; ::GetClientRect(tree, &client);
-		const int side = Dip(viewcontainer::kViewPaneIconDip, dpi), gap = Dip(4, dpi), top = line.top + (line.bottom - line.top - side) / 2;
-		int right = client.right - Dip(10, dpi);
+		const int side = Dip(viewcontainer::kViewPaneIconDip, dpi), gap = Dip(kInlineActionGapDip, dpi), top = line.top + (line.bottom - line.top - side) / 2;
+		int right = client.right - Dip(kRowRightInsetDip, dpi);
 		auto actions = options.provider->ItemActions(row->id);
 		for (auto it = actions.rbegin(); it != actions.rend(); ++it) {
 			result.emplace_back(RECT{ right - side, top, right, top + side }, std::move(*it));
@@ -442,37 +448,52 @@ public:
 		const auto oldFont = ::SelectObject(draw.nmcd.hdc, font.Get()); const auto oldMode = ::SetBkMode(draw.nmcd.hdc, TRANSPARENT);
 		const auto main = selected && focused ? palette.highlightText : palette.primaryText;
 		const auto secondary = selected && focused ? palette.highlightText : palette.descriptionText;
-		const int side = Dip(viewcontainer::kViewPaneIconDip, dpi), top = line.top + (line.bottom - line.top - side) / 2;
 		std::wstring_view label = row->label, description;
 		if (row->kind == RowKind::Item) {
 			if (const auto* node = options.provider->Model().Inspect(row->id)) {
-				label = node->item.label; description = node->item.description;
-				if (node->item.collapsibleState != TreeItemCollapsibleState::None)
-					viewcontainer::PaintViewPaneIcon(draw.nmcd.hdc, { text.left - side, top, text.left, top + side }, node->expanded ? L"chevron-down" : L"chevron-right", secondary.ToColorRef());
+				label = node->item.label;
+				description = node->item.description;
+				if (node->item.collapsibleState != TreeItemCollapsibleState::None) {
+					// Match the Explorer's optical size and keep the glyph in the native hit region.
+					const int size = Dip(kTreeIndentDip, dpi);
+					const LONG top = line.top + (line.bottom - line.top - size) / 2;
+					const LONG right = text.left - Dip(kTwistieGapDip, dpi);
+					viewcontainer::PaintViewPaneIcon(draw.nmcd.hdc, { right - size, top, right, top + size },
+						node->expanded ? L"chevron-down" : L"chevron-right", main.ToColorRef());
+				}
+				// The native label rectangle still owns the row depth and hit testing.
+				text.left += Dip(kTreeContentInsetDip, dpi);
 				if (!node->item.icon.empty()) {
+					const int side = Dip(viewcontainer::kViewPaneIconDip, dpi);
+					const LONG top = line.top + (line.bottom - line.top - side) / 2;
 					viewcontainer::PaintViewPaneIcon(draw.nmcd.hdc, { text.left, top, text.left + side, top + side }, node->item.icon, main.ToColorRef());
-					text.left += side + Dip(6, dpi);
+					text.left += side + Dip(kLabelGapDip, dpi);
 				}
 			}
 		}
-		text.top = line.top; text.bottom = line.bottom; text.right = std::max(text.left, client.right - Dip(10, dpi));
+		text.top = line.top;
+		text.bottom = line.bottom;
+		text.right = client.right - Dip(kRowRightInsetDip, dpi);
 		if (const auto actions = Actions(item); !actions.empty()) {
 			for (const auto& [rect, action] : actions)
 				viewcontainer::PaintViewPaneIcon(draw.nmcd.hdc, rect, action.Icon(), main.ToColorRef());
-			text.right = std::max<LONG>(text.left, actions.front().first.left - Dip(4, dpi));
+			text.right = actions.front().first.left - Dip(kInlineActionGapDip, dpi);
 		}
 		const auto oldColor = ::SetTextColor(draw.nmcd.hdc, main.ToColorRef());
-		if (!description.empty() && text.right > text.left) {
-			SIZE labelSize{}, descriptionSize{};
-			::GetTextExtentPoint32W(draw.nmcd.hdc, label.data(), static_cast<int>(label.size()), &labelSize);
-			::GetTextExtentPoint32W(draw.nmcd.hdc, description.data(), static_cast<int>(description.size()), &descriptionSize);
-			const int available = text.right - text.left, gap = Dip(6, dpi);
-			const int labelWidth = std::max(0, std::min(static_cast<int>(labelSize.cx), available - std::min(static_cast<int>(descriptionSize.cx) + gap, available / 3)));
-			RECT primary = text; primary.right = primary.left + labelWidth;
-			::DrawTextW(draw.nmcd.hdc, label.data(), static_cast<int>(label.size()), &primary, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-			text.left = std::min(text.right, primary.right + gap); label = description; ::SetTextColor(draw.nmcd.hdc, secondary.ToColorRef());
+		constexpr UINT textFlags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+		if (text.right > text.left) {
+			::DrawTextW(draw.nmcd.hdc, label.data(), static_cast<int>(label.size()), &text, textFlags);
 		}
-		::DrawTextW(draw.nmcd.hdc, label.data(), static_cast<int>(label.size()), &text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+		if (!description.empty() && text.right > text.left) {
+			// A secondary description uses the width left after the complete title.
+			SIZE labelSize{};
+			::GetTextExtentPoint32W(draw.nmcd.hdc, label.data(), static_cast<int>(label.size()), &labelSize);
+			text.left += labelSize.cx + Dip(kLabelGapDip, dpi);
+			if (text.right > text.left) {
+				::SetTextColor(draw.nmcd.hdc, secondary.ToColorRef());
+				::DrawTextW(draw.nmcd.hdc, description.data(), static_cast<int>(description.size()), &text, textFlags);
+			}
+		}
 		::SetTextColor(draw.nmcd.hdc, oldColor); ::SetBkMode(draw.nmcd.hdc, oldMode); ::SelectObject(draw.nmcd.hdc, oldFont);
 	}
 	LRESULT Message(UINT message, WPARAM wParam, LPARAM lParam)

@@ -249,6 +249,9 @@ and lifecycle rules as the rest of the native workbench.
     `CProjectsPage` owns the rows, the pane stack, and what each row does.
   - Session discovery rebuilds only the Sessions list, so it never resets
     the Projects list's selection or scroll position.
+  - The Sessions list belongs to one folder. Its paint path strips an exact
+    `[folder-name] ` prefix when text follows it (#470). Native list text,
+    tooltips and session records retain the complete title.
   - Documented divergences:
     - VS Code's Agent Sessions is a Chat sub-viewer with no View ID. The
       Sessions View and its ID `sakura.agentSessions` are Sakura's own.

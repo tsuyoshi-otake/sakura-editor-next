@@ -1125,10 +1125,23 @@ void CViewContainerPages::SetPalette(const theme::ThemePalette& palette)
 		explorerPalette.text = palette.primaryText.ToColorRef();
 		explorerPalette.secondaryText = palette.secondaryText.ToColorRef();
 		explorerPalette.border = palette.border.ToColorRef();
-		explorerPalette.focus = palette.accent.ToColorRef();
-		explorerPalette.inactiveSelection = palette.raised.ToColorRef();
-		explorerPalette.hover = palette.raised.ToColorRef();
-		explorerPalette.selectionText = palette.highlightText.ToColorRef();
+		if (theme::CThemeService::IsHighContrastActive()) {
+			explorerPalette.focus = palette.accent.ToColorRef();
+			explorerPalette.inactiveSelection = explorerPalette.background;
+			explorerPalette.hover = palette.raised.ToColorRef();
+			explorerPalette.selectionText = palette.highlightText.ToColorRef();
+			explorerPalette.selectionOutline = explorerPalette.selectionText;
+			explorerPalette.inactiveSelectionOutline = explorerPalette.text;
+		} else {
+			explorerPalette.focus = palette.listActiveSelectionBackground.ToColorRef();
+			// list.inactiveSelectionBackground is not projected by ThemePalette yet.
+			// Use the registered default for the active kind until it is projected.
+			explorerPalette.inactiveSelection = theme::CThemeService::IsActiveColorThemeLightKind()
+				? RGB(0xE4, 0xE6, 0xF1) : RGB(0x37, 0x37, 0x3D);
+			explorerPalette.hover = theme::CompositeThemeColor(palette.listHoverBackground, palette.sideBar).ToColorRef();
+			explorerPalette.selectionText = palette.listActiveSelectionForeground.ToColorRef();
+			explorerPalette.selectionOutline = palette.listFocusAndSelectionOutline.ToColorRef();
+		}
 		explorerPalette.button = palette.buttonBackground.ToColorRef();
 		explorerPalette.buttonHover = palette.buttonHoverBackground.ToColorRef();
 		explorerPalette.buttonText = palette.buttonForeground.ToColorRef();

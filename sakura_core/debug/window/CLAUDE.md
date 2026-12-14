@@ -27,3 +27,25 @@ native contribution. Omit Watch and Loaded Scripts until the corresponding
 runtime queries and views exist. Native view regressions are in
 `src/test/cpp/tests1/debug/DebugWorkbenchWindowTest.cpp`. Their injected
 adapter tests UI ownership separately from actual debugpy integration.
+
+## Run and Debug startup and paint (#470)
+
+The startup projection follows the VS Code
+[Welcome View](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/contrib/debug/browser/welcomeView.ts)
+and its [debug view context gates](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/contrib/debug/browser/debug.contribution.ts).
+Without a launch configuration or session, the sidebar leads with wrapped
+workspace or launch guidance and omits the session controls, Variables and
+Call Stack. The local backend requires an existing supported `launch.json`
+configuration. The guidance is text because this backend does not provide
+VS Code's interactive debugger selection or configuration scaffolding.
+Sakura keeps Breakpoints available in this state for the existing cursor
+breakpoint command. That action belongs to the pane body and collapses with
+its list. A catalog or live session reveals the debugging panes. F5 and view
+activation reacquire the current launch source.
+
+Use shared ViewPane header geometry and painting. Measure diagnostic text
+with the same font and wrapping flags used to paint it. Batch child bounds
+and visibility, then invalidate the whole native projection once. Verify
+the guidance at 218, 280 and 400 DIP and exercise collapse and switching on
+the actual screen in both themes. The owner-drawn focus ring follows the
+focused HWND and Windows' keyboard cue state.
